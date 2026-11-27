@@ -508,8 +508,10 @@ class DataFrame:
 
     @property
     def style(self):
-        """返回 Styler 对象 (占位)。"""
-        raise NotImplementedError("Styler not implemented yet")
+        """返回 Styler 对象 (pandas Styler 风格)。"""
+        from .style import Styler
+
+        return Styler(self)
 
     # ---------- dunder ----------
 

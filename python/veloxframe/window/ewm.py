@@ -333,6 +333,45 @@ class EWM:
 
         return Series(out, name=self._s.name, index=self._s._index)
 
+    # ---------- 第三轮补全: agg / apply / count ----------
+
+    def apply(self, func):
+        """对每个扩展窗口应用函数 (原始值, 不加权, 与 pandas 一致)。
+
+        :param func: 接受值列表的函数
+        """
+        min_periods = getattr(self, "_min_periods", 0)
+        values = self._s.values
+        n = len(values)
+        out = [None] * n
+        for i in range(n):
+            win = [v for v in values[: i + 1] if v is not None]
+            if len(win) < min_periods:
+                continue
+            try:
+                out[i] = func(win)
+            except Exception:
+                out[i] = None
+        return Series(out, name=self._s.name, index=self._s._index)
+
+    def agg(self, func, *args, **kwargs):
+        """对每个扩展窗口应用函数 (与 apply 等价)。"""
+        return self.apply(func, *args, **kwargs)
+
+    aggregate = agg  # pandas 别名
+
+    def count(self):
+        """每个扩展窗口中非缺失值个数 (O(n) 前缀计数)。"""
+        min_periods = getattr(self, "_min_periods", 0)
+        values = self._s.values
+        out = []
+        cnt = 0
+        for i in range(len(values)):
+            if values[i] is not None:
+                cnt += 1
+            out.append(cnt if cnt >= min_periods else None)
+        return Series(out, name=self._s.name, index=self._s._index)
+
 
 def __getattr__(name: str):
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""

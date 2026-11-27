@@ -569,6 +569,118 @@ class StringAccessor:
             for v in self._s.values
         ]
 
+    # ---------- 第三轮补全: add / findall / normalize / prefix / repeat 等 ----------
+
+    def add(self, joins, sep: str = "", na=None) -> _PySeries:
+        """逐对拼接字符串 (pandas 2.0+)。joins 可为标量或同长度 Series/list。"""
+        if hasattr(joins, "values") and not isinstance(joins, str):
+            joins_list = list(joins.values)
+        elif isinstance(joins, (list, tuple)):
+            joins_list = list(joins)
+        else:
+            joins_list = None
+        vals = self._s.values
+        if joins_list is not None and len(joins_list) != len(vals):
+            raise ValueError("length of joins must equal length of series")
+        out = []
+        for i, v in enumerate(vals):
+            j = joins_list[i] if joins_list is not None else joins
+            if (
+                v is None
+                or j is None
+                or (isinstance(v, float) and v != v)
+                or (isinstance(j, float) and j != j)
+            ):
+                out.append(na if na is not None else None)
+            else:
+                out.append(str(v) + sep + str(j))
+        return self._wrap(out)
+
+    def findall(self, pat: str):
+        """每个元素的全部正则匹配列表 (object 类型 Series)。"""
+        import re
+
+        from ..series import Series
+
+        return Series(
+            [re.findall(pat, str(v)) if v is not None else None for v in self._s.values],
+            name=self._s.name,
+            index=self._s._index,
+        )
+
+    def normalize(self, form: str = "NFC") -> _PySeries:
+        """Unicode 归一化 (NFC / NFD / NFKC / NFKD)。"""
+        import unicodedata
+
+        if form not in ("NFC", "NFD", "NFKC", "NFKD"):
+            raise ValueError(f"invalid form: {form}")
+        return self._wrap(
+            [
+                unicodedata.normalize(form, str(v)) if v is not None else None
+                for v in self._s.values
+            ]
+        )
+
+    def removeprefix(self, prefix: str) -> _PySeries:
+        """移除开头前缀 (不匹配则原样返回)。"""
+        return self._wrap(
+            [str(v).removeprefix(prefix) if v is not None else None for v in self._s.values]
+        )
+
+    def removesuffix(self, suffix: str) -> _PySeries:
+        """移除结尾后缀 (不匹配则原样返回)。"""
+        return self._wrap(
+            [str(v).removesuffix(suffix) if v is not None else None for v in self._s.values]
+        )
+
+    def repeat(self, repeats) -> _PySeries:
+        """按元素重复字符串内容。repeats 可为标量 int 或同长度 Series/list。"""
+        if hasattr(repeats, "values") and not isinstance(repeats, int):
+            reps_list = [int(r) for r in repeats.values]
+        elif isinstance(repeats, (list, tuple)):
+            reps_list = [int(r) for r in repeats]
+        else:
+            reps_list = None
+        vals = self._s.values
+        if reps_list is not None and len(reps_list) != len(vals):
+            raise ValueError("length of repeats must equal length of series")
+        out = []
+        for i, v in enumerate(vals):
+            r = reps_list[i] if reps_list is not None else int(repeats)
+            out.append(str(v) * r if v is not None else None)
+        return self._wrap(out)
+
+    def translate(self, table) -> _PySeries:
+        """str.translate: table 为映射 dict 或可调用对象。"""
+        return self._wrap(
+            [str(v).translate(table) if v is not None else None for v in self._s.values]
+        )
+
+    def isdecimal(self) -> _PySeries:
+        return self._wrap(
+            [str(v).isdecimal() if v is not None else None for v in self._s.values]
+        )
+
+    def isnumeric(self) -> _PySeries:
+        return self._wrap(
+            [str(v).isnumeric() if v is not None else None for v in self._s.values]
+        )
+
+    def isxdigit(self) -> _PySeries:
+        # Python str 无 isxdigit 方法, 手动检查 (pandas 语义: 全部字符为十六进制数字)
+        _HEX = set("0123456789abcdefABCDEF")
+
+        def _check(v):
+            s = str(v)
+            return bool(s) and all(c in _HEX for c in s)
+
+        return self._wrap([_check(v) if v is not None else None for v in self._s.values])
+
+    def isascii(self) -> _PySeries:
+        return self._wrap(
+            [str(v).isascii() if v is not None else None for v in self._s.values]
+        )
+
 
 def __getattr__(name: str):
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""

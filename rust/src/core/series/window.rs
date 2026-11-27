@@ -569,4 +569,220 @@ impl Series {
         }
         result
     }
+
+    // ---------- Rolling/Expanding 扩展原语 (v1.0.1 第三轮) ----------
+
+    /// 排序切片上的线性插值分位数 (与纯 Python rolling/expanding quantile 语义一致)。
+    fn quantile_sorted(nums: &mut [f64], q: f64) -> Option<f64> {
+        nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = nums.len();
+        if n == 0 {
+            return None;
+        }
+        if n == 1 {
+            return Some(nums[0]);
+        }
+        let pos = q * (n - 1) as f64;
+        let lo = pos as usize;
+        let hi = std::cmp::min(lo + 1, n - 1);
+        let frac = pos - lo as f64;
+        Some(nums[lo] * (1.0 - frac) + nums[hi] * frac)
+    }
+
+    /// 滚动 OHLC: 每个窗口返回 (open, high, low, close)，不满足 min_periods 为 None。
+    pub fn rolling_ohlc(
+        &self,
+        window: usize,
+        min_periods: Option<usize>,
+    ) -> Vec<Option<(f64, f64, f64, f64)>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(window);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<(f64, f64, f64, f64)>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = (i + 1).saturating_sub(window);
+            let win: Vec<f64> = values[start..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                let high = win.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let low = win.iter().copied().fold(f64::INFINITY, f64::min);
+                out.push(Some((win[0], high, low, *win.last().unwrap())));
+            }
+        }
+        out
+    }
+
+    /// 扩展窗口 OHLC: 每个前缀窗口返回 (open, high, low, close)。
+    pub fn expanding_ohlc(&self, min_periods: Option<usize>) -> Vec<Option<(f64, f64, f64, f64)>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(1);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<(f64, f64, f64, f64)>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let win: Vec<f64> = values[..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                let high = win.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let low = win.iter().copied().fold(f64::INFINITY, f64::min);
+                out.push(Some((win[0], high, low, *win.last().unwrap())));
+            }
+        }
+        out
+    }
+
+    /// 滚动分位数 (线性插值)，与纯 Python 实现语义一致。
+    pub fn rolling_quantile(
+        &self,
+        window: usize,
+        min_periods: Option<usize>,
+        q: f64,
+    ) -> Vec<Option<f64>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(window);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = (i + 1).saturating_sub(window);
+            let mut win: Vec<f64> = values[start..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                out.push(Self::quantile_sorted(&mut win, q));
+            }
+        }
+        out
+    }
+
+    /// 扩展窗口分位数 (线性插值)。
+    pub fn expanding_quantile(&self, min_periods: Option<usize>, q: f64) -> Vec<Option<f64>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(1);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut win: Vec<f64> = values[..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                out.push(Self::quantile_sorted(&mut win, q));
+            }
+        }
+        out
+    }
+
+    /// 滚动标准误差 (SEM): sqrt(样本方差 (n-1 修正) / n)。
+    pub fn rolling_sem(&self, window: usize, min_periods: Option<usize>) -> Vec<Option<f64>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(window).max(2);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let start = (i + 1).saturating_sub(window);
+            let win: Vec<f64> = values[start..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                let m = win.iter().sum::<f64>() / win.len() as f64;
+                let var =
+                    win.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (win.len() - 1) as f64;
+                out.push(Some((var / win.len() as f64).sqrt()));
+            }
+        }
+        out
+    }
+
+    /// 扩展窗口标准误差 (SEM)。
+    pub fn expanding_sem(&self, min_periods: Option<usize>) -> Vec<Option<f64>> {
+        let n = self.len();
+        let min_per = min_periods.unwrap_or(1).max(2);
+        let values = self.as_f64_vec();
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let win: Vec<f64> = values[..=i].iter().filter_map(|v| *v).collect();
+            if win.len() < min_per {
+                out.push(None);
+            } else {
+                let m = win.iter().sum::<f64>() / win.len() as f64;
+                let var =
+                    win.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (win.len() - 1) as f64;
+                out.push(Some((var / win.len() as f64).sqrt()));
+            }
+        }
+        out
+    }
+
+    /// 扩展窗口成对 Pearson 相关系数 (缺失配对剔除)。
+    pub fn expanding_corr(&self, other: &Series, min_periods: Option<usize>) -> Vec<Option<f64>> {
+        let n = self.len();
+        if n != other.len() {
+            return vec![None; n];
+        }
+        let a = self.as_f64_vec();
+        let b = other.as_f64_vec();
+        let min_per = min_periods.unwrap_or(1).max(2);
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let pairs: Vec<(f64, f64)> = (0..=i)
+                .filter_map(|j| match (a[j], b[j]) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                })
+                .collect();
+            if pairs.len() < min_per {
+                out.push(None);
+                continue;
+            }
+            let ma = pairs.iter().map(|p| p.0).sum::<f64>() / pairs.len() as f64;
+            let mb = pairs.iter().map(|p| p.1).sum::<f64>() / pairs.len() as f64;
+            let num = pairs.iter().map(|p| (p.0 - ma) * (p.1 - mb)).sum::<f64>();
+            let da = pairs
+                .iter()
+                .map(|p| (p.0 - ma) * (p.0 - ma))
+                .sum::<f64>()
+                .sqrt();
+            let db = pairs
+                .iter()
+                .map(|p| (p.1 - mb) * (p.1 - mb))
+                .sum::<f64>()
+                .sqrt();
+            out.push(if da == 0.0 || db == 0.0 {
+                None
+            } else {
+                Some(num / (da * db))
+            });
+        }
+        out
+    }
+
+    /// 扩展窗口成对协方差 (总体协方差 /n，缺失配对剔除)。
+    pub fn expanding_cov(&self, other: &Series, min_periods: Option<usize>) -> Vec<Option<f64>> {
+        let n = self.len();
+        if n != other.len() {
+            return vec![None; n];
+        }
+        let a = self.as_f64_vec();
+        let b = other.as_f64_vec();
+        let min_per = min_periods.unwrap_or(1).max(2);
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let pairs: Vec<(f64, f64)> = (0..=i)
+                .filter_map(|j| match (a[j], b[j]) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                })
+                .collect();
+            if pairs.len() < min_per {
+                out.push(None);
+                continue;
+            }
+            let ma = pairs.iter().map(|p| p.0).sum::<f64>() / pairs.len() as f64;
+            let mb = pairs.iter().map(|p| p.1).sum::<f64>() / pairs.len() as f64;
+            let cov =
+                pairs.iter().map(|p| (p.0 - ma) * (p.1 - mb)).sum::<f64>() / pairs.len() as f64;
+            out.push(Some(cov));
+        }
+        out
+    }
 }

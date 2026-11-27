@@ -21,7 +21,9 @@ class CatAccessor:
 
     def _wrap_cat(self, inner_result) -> Series:
         """将 Rust 端返回的 PySeries 包装为 Series，保持 category dtype。"""
-        s = Series.__new__(Series)
+        from ..series import Series as _SeriesCls
+
+        s = _SeriesCls.__new__(_SeriesCls)
         s._inner = inner_result
         s._dtype_str = "category"
         s._index = list(range(inner_result.size))
@@ -166,6 +168,74 @@ class CatAccessor:
             if result is not None:
                 return self._wrap_cat(result)
         return self._s
+
+    # ---------- 第三轮补全: remove/reorder_categories / set_ordering / dtype ----------
+
+    def remove_categories(self, new_categories: list) -> Series:
+        """移除指定 categories (被使用的 category 不可移除)。"""
+        if self._s.dtype != "category":
+            raise AttributeError("Can only use .cat accessor with 'category' dtype")
+        inner = self._s._inner
+        if hasattr(inner, "cat_remove_categories"):
+            result = inner.cat_remove_categories(list(new_categories))
+            if result is not None:
+                return self._wrap_cat(result)
+        # Python 回退
+        cats = self.categories
+        used = {v for v in self._s.values if v is not None}
+        for c in new_categories:
+            if c not in cats:
+                raise ValueError(f"Value(s) {c} not present in categories.")
+            if c in used:
+                raise ValueError("Cannot remove values that are present in the data")
+        remaining = [c for c in cats if c not in new_categories]
+        s = Series(list(self._s.values), name=self._s.name, dtype="object")
+        s._dtype_str = "category"
+        s._categories = remaining
+        return s
+
+    def reorder_categories(self, new_categories: list) -> Series:
+        """重排 categories (必须是现有 categories 的排列)。"""
+        if self._s.dtype != "category":
+            raise AttributeError("Can only use .cat accessor with 'category' dtype")
+        inner = self._s._inner
+        if hasattr(inner, "cat_reorder_categories"):
+            result = inner.cat_reorder_categories(list(new_categories))
+            if result is not None:
+                return self._wrap_cat(result)
+        # Python 回退
+        cats = self.categories
+        if set(new_categories) != set(cats):
+            raise ValueError(
+                "new_categories must contain the same values as the old categories, "
+                "only the order may change"
+            )
+        s = Series(list(self._s.values), name=self._s.name, dtype="object")
+        s._dtype_str = "category"
+        s._categories = list(new_categories)
+        return s
+
+    def set_ordering(self, ordered: bool) -> Series:
+        """设置有序性。"""
+        if self._s.dtype != "category":
+            raise AttributeError("Can only use .cat accessor with 'category' dtype")
+        inner = self._s._inner
+        if ordered and hasattr(inner, "cat_as_ordered"):
+            result = inner.cat_as_ordered()
+            if result is not None:
+                return self._wrap_cat(result)
+        if not ordered and hasattr(inner, "cat_as_unordered"):
+            result = inner.cat_as_unordered()
+            if result is not None:
+                return self._wrap_cat(result)
+        return self._s
+
+    @property
+    def dtype(self) -> str:
+        """返回 dtype 标识。"""
+        if self._s.dtype != "category":
+            raise AttributeError("Can only use .cat accessor with 'category' dtype")
+        return "category"
 
 
 # ==============================================================================

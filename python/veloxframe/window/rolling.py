@@ -347,6 +347,51 @@ class Rolling:
 
         return self._apply(f)
 
+    # ---------- 第三轮补全: agg / ohlc ----------
+
+    def agg(self, func, *args, **kwargs) -> _PySeries:
+        """对每个窗口应用函数 (与 apply 等价)。"""
+        return self.apply(func, *args, **kwargs)
+
+    aggregate = agg  # pandas 别名
+
+    def ohlc(self) -> "DataFrame":
+        """滚动 OHLC (pandas 2.1): 每个窗口 open/high/low/close 四列 DataFrame。"""
+        from ..dataframe import DataFrame
+
+        rows = None
+        if not self._center and self._win_type is None and self._closed == "right":
+            try:
+                rows = self._s._inner.rolling_ohlc(self._window, self._min_periods)
+            except Exception:
+                rows = None
+        if rows is None:
+
+            def col(kind):
+                def f(win, w=None):
+                    nums = [v for v in win if v is not None]
+                    if not nums:
+                        return None
+                    if kind == "open":
+                        return nums[0]
+                    if kind == "high":
+                        return max(nums)
+                    if kind == "low":
+                        return min(nums)
+                    return nums[-1]
+
+                return self._apply(f).values
+
+            rows = list(zip(col("open"), col("high"), col("low"), col("close")))
+        open_v = [r[0] if r is not None else None for r in rows]
+        high_v = [r[1] if r is not None else None for r in rows]
+        low_v = [r[2] if r is not None else None for r in rows]
+        close_v = [r[3] if r is not None else None for r in rows]
+        return DataFrame(
+            {"open": open_v, "high": high_v, "low": low_v, "close": close_v},
+            index=self._s._index,
+        )
+
 
 def __getattr__(name: str):
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""

@@ -277,6 +277,197 @@ class Resampler:
             index=[p[0] for p in pairs],
         )
 
+    # ---------- 第三轮补全: apply / 统计 / 填充 / asfreq ----------
+
+    aggregate = agg  # pandas 别名
+
+    def _bucketed(self):
+        """按桶分组, 返回 (buckets, bucket_order)。"""
+        buckets: dict = {}
+        bucket_order: list = []
+        for i, dt in enumerate(self._index):
+            key = self._bucket_key(dt)
+            if key not in buckets:
+                buckets[key] = []
+                bucket_order.append(key)
+            buckets[key].append(self._values[i])
+        return buckets, bucket_order
+
+    def _apply_bucket(self, fn) -> _PySeries:
+        """对每个桶的非空值列表应用函数, 返回 Series (空结果桶剔除)。"""
+        buckets, bucket_order = self._bucketed()
+        pairs = []
+        for k in bucket_order:
+            vals = [v for v in buckets[k] if v is not None]
+            if not vals:
+                continue
+            try:
+                r = fn(vals)
+            except Exception:
+                r = None
+            if r is not None:
+                pairs.append((k, r))
+        if not pairs:
+            raise ValueError("没有非空桶")
+        result = Series(
+            [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
+        )
+        result._freq = (
+            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+        )
+        return result
+
+    def apply(self, func) -> _PySeries:
+        """对每个桶的非空值列表应用函数。"""
+        return self._apply_bucket(func)
+
+    def prod(self) -> _PySeries:
+        def f(nums):
+            r = 1
+            for v in nums:
+                r *= v
+            return r
+
+        return self._apply_bucket(f)
+
+    def nunique(self) -> _PySeries:
+        return self._apply_bucket(lambda nums: len(set(nums)))
+
+    def size(self) -> _PySeries:
+        """每个桶的观测数 (含缺失值, 与 pandas 一致)。"""
+        buckets, bucket_order = self._bucketed()
+        pairs = [(k, len(buckets[k])) for k in bucket_order if buckets[k]]
+        if not pairs:
+            raise ValueError("没有非空桶")
+        result = Series(
+            [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
+        )
+        result._freq = (
+            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+        )
+        return result
+
+    def quantile(self, q: float = 0.5) -> _PySeries:
+        def f(nums):
+            s = sorted([float(v) for v in nums])
+            n = len(s)
+            if n == 1:
+                return s[0]
+            pos = q * (n - 1)
+            lo = int(pos)
+            hi = min(lo + 1, n - 1)
+            frac = pos - lo
+            return s[lo] * (1 - frac) + s[hi] * frac
+
+        return self._apply_bucket(f)
+
+    def var(self) -> _PySeries:
+        def f(nums):
+            if len(nums) < 2:
+                return None
+            m = sum(nums) / len(nums)
+            return sum((x - m) ** 2 for x in nums) / len(nums)
+
+        return self._apply_bucket(f)
+
+    def sem(self) -> _PySeries:
+        def f(nums):
+            if len(nums) < 2:
+                return None
+            m = sum(nums) / len(nums)
+            var = sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
+            return (var / len(nums)) ** 0.5
+
+        return self._apply_bucket(f)
+
+    def skew(self) -> _PySeries:
+        def f(nums):
+            n = len(nums)
+            if n < 3:
+                return None
+            m = sum(nums) / n
+            var = sum((x - m) ** 2 for x in nums) / n
+            if var == 0:
+                return 0.0
+            m3 = sum((x - m) ** 3 for x in nums) / n
+            return m3 / (var**1.5)
+
+        return self._apply_bucket(f)
+
+    def fillna(self, value):
+        """填充缺失值 (逐位置)。"""
+        return self._s.fillna(value)
+
+    def ffill(self):
+        """桶内前向填充。"""
+        buckets, bucket_order = self._bucketed()
+        out = list(self._values)
+        for k in bucket_order:
+            last = None
+            for i, dt in enumerate(self._index):
+                if self._bucket_key(dt) != k:
+                    continue
+                v = out[i]
+                if v is not None:
+                    last = v
+                elif last is not None:
+                    out[i] = last
+        return Series(out, name=self._s.name, index=list(self._index))
+
+    def bfill(self):
+        """桶内后向填充。"""
+        buckets, bucket_order = self._bucketed()
+        out = list(self._values)
+        for k in bucket_order:
+            nxt = None
+            for i in reversed([i for i, dt in enumerate(self._index) if self._bucket_key(dt) == k]):
+                v = out[i]
+                if v is not None:
+                    nxt = v
+                elif nxt is not None:
+                    out[i] = nxt
+        return Series(out, name=self._s.name, index=list(self._index))
+
+    def pad(self):
+        """ffill 别名 (pandas)。"""
+        return self.ffill()
+
+    def interpolate(self, method: str = "linear", **kwargs):
+        """桶内线性插值。"""
+        if method != "linear":
+            raise ValueError(f"unsupported method: {method}")
+        buckets, bucket_order = self._bucketed()
+        out = list(self._values)
+        for k in bucket_order:
+            idxs = [i for i, dt in enumerate(self._index) if self._bucket_key(dt) == k]
+            for j in range(len(idxs)):
+                i = idxs[j]
+                if out[i] is not None:
+                    continue
+                # 找左右最近已知值
+                left = right = None
+                for j2 in range(j - 1, -1, -1):
+                    if out[idxs[j2]] is not None:
+                        left = (j2, out[idxs[j2]])
+                        break
+                for j2 in range(j + 1, len(idxs)):
+                    if out[idxs[j2]] is not None:
+                        right = (j2, out[idxs[j2]])
+                        break
+                if left is not None and right is not None:
+                    span = right[0] - left[0]
+                    frac = (j - left[0]) / span
+                    out[i] = left[1] + (right[1] - left[1]) * frac
+                elif left is not None:
+                    out[i] = left[1]
+                elif right is not None:
+                    out[i] = right[1]
+        return Series(out, name=self._s.name, index=list(self._index))
+
+    def asfreq(self) -> _PySeries:
+        """转换到指定频率 (每桶取首个非空值, 等价 first)。"""
+        return self.first()
+
 
 def __getattr__(name: str):
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""

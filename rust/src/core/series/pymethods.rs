@@ -11,7 +11,7 @@ use pyo3::Py;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3::types::PyAnyMethods;
-use pyo3::types::{PyBool, PyBoolMethods, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyBoolMethods, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::core::dtype::{CategoricalData, ColumnData, DType};
 use crate::core::series::{AggResult, PySeries, Series};
@@ -1206,6 +1206,147 @@ impl PySeries {
         min_periods: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
         let result = py.detach(|| self.inner.expanding_mean(min_periods));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    // ---------- 第三轮窗口原语: ohlc / quantile / sem / corr / cov ----------
+
+    fn rolling_ohlc<'py>(
+        &self,
+        py: Python<'py>,
+        window: usize,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.rolling_ohlc(window, min_periods));
+        let list = PyList::empty(py);
+        for item in result {
+            match item {
+                Some((o, h, l, c)) => {
+                    list.append(PyTuple::new(py, [o, h, l, c])?)?;
+                }
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn expanding_ohlc<'py>(
+        &self,
+        py: Python<'py>,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.expanding_ohlc(min_periods));
+        let list = PyList::empty(py);
+        for item in result {
+            match item {
+                Some((o, h, l, c)) => {
+                    list.append(PyTuple::new(py, [o, h, l, c])?)?;
+                }
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn rolling_quantile<'py>(
+        &self,
+        py: Python<'py>,
+        window: usize,
+        min_periods: Option<usize>,
+        q: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.rolling_quantile(window, min_periods, q));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn expanding_quantile<'py>(
+        &self,
+        py: Python<'py>,
+        min_periods: Option<usize>,
+        q: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.expanding_quantile(min_periods, q));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn rolling_sem<'py>(
+        &self,
+        py: Python<'py>,
+        window: usize,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.rolling_sem(window, min_periods));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn expanding_sem<'py>(
+        &self,
+        py: Python<'py>,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.expanding_sem(min_periods));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn expanding_corr<'py>(
+        &self,
+        py: Python<'py>,
+        other: &Self,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.expanding_corr(&other.inner, min_periods));
+        let list = PyList::empty(py);
+        for v in result {
+            match v {
+                Some(val) => list.append(val)?,
+                None => list.append(py.None())?,
+            }
+        }
+        Ok(list)
+    }
+
+    fn expanding_cov<'py>(
+        &self,
+        py: Python<'py>,
+        other: &Self,
+        min_periods: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let result = py.detach(|| self.inner.expanding_cov(&other.inner, min_periods));
         let list = PyList::empty(py);
         for v in result {
             match v {
