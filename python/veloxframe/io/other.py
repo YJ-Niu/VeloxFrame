@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import struct
+
 from ..dataframe import DataFrame
 from ..series import Series  # noqa: F401  # 部分函数需要
 
@@ -387,3 +389,174 @@ def read_fwf(
 
     data = {name: _convert([r[j] for r in rows]) for j, name in enumerate(names)}
     return DataFrame(data)
+
+
+# ================================================================ SAS XPORT
+
+
+def _xpt_parse_float(chunk: bytes) -> float:
+    """解码 XPORT 数值字段（8 字节 IBM 十六进制浮点）。
+
+    与 pandas io/sas/sas_xport.py 的 _parse_float_vec 逐位等价；
+    长度不足 8 的截断浮点按 pandas 行为右补零。
+    """
+    if len(chunk) < 8:
+        chunk = chunk + b"\x00" * (8 - len(chunk))
+    xport1 = int.from_bytes(chunk[0:4], "big")
+    xport2 = int.from_bytes(chunk[4:8], "big")
+    ieee1 = xport1 & 0x00FFFFFF
+    if xport1 & 0x00800000:
+        shift = 3
+    elif xport1 & 0x00400000:
+        shift = 2
+    elif xport1 & 0x00200000:
+        shift = 1
+    else:
+        shift = 0
+    ieee1 >>= shift
+    ieee2 = (xport2 >> shift) | ((xport1 & 0x00000007) << (29 + (3 - shift)))
+    ieee1 &= 0xFFEFFFFF
+    ieee1 |= (
+        (((((xport1 >> 24) & 0x7F) - 65) << 2) + shift + 1023) << 20
+    ) | (xport1 & 0x80000000)
+    return struct.unpack(">d", struct.pack(">II", ieee1, ieee2))[0]
+
+
+def _xpt_is_missing(chunk: bytes) -> bool:
+    """XPORT 缺失值判定（与 pandas _missing_double 等价）。"""
+    if len(chunk) < 8:
+        chunk = chunk + b"\x00" * (8 - len(chunk))
+    if not (
+        chunk[1] == 0
+        and chunk[2] == 0
+        and chunk[3] == 0
+        and chunk[4:8] == b"\x00\x00\x00\x00"
+    ):
+        return False
+    f0 = chunk[0]
+    return (0x41 <= f0 <= 0x5A) or f0 == 0x5F or f0 == 0x2E
+
+
+_XPT_LINE1 = (
+    "HEADER RECORD*******LIBRARY HEADER RECORD!!!!!!!000000000000000000000000000000  "
+)
+_XPT_HEADER1 = (
+    "HEADER RECORD*******MEMBER  HEADER RECORD!!!!!!!000000000000000001600000000"
+)
+_XPT_HEADER2 = (
+    "HEADER RECORD*******DSCRPTR HEADER RECORD!!!!!!!000000000000000000000000000000  "
+)
+_XPT_OBS = (
+    "HEADER RECORD*******OBS     HEADER RECORD!!!!!!!000000000000000000000000000000  "
+)
+
+
+def read_sas(
+    filepath_or_buffer,
+    *,
+    format=None,
+    index=None,
+    encoding=None,
+    chunksize=None,
+    iterator=False,
+    compression="infer",
+) -> DataFrame:
+    """读取 SAS XPORT 传输格式文件为 DataFrame（对齐 pandas read_sas）。
+
+    - 仅支持 XPORT 传输格式；sas7bdat 需原生解析器，尚未实现。
+    - 数值列按 IBM 十六进制浮点解码为 float64，缺失值 → None（NaN）；
+      char 列默认解码为 str（ISO-8859-1，等价于 pandas 的 encoding="infer"），
+      可用 encoding 参数指定其他字符集。
+    - chunksize/iterator 迭代读取尚未实现。
+    """
+    if chunksize is not None or iterator:
+        raise NotImplementedError("read_sas: chunksize/iterator 尚未实现")
+    if format == "sas7bdat":
+        raise NotImplementedError("read_sas: sas7bdat 格式尚未实现")
+    if format is not None and format != "xport":
+        raise ValueError(f"unknown format: {format!r}")
+
+    if hasattr(filepath_or_buffer, "read"):
+        raw = filepath_or_buffer.read()
+        if isinstance(raw, str):
+            raw = raw.encode("latin-1")
+    else:
+        with open(filepath_or_buffer, "rb") as f:
+            raw = f.read()
+
+    pos = 0
+
+    def _line() -> str:
+        nonlocal pos
+        s = raw[pos:pos + 80]
+        if len(s) < 80:
+            raise ValueError("Header record is not an XPORT file.")
+        pos += 80
+        return s.decode("latin-1")
+
+    if _line() != _XPT_LINE1:
+        if b"**COMPRESSED**" in raw[:80]:
+            raise ValueError(
+                "Header record indicates a CPORT file, which is not readable."
+            )
+        raise ValueError("Header record is not an XPORT file.")
+    _line()  # 库文件信息（version/OS/created）
+    _line()  # 库 modified
+    header1 = _line()
+    if not header1.startswith(_XPT_HEADER1):
+        raise ValueError("Member header not found")
+    if _line() != _XPT_HEADER2:
+        raise ValueError("Member header not found")
+    _line()  # member info（set_name/sasdata/version/created）
+    _line()  # member info（modified/label/type）
+    fieldcount = int(_line()[54:58])
+    fieldnamelength = int(header1[-5:-2])
+
+    # 字段描述符区（按 80 字节向上取整，与 pandas 读取方式一致）
+    datalength = fieldnamelength * fieldcount
+    if datalength % 80:
+        datalength += 80 - datalength % 80
+    fielddata = raw[pos:pos + datalength]
+    pos += datalength
+
+    fields = []
+    off = 0
+    for _ in range(fieldcount):
+        fb = fielddata[off:off + fieldnamelength]
+        off += fieldnamelength
+        fb = fb.ljust(140)
+        (
+            ntype, _nhfun, flen, _nvar0, name, _label, _nform, _nfl, _ndec, _nfj,
+            _nfill, _niform, _nfl2, _ndec2, _l52, _pad,
+        ) = struct.unpack(">hhhh8s40s8shhh2s8shhl52s", fb)
+        ftype = "numeric" if ntype == 1 else "char"
+        if ftype == "numeric" and not (2 <= flen <= 8):
+            raise TypeError(f"Floating field width {flen} is not between 2 and 8.")
+        fields.append((name.rstrip(b" ").decode("latin-1"), ftype, flen))
+
+    if _line() != _XPT_OBS:
+        raise ValueError("Observation header not found.")
+
+    record_length = sum(f[2] for f in fields)
+    nobs = (len(raw) - pos) // record_length
+
+    codec = encoding or "latin-1"
+    data = {name: [] for name, _, _ in fields}
+    for r in range(nobs):
+        rec = raw[pos + r * record_length:pos + (r + 1) * record_length]
+        o = 0
+        for name, ftype, flen in fields:
+            chunk = rec[o:o + flen]
+            o += flen
+            if ftype == "numeric":
+                if _xpt_is_missing(chunk):
+                    data[name].append(None)
+                else:
+                    data[name].append(_xpt_parse_float(chunk))
+            else:
+                data[name].append(chunk.rstrip().decode(codec))
+
+    df = DataFrame(data)
+    if index is not None:
+        df = df.set_index(index)
+    return df

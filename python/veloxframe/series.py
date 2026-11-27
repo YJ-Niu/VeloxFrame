@@ -3046,15 +3046,44 @@ class Series:
         :param observed: 是否仅使用观察到的分类值 (未实现)
         :param dropna: 是否丢弃 None 组 (默认 True)
         """
-        from .groupby.grouper import Grouper, resolve_series_groupers
+        from .groupby.grouper import (
+            Grouper,
+            _check_grouper_level,
+            resolve_series_groupers,
+        )
 
-        # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
         if by is not None:
             items = (
                 [by]
                 if isinstance(by, (str, Grouper)) or not isinstance(by, (list, tuple))
                 else list(by)
             )
+            # Grouper(level=...) 索引层级分组：索引值作为逐行键
+            if len(items) == 1 and isinstance(items[0], Grouper) and items[0].level is not None:
+                g = items[0]
+                # pandas 3.x：key 与 level 互斥
+                if g.key is not None:
+                    raise ValueError("The Grouper cannot specify both a key and a level!")
+                _check_grouper_level(g)
+                if g.freq is not None:
+                    # pandas 3.x：level+freq 走 TimeGrouper 路径，等价于按索引 resample
+                    return self.resample(g.freq)
+                # pandas 对 level 分组保持首次出现顺序（不排序）
+                idx = self._index
+                keys = list(idx) if idx is not None else list(range(len(self.values)))
+                return SeriesGroupBy(
+                    self,
+                    keys,
+                    axis=axis,
+                    level=None,
+                    as_index=as_index,
+                    sort=False,
+                    group_keys=group_keys,
+                    squeeze=squeeze,
+                    observed=observed,
+                    dropna=dropna,
+                )
+            # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
             if len(items) == 1 and isinstance(items[0], Grouper) and items[0].freq is not None:
                 if items[0].key is None and items[0].level is None:
                     return self.resample(items[0].freq)

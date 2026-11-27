@@ -25,7 +25,7 @@ def _bucket_range(first, last, unit):
         guard += 1
         if unit == "D":
             cur = cur + timedelta(days=1)
-        elif unit == "W":
+        elif unit == "W" or unit == "w" or unit.startswith(("W-", "w-")):
             cur = cur + timedelta(days=7)
         elif unit == "ME":
             y, m = cur.year, cur.month + 1
@@ -55,6 +55,21 @@ class Resampler:
     _FREQ_MAP = {
         "D": "day",
         "W": "week",
+        "w": "week",
+        "W-MON": "week",
+        "W-TUE": "week",
+        "W-WED": "week",
+        "W-THU": "week",
+        "W-FRI": "week",
+        "W-SAT": "week",
+        "W-SUN": "week",
+        "w-mon": "week",
+        "w-tue": "week",
+        "w-wed": "week",
+        "w-thu": "week",
+        "w-fri": "week",
+        "w-sat": "week",
+        "w-sun": "week",
         "ME": "month_end",
         "YE": "year_end",
         "h": "hour",
@@ -96,8 +111,21 @@ class Resampler:
 
         if self._freq_unit in self._REMOVED_ALIASES:
             raise ValueError(self._REMOVED_ALIASES[self._freq_unit])
+        # W-DOW：桶结尾星期（0=周一..6=周日）；W/W-SUN 默认周日
+        _WEEK_DOW = {
+            "MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6,
+        }
+        self._week_end = None
+        if self._freq_unit.startswith(("W-", "w-")):
+            dow = self._freq_unit[2:].upper()
+            if dow not in _WEEK_DOW:
+                raise ValueError(f"Invalid frequency: {freq}")
+            self._week_end = _WEEK_DOW[dow]
         if self._freq_unit not in self._FREQ_MAP:
             raise ValueError(f"unsupported freq: {freq!r}")
+        self._is_wallclock = (
+            self._freq_unit in ("D", "ME", "YE") or self._freq_unit[:1] in ("W", "w")
+        )
         self._s = series
         self._freq = self._freq_unit
         self._index = index
@@ -108,10 +136,11 @@ class Resampler:
         # 根据频率单位和倍数计算桶
         if self._freq_unit == "D":
             return dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        if self._freq_unit == "W":
-            # pandas 3.x 'W' == 'W-SUN'：以周日结尾的一周，标签为该周日 00:00
-            start = dt - timedelta(days=dt.weekday())
-            return (start + timedelta(days=6)).replace(
+        if self._freq_unit[:1] in ("W", "w"):
+            # pandas 3.x 'W' == 'W-SUN'：以指定星期结尾的一周，标签为该星期 00:00
+            end_dow = self._week_end if self._week_end is not None else 6
+            delta = (end_dow - dt.weekday()) % 7
+            return (dt + timedelta(days=delta)).replace(
                 hour=0, minute=0, second=0, microsecond=0
             )
         if self._freq_unit == "ME":
@@ -146,7 +175,7 @@ class Resampler:
 
             # 天及以上频率走 Python 墙钟分桶：Rust 的 epoch 近似对 D/W/ME/YE
             # 会因时区偏移错桶（epoch 按 UTC 午夜对齐）
-            if self._freq_unit in ("D", "W", "ME", "YE"):
+            if self._is_wallclock:
                 raise ValueError("wall-clock freq: use python fallback")
             # 将索引转为 epoch 秒
             timestamps = []
@@ -256,7 +285,7 @@ class Resampler:
             (k, _agg_bucket([v for v in buckets[k] if v is not None]))
             for k in bucket_order
         ]
-        if self._freq_unit in ("D", "W", "ME", "YE"):
+        if self._is_wallclock:
             # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
             if bucket_order:
                 agg_map = dict(agg_pairs)

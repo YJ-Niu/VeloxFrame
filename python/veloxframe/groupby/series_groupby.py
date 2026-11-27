@@ -661,16 +661,43 @@ class SeriesGroupBy:
         import math
 
         # 优先调用 Rust 层 groupby_agg_series（仅支持内置聚合名，不支持 callable）
-        if isinstance(func, str) and not args and not kwargs:
+        # 限制：Rust 路径按排序键返回且不过滤 None 键，仅在 sort=True 且键全非 None 时使用
+        if isinstance(func, str) and not args and not kwargs and self._sort:
             try:
                 # 构造分组键字符串列表（按原 Series 顺序）
                 values = self._s.values
                 keys_list = [self._by_key(i, v) for i, v in enumerate(values)]
-                by_str = [k if k is not None else "" for k in keys_list]
-                rust_keys, rust_vals = self._s._inner.groupby_agg_series(by_str, func)
-                rust_keys_list = list(rust_keys)
-                rust_vals_list = [(v if v is not None else None) for v in rust_vals]
-                return Series(rust_vals_list, index=rust_keys_list, name=self._s.name)
+                if all(k is not None for k in keys_list):
+                    by_str = list(keys_list)
+                    rust_keys, rust_vals = self._s._inner.groupby_agg_series(
+                        by_str, func
+                    )
+                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 pandas dtype）
+                    all_int = all(
+                        isinstance(v, int) and not isinstance(v, bool)
+                        for v in values
+                        if v is not None
+                    )
+                    keep_int = func in (
+                        "sum", "min", "max", "first", "last", "count", "prod", "size",
+                    )
+                    rust_keys_list = list(rust_keys)
+                    rust_vals_list = []
+                    for v in rust_vals:
+                        if v is None:
+                            rust_vals_list.append(None)
+                        elif (
+                            all_int
+                            and keep_int
+                            and isinstance(v, float)
+                            and v == int(v)
+                        ):
+                            rust_vals_list.append(int(v))
+                        else:
+                            rust_vals_list.append(v)
+                    return Series(
+                        rust_vals_list, index=rust_keys_list, name=self._s.name
+                    )
             except Exception:
                 pass
 

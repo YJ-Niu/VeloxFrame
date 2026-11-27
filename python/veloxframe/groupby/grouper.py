@@ -60,6 +60,20 @@ class Grouper:
         return hash((k, self.level, self.freq, self.sort, self.dropna))
 
 
+def _check_grouper_level(g: "Grouper") -> None:
+    """校验 Grouper(level=...)（对齐 pandas 3.1.1 实测语义）。
+
+    - pandas 3.x 不再允许 level=None（空 Grouper 无效）；
+    - level 必须是非负整数；
+    - veloxframe 只有单级索引（无 MultiIndex），仅 level=0 有效。
+    """
+    level = g.level
+    if not isinstance(level, int) or isinstance(level, bool):
+        raise ValueError(f"The level {level} is not valid")
+    if level != 0:
+        raise ValueError(f"The level {level} is not valid")
+
+
 def _split_items(by) -> list:
     """把 by 参数拆成元素列表（str/Grouper/Series 视为单元素）。"""
     if by is None:

@@ -178,7 +178,27 @@ class DataFrameGroupBy:
                             }
                             for c in agg_cols:
                                 col_vals = rust_df.get_column(c).values
-                                new_data[c] = [col_vals[i] for i in ordered_indices]
+                                # Rust 返回 f64：还原 int dtype（对齐 pandas）：
+                                # count 恒为 int；sum/min/max 源列全 int 时为 int
+                                src_vals = self._df._inner.get_column(c).values
+                                src_int = all(
+                                    isinstance(v, int) and not isinstance(v, bool)
+                                    for v in src_vals
+                                    if v is not None
+                                )
+                                keep_int = single_agg == "count" or (
+                                    single_agg in ("sum", "min", "max") and src_int
+                                )
+                                new_data[c] = [
+                                    int(v)
+                                    if (
+                                        keep_int
+                                        and isinstance(col_vals[i], float)
+                                        and col_vals[i] == int(col_vals[i])
+                                    )
+                                    else col_vals[i]
+                                    for i in ordered_indices
+                                ]
                             out = DataFrame(new_data)
                             if self._as_index:
                                 out._index = [k[0] for k in group_keys]

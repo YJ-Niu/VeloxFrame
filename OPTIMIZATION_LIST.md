@@ -556,7 +556,7 @@ veloxframe/
 | 脚本                                    | 说明                                                     |
 | --------------------------------------- | -------------------------------------------------------- |
 | `testing/verify/behavior_probe.py`      | ~133 项 pandas vs velox 行为对照（None↔NaN 归一、float isclose、dict/list 递归比较、异常类型对照） |
-| `testing/test_pandas3_parity.py`        | 117 项 pytest 回归（新增 API + 行为修复 + dtype 类族 + Flags + read_fwf + Grouper + freq 时间分组），新进程运行 |
+| `testing/test_pandas3_parity.py`        | 154 项 pytest 回归（新增 API + 行为修复 + dtype 类族 + Flags + read_fwf + Grouper（key/freq/level）+ read_sas + W-DOW + groupby int dtype），新进程运行 |
 | `testing/test_api_parity.py` / `test_api_gaps.py` | 基线回归（合计 73 项）                                 |
 
 ### 7.9 dtype 类族与 Flags（2026-11 第二轮）
@@ -601,9 +601,52 @@ veloxframe/
 | 墙钟时区修正                  | ✓    | D/W/ME/YE 不再走 Rust epoch 近似（非 UTC 时区按 UTC 午夜分桶，本机实测偏移 8h），改 Python 墙钟分桶 |
 | `_DataFrameResampler.__getitem__` | ✓ | `df.resample("D")["v"].sum()` 列选择（pandas DataFrameResampler 语义），同时是 Grouper 列选择入口 |
 
-已知偏差：'W-MON' 等带星期后缀的频率不支持（报 unsupported freq）；Grouper level 路径未实现。
+已知偏差：无（W-DOW 星期后缀频率已支持，见 7.14）。
 
 回归：117 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.12 read_sas（SAS XPORT 传输格式）（2026-11 第五轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `read_sas` XPORT 解析         | ✓    | 纯 Python 解析 XPORT 80 字节行布局：库头/成员头/字段描述符（140 字节 `>hhhh8s40s8shhh2s8shhl52s`，80 字节对齐）/obs 头/记录；签名与 pandas 一致（format/index/encoding/chunksize/iterator/compression） |
+| 数值解码                      | ✓    | 8 字节 IBM 十六进制浮点，逐位移植 pandas `_parse_float_vec`；截断浮点右补零；缺失值按 pandas `_missing_double` 判定（后 7 字节全零且首字节 0x41–0x5A/0x5F/0x2E）→ None |
+| char 列                       | ✓    | rstrip 尾部空白后解码为 str（默认 ISO-8859-1，等价 pandas encoding="infer"） |
+| 错误路径                      | ✓    | 非 XPORT → ValueError（pandas 同款文案）；CPORT → ValueError；缺文件 → FileNotFoundError；数值宽度越界 → TypeError |
+| 顶层导出                      | ✓    | `veloxframe.read_sas` / `veloxframe.io.read_sas`                    |
+
+已知偏差：sas7bdat 格式需原生解析器（NotImplementedError）；chunksize/iterator 迭代读取未实现。
+
+回归：126 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.13 Grouper(level=...) 索引层级分组（2026-11 第六轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| Series `Grouper(level=0)`     | ✓    | 索引值作为逐行分组键；pandas 对 level 分组保持首次出现顺序（不受 sort 影响），已对齐 |
+| DataFrame `Grouper(level=0)`  | ✓    | 索引值构造临时列委托常规分组；sum/size/列选择与 pandas 逐项一致 |
+| 校验与报错（pandas 同款文案） | ✓    | level 越界/负数/非整数 → ValueError "The level X is not valid"；level+key → ValueError "The Grouper cannot specify both a key and a level!"；level+freq 非 datetime 索引 → TypeError |
+| level+freq（datetime 索引）   | ✓    | pandas 3.x TimeGrouper 路径，等价于按索引 resample，已对齐 |
+| dropna 语义                   | ✓    | 索引含 None 默认丢弃 None 组（与 pandas 一致） |
+| `_agg_single` Rust 快速路径修正 | ✓  | 原路径忽略 sort（恒排序键）、None 键转 "" 绕过 dropna、int 聚合恒返回 f64；现限制为 sort=True 且键全非 None 才走 Rust，int 输入 + int 型聚合（sum/min/max/first/last/count/prod/size）还原 int dtype |
+
+已知偏差：无 MultiIndex（nlevels=1，仅 level=0 有效，其余 level 报 pandas 同款 ValueError）。
+
+回归：139 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.14 resample W-DOW 星期后缀频率 + groupby int dtype 对齐（2026-11 第七轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| resample W-MON..W-SUN         | ✓    | 桶为以指定星期结尾的 7 天窗口，标签为该星期 00:00（pandas W-SUN 语义泛化）；完整区间补齐、空桶 sum/count 填 0、其余 None 与 W 一致；小写 w/w-dow 别名支持；非法后缀按 pandas 文案报错 "Invalid frequency: W-FOO" |
+| 默认 'W' 回归                 | ✓    | 行为不变（等价 W-SUN）                                               |
+| DataFrame resample W-DOW      | ✓    | 经 _DataFrameResampler 逐列委托，与 pandas 逐项一致 |
+| DF groupby int dtype 还原     | ✓    | DataFrameGroupBy Rust 聚合路径：count 恒 int；sum/min/max 源列全 int 时 int（mean 恒 float），与 pandas dtype 对齐 |
+| Series groupby int dtype      | ✓    | 第六轮 _agg_single 修复（Rust 快速路径限制 + int 还原），回归保持 |
+
+已知偏差：多周频率（如 "2W"）的桶锚点未实现（Rust 分桶忽略倍数，既有缺口）；MultiIndex 未实现。
+
+回归：154 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
 
 ---
 
@@ -617,8 +660,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~4       | ~2       | 67%     |
-| pandas 3.1.1 对齐        | ~64      | ~6       | 92%     |
-| **总计**                 | **~259** | **~28**  | **90%** |
+| pandas 3.1.1 对齐        | ~67      | ~3       | 96%     |
+| **总计**                 | **~262** | **~25**  | **91%** |
 
 ---
 

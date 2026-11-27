@@ -6226,15 +6226,45 @@ class DataFrame:
         :param observed: 是否仅使用观察到的分类值
         :param dropna: 是否删除 NaN 组
         """
-        from .groupby.grouper import Grouper, resolve_groupers
+        from .groupby.grouper import Grouper, _check_grouper_level, resolve_groupers
 
-        # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
         if by is not None:
             items = (
                 [by]
                 if isinstance(by, (str, Grouper)) or not isinstance(by, (list, tuple))
                 else list(by)
             )
+            # Grouper(level=...) 索引层级分组：索引值构造临时列委托常规分组
+            if len(items) == 1 and isinstance(items[0], Grouper) and items[0].level is not None:
+                g = items[0]
+                # pandas 3.x：key 与 level 互斥
+                if g.key is not None:
+                    raise ValueError("The Grouper cannot specify both a key and a level!")
+                _check_grouper_level(g)
+                if g.freq is not None:
+                    # pandas 3.x：level+freq 走 TimeGrouper 路径，等价于按索引 resample
+                    return self.resample(g.freq)
+                # pandas 对 level 分组保持首次出现顺序（不排序）
+                idx = self._index
+                keys = list(idx) if idx is not None else list(range(self._nrows))
+                temp = "__grouper_level__"
+                j = 0
+                while temp in self._columns:
+                    j += 1
+                    temp = f"__grouper_level__{j}"
+                data = {
+                    c: self._get_column_as_series(c).to_list() for c in self._columns
+                }
+                data[temp] = keys
+                return DataFrameGroupBy(
+                    DataFrame(data),
+                    [temp],
+                    as_index=as_index,
+                    sort=False,
+                    dropna=dropna,
+                    observed=observed,
+                )
+            # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
             if len(items) == 1 and isinstance(items[0], Grouper) and items[0].freq is not None:
                 g = items[0]
                 if g.level is None:
