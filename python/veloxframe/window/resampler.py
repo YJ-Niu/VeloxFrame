@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import math
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 from typing import Any, Optional, Union
 
 
-def _bucket_range(first, last, unit):
+def _bucket_range(first, last, unit, num=1):
     """生成 [first, last] 内全部桶 key（pandas resample 完整区间语义）。"""
     import calendar
 
@@ -24,16 +25,22 @@ def _bucket_range(first, last, unit):
     while cur < last and guard < 100000:
         guard += 1
         if unit == "D":
-            cur = cur + timedelta(days=1)
+            cur = cur + timedelta(days=num)
         elif unit == "W" or unit == "w" or unit.startswith(("W-", "w-")):
-            cur = cur + timedelta(days=7)
+            cur = cur + timedelta(days=7 * num)
         elif unit == "ME":
-            y, m = cur.year, cur.month + 1
-            if m > 12:
-                y, m = y + 1, 1
+            y, m = cur.year, cur.month + num
+            while m > 12:
+                y, m = y + 1, m - 12
             cur = cur.replace(year=y, month=m, day=calendar.monthrange(y, m)[1])
         elif unit == "YE":
-            cur = cur.replace(year=cur.year + 1)
+            cur = cur.replace(year=cur.year + num)
+        elif unit in ("H", "h"):
+            cur = cur + timedelta(hours=num)
+        elif unit in ("T", "min", "Min", "m"):
+            cur = cur + timedelta(minutes=num)
+        elif unit in ("S", "s"):
+            cur = cur + timedelta(seconds=num)
         else:
             break
         keys.append(cur)
@@ -96,7 +103,16 @@ class Resampler:
         ),
     }
 
-    def __init__(self, series: _PySeries, freq: str, index: list):
+    def __init__(
+        self,
+        series: _PySeries,
+        freq: str,
+        index: list,
+        origin: Any = "start_day",
+        closed: Any = None,
+        label: Any = None,
+        offset: Any = None,
+    ):
         # 解析频率字符串，支持数字前缀如 "5Min"
         self._freq_num = 1
         self._freq_unit = freq
@@ -126,44 +142,274 @@ class Resampler:
         self._is_wallclock = (
             self._freq_unit in ("D", "ME", "YE") or self._freq_unit[:1] in ("W", "w")
         )
+        self._is_tick = self._freq_unit in ("H", "h", "T", "min", "Min", "m", "S", "s")
+        # origin 参数（对齐 pandas 3.x）：对 D 与子天 Tick 生效；
+        # W/ME/YE 不生效（pandas 发同类 RuntimeWarning）
+        if self._is_wallclock and self._freq_unit != "D" and origin != "start_day":
+            import warnings
+
+            warnings.warn(
+                "The 'origin' keyword does not take effect when resampling "
+                "with a 'freq' that is not Tick-like (h, m, s, ms, us, ns)",
+                RuntimeWarning,
+            )
+        # offset 参数（对齐 pandas 3.x）：对 D 与子天 Tick 生效；
+        # W/ME/YE 不生效（pandas 发同类 RuntimeWarning）
+        if self._is_wallclock and self._freq_unit != "D" and offset is not None:
+            import warnings
+
+            warnings.warn(
+                "The 'offset' keyword does not take effect when resampling "
+                "with a 'freq' that is not Tick-like (h, m, s, ms, us, ns)",
+                RuntimeWarning,
+            )
+        offset_eff = self._normalize_offset(offset)
+        # closed / label（对齐 pandas 3.x）：区间闭合侧 / 标签边。
+        # 默认：D 与子天 Tick 在 origin 为 end 侧时为 'right'，否则 'left'；
+        # W/ME/YE 恒为 'right'
+        _default_side = "right" if (
+            origin in ("end", "end_day")
+            or (self._is_wallclock and self._freq_unit != "D")
+        ) else "left"
+        self._closed = self._normalize_side(closed, "closed", _default_side)
+        self._label = self._normalize_side(label, "label", _default_side)
+        self._right_closed = self._closed == "right"
+        self._anchor = None
+        self._tick_anchor = None
+        if index and (self._freq_unit == "D" or self._is_tick):
+            if origin == "start_day":
+                d0 = index[0].replace(hour=0, minute=0, second=0, microsecond=0)
+            else:
+                d0 = self._resolve_origin(origin, index)
+            d0 = d0 + offset_eff
+            if self._freq_unit == "D":
+                self._anchor = d0
+            else:
+                self._tick_anchor = d0
+        elif self._freq_num > 1 and self._is_wallclock and index:
+            # 多倍数墙钟频率：pandas 默认 origin "start_day"——网格锚定到
+            # 第一个数据点所在周期的起点/终点
+            t0 = index[0]
+            if self._freq_unit[:1] in ("W", "w"):
+                end_dow = self._week_end if self._week_end is not None else 6
+                delta = (end_dow - t0.weekday()) % 7
+                self._anchor = (t0 + timedelta(days=delta)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+            elif self._freq_unit == "ME":
+                import calendar
+
+                self._anchor = t0.replace(
+                    day=calendar.monthrange(t0.year, t0.month)[1],
+                    hour=0, minute=0, second=0, microsecond=0,
+                )
+            elif self._freq_unit == "YE":
+                self._anchor = t0.replace(
+                    month=12, day=31, hour=0, minute=0, second=0, microsecond=0
+                )
         self._s = series
         self._freq = self._freq_unit
         self._index = index
         self._values = series.values
 
+    def _resolve_origin(self, origin, index):
+        """解析 origin 为具体锚点时间（pandas 3.x 语义）。
+
+        - epoch: 1970-01-01 00:00
+        - start / end: 第一个 / 最后一个数据点（保留时间分量）
+        - start_day / end_day: 首 / 末数据日的起点 / 结束边界
+          （最后数据点恰为午夜时 end_day 即该点本身）
+        - datetime / 时间字符串: 该点本身
+        """
+        first, last = index[0], index[-1]
+        if origin == "epoch":
+            return datetime(1970, 1, 1)
+        if origin == "start":
+            return first
+        if origin == "start_day":
+            return first.replace(hour=0, minute=0, second=0, microsecond=0)
+        if origin == "end":
+            return last
+        if origin == "end_day":
+            d = last.replace(hour=0, minute=0, second=0, microsecond=0)
+            return d if d == last else d + timedelta(days=1)
+        if isinstance(origin, datetime):
+            return origin
+        if isinstance(origin, str):
+            try:
+                return datetime.fromisoformat(origin)
+            except ValueError as exc:
+                raise ValueError(
+                    "'origin' should be equal to 'epoch', 'start', 'start_day', "
+                    "'end', 'end_day' or should be a Timestamp convertible type. "
+                    f"Got {origin!r} instead."
+                ) from exc
+        raise ValueError(
+            "'origin' should be equal to 'epoch', 'start', 'start_day', "
+            "'end', 'end_day' or should be a Timestamp convertible type. "
+            f"Got {origin!r} instead."
+        )
+
+    @staticmethod
+    def _normalize_side(value, name, default):
+        if value is None:
+            return default
+        if value not in ("left", "right"):
+            raise ValueError(f"Unsupported value {value} for `{name}`")
+        return value
+
+    @staticmethod
+    def _normalize_offset(offset):
+        if offset is None:
+            return timedelta(0)
+        if isinstance(offset, timedelta):
+            return offset
+        if isinstance(offset, str):
+            from .._datetime.timedelta import to_timedelta
+
+            return to_timedelta(offset)
+        raise ValueError(f"Unsupported offset type: {type(offset).__name__}")
+
     def _bucket_key(self, dt):
         """生成桶 key。"""
         # 根据频率单位和倍数计算桶
         if self._freq_unit == "D":
-            return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            # N 天桶：网格 {anchor + kN 天}；closed 控闭合侧，label 控标签边
+            anchor = self._anchor
+            diff = (dt - anchor).total_seconds() / 86400.0 / self._freq_num
+            if self._closed == "left":
+                left = anchor + timedelta(days=math.floor(diff) * self._freq_num)
+            else:
+                left = anchor + timedelta(
+                    days=(math.ceil(diff) - 1) * self._freq_num
+                )
+            if self._label == "right":
+                left = left + timedelta(days=self._freq_num)
+            return left
         if self._freq_unit[:1] in ("W", "w"):
-            # pandas 3.x 'W' == 'W-SUN'：以指定星期结尾的一周，标签为该星期 00:00
+            # pandas 3.x 'W' == 'W-SUN'：以指定星期结尾的 7 天窗口；
+            # closed 控闭合侧（恰在 DOW 00:00 的点归该天结束的桶），
+            # label 控标签边（right=DOW 00:00，left=上一周期 DOW）
             end_dow = self._week_end if self._week_end is not None else 6
             delta = (end_dow - dt.weekday()) % 7
-            return (dt + timedelta(days=delta)).replace(
+            first_end = (dt + timedelta(days=delta)).replace(
                 hour=0, minute=0, second=0, microsecond=0
             )
+            period_days = self._freq_num * 7
+            if self._closed == "left" and dt == first_end:
+                # 左闭：恰在边界的点归该天开始的桶
+                first_end = first_end + timedelta(days=7)
+            if self._freq_num == 1:
+                right = first_end
+            else:
+                # N 周桶：网格锚定第一个数据点（右端点）
+                weeks = (first_end - self._anchor).days // 7
+                k = -(-weeks // self._freq_num)
+                right = self._anchor + timedelta(days=k * self._freq_num * 7)
+            if self._label == "left":
+                right = right - timedelta(days=period_days)
+            return right
         if self._freq_unit == "ME":
-            # pandas 3.x 'ME'：月末 00:00
+            # pandas 3.x 'ME'：月末 00:00；closed 控闭合侧
+            # （恰在月末 00:00 的点归该天开始的桶），
+            # label 控标签边（right=月末，left=上月末）
             import calendar
 
             last_day = calendar.monthrange(dt.year, dt.month)[1]
-            return dt.replace(
+            base = dt.replace(
                 day=last_day, hour=0, minute=0, second=0, microsecond=0
             )
+            if self._closed == "left" and dt == base:
+                nxt = base + timedelta(days=1)
+                base = nxt.replace(
+                    day=calendar.monthrange(nxt.year, nxt.month)[1]
+                )
+            if self._freq_num == 1:
+                right = base
+            else:
+                # N 月桶：右端点，网格锚定第一个数据点
+                months = (base.year - self._anchor.year) * 12 + (
+                    base.month - self._anchor.month
+                )
+                k = -(-months // self._freq_num)
+                y, m = self._anchor.year, self._anchor.month + k * self._freq_num
+                while m > 12:
+                    y, m = y + 1, m - 12
+                right = datetime(y, m, calendar.monthrange(y, m)[1])
+            if self._label == "left":
+                lm = right.month - 1
+                ly = right.year - 1 if lm == 0 else right.year
+                if lm == 0:
+                    lm = 12
+                right = datetime(ly, lm, calendar.monthrange(ly, lm)[1])
+            return right
         if self._freq_unit == "YE":
-            # pandas 3.x 'YE'：年末 00:00
-            return dt.replace(month=12, day=31, hour=0, minute=0, second=0, microsecond=0)
+            # pandas 3.x 'YE'：年末 00:00；closed/label 规则同 ME
+            base = dt.replace(month=12, day=31, hour=0, minute=0, second=0, microsecond=0)
+            if self._closed == "left" and dt == base:
+                base = base.replace(year=base.year + 1)
+            if self._freq_num == 1:
+                right = base
+            else:
+                # N 年桶：右端点，网格锚定第一个数据点
+                years = base.year - self._anchor.year
+                k = -(-years // self._freq_num)
+                right = base.replace(year=self._anchor.year + k * self._freq_num)
+            if self._label == "left":
+                right = right.replace(year=right.year - self._freq_num)
+            return right
         if self._freq_unit in ("H", "h"):
-            # 小时桶，支持倍数
+            # 小时桶：网格锚定 origin（pandas 默认 origin="start_day" 为首日午夜）
+            anchor = self._tick_anchor
+            if anchor is not None:
+                diff = (dt - anchor).total_seconds() / 3600.0 / self._freq_num
+                if self._closed == "left":
+                    left = anchor + timedelta(
+                        hours=math.floor(diff) * self._freq_num
+                    )
+                else:
+                    left = anchor + timedelta(
+                        hours=(math.ceil(diff) - 1) * self._freq_num
+                    )
+                if self._label == "right":
+                    left = left + timedelta(hours=self._freq_num)
+                return left
             hour_bucket = (dt.hour // self._freq_num) * self._freq_num
             return dt.replace(hour=hour_bucket, minute=0, second=0, microsecond=0)
         if self._freq_unit in ("T", "min", "Min", "m"):
-            # 分钟桶，支持倍数如 "5Min"
+            # 分钟桶：网格锚定 origin，支持倍数如 "5Min"
+            anchor = self._tick_anchor
+            if anchor is not None:
+                diff = (dt - anchor).total_seconds() / 60.0 / self._freq_num
+                if self._closed == "left":
+                    left = anchor + timedelta(
+                        minutes=math.floor(diff) * self._freq_num
+                    )
+                else:
+                    left = anchor + timedelta(
+                        minutes=(math.ceil(diff) - 1) * self._freq_num
+                    )
+                if self._label == "right":
+                    left = left + timedelta(minutes=self._freq_num)
+                return left
             minute_bucket = (dt.minute // self._freq_num) * self._freq_num
             return dt.replace(minute=minute_bucket, second=0, microsecond=0)
         if self._freq_unit in ("S", "s"):
-            # 秒桶，支持倍数
+            # 秒桶：网格锚定 origin
+            anchor = self._tick_anchor
+            if anchor is not None:
+                diff = (dt - anchor).total_seconds() / self._freq_num
+                if self._closed == "left":
+                    left = anchor + timedelta(
+                        seconds=math.floor(diff) * self._freq_num
+                    )
+                else:
+                    left = anchor + timedelta(
+                        seconds=(math.ceil(diff) - 1) * self._freq_num
+                    )
+                if self._label == "right":
+                    left = left + timedelta(seconds=self._freq_num)
+                return left
             second_bucket = (dt.second // self._freq_num) * self._freq_num
             return dt.replace(second=second_bucket, microsecond=0)
         return dt
@@ -177,15 +423,6 @@ class Resampler:
             # 会因时区偏移错桶（epoch 按 UTC 午夜对齐）
             if self._is_wallclock:
                 raise ValueError("wall-clock freq: use python fallback")
-            # 将索引转为 epoch 秒
-            timestamps = []
-            for dt in self._index:
-                if isinstance(dt, datetime):
-                    timestamps.append(dt.timestamp())
-                elif isinstance(dt, (int, float)):
-                    timestamps.append(float(dt))
-                else:
-                    timestamps.append(0.0)
             # 计算 freq_seconds，支持倍数
             freq_map = {
                 "h": 3600.0,
@@ -197,9 +434,41 @@ class Resampler:
             if self._freq_unit not in freq_map:
                 raise ValueError(f"unsupported freq for Rust: {self._freq_unit}")
             freq_seconds = freq_map[self._freq_unit] * self._freq_num
+            # 子天 Tick：锚点网格（pandas 默认 origin="start_day" 为首日午夜），
+            # 统一墙钟秒避免时区/epoch 近似误差；右闭桶 (g-N, g]：
+            # 取锚点相对坐标的相反数让 Rust floor，等价 ceil
+            ref = datetime(1970, 1, 1)
+            anchor = self._tick_anchor
+            anchor_secs = (
+                (anchor - ref).total_seconds() if anchor is not None else 0.0
+            )
+            timestamps = []
+            for dt in self._index:
+                if isinstance(dt, datetime):
+                    wall = (dt - ref).total_seconds()
+                    timestamps.append(
+                        anchor_secs - wall
+                        if self._closed == "right"
+                        else wall - anchor_secs
+                    )
+                elif isinstance(dt, (int, float)):
+                    timestamps.append(float(dt))
+                else:
+                    timestamps.append(0.0)
             ts_list, val_list = self._s._inner.resample(
                 timestamps, freq_seconds, aggfunc
             )
+            # 右闭：取反坐标是"桶右端"，换算到标签坐标
+            # （label 左 = 右端 - N，label 右 = 右端）
+            if self._closed == "right" and ts_list:
+                ts_list = [
+                    -b - (0.0 if self._label == "right" else freq_seconds)
+                    for b in reversed(ts_list)
+                ]
+                val_list = list(reversed(val_list))
+            elif self._label == "right" and ts_list:
+                # 左闭 + 右标签：标签是桶右端
+                ts_list = [b + freq_seconds for b in ts_list]
             # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
             if ts_list:
                 default = 0.0 if aggfunc in ("sum", "count") else None
@@ -208,10 +477,13 @@ class Resampler:
                 m = dict(zip(ts_list, val_list))
                 ts_list = full
                 val_list = [m.get(t, default) for t in full]
-            # 将 epoch 秒转回 datetime
-            from datetime import datetime as _dt
+            # 转回锚点网格 datetime（纯墙钟）
+            if anchor is not None:
+                out_index = [anchor + timedelta(seconds=ts) for ts in ts_list]
+            else:
+                from datetime import datetime as _dt
 
-            out_index = [_dt.fromtimestamp(ts) for ts in ts_list]
+                out_index = [_dt.fromtimestamp(ts) for ts in ts_list]
             out_values = [v for v in val_list]
             # 推断 dtype（count 和 sum 对整数输入应返回 int）
             result = Series(out_values, name=self._s.name, index=out_index)
@@ -285,12 +557,14 @@ class Resampler:
             (k, _agg_bucket([v for v in buckets[k] if v is not None]))
             for k in bucket_order
         ]
-        if self._is_wallclock:
+        if self._is_wallclock or self._is_tick:
             # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
             if bucket_order:
                 agg_map = dict(agg_pairs)
                 default = 0 if aggfunc in ("sum", "count") else None
-                filled = _bucket_range(bucket_order[0], bucket_order[-1], self._freq_unit)
+                filled = _bucket_range(
+                    bucket_order[0], bucket_order[-1], self._freq_unit, self._freq_num
+                )
                 agg_pairs = [(k, agg_map.get(k, default)) for k in filled]
         else:
             agg_pairs = [(k, v) for k, v in agg_pairs if v is not None]
@@ -561,6 +835,77 @@ class Resampler:
     def asfreq(self) -> _PySeries:
         """转换到指定频率 (每桶取首个非空值, 等价 first)。"""
         return self.first()
+
+    def pipe(self, func, *args, **kwargs):
+        """将 Resampler 对象传递给函数（对齐 pandas）。"""
+        return func(self, *args, **kwargs)
+
+    def get_group(self, name) -> _PySeries:
+        """获取指定桶的原始数据（对齐 pandas）。
+
+        :param name: 桶标签（datetime 或可解析的字符串）
+        """
+        from datetime import datetime as _dt
+
+        target = name
+        if isinstance(name, str):
+            try:
+                target = _dt.fromisoformat(name)
+            except ValueError:
+                pass
+        idxs = [
+            i for i, dt in enumerate(self._index) if self._bucket_key(dt) == target
+        ]
+        if not idxs:
+            raise KeyError(name)
+        return self._s.iloc[idxs]
+
+    def transform(self, func, *args, **kwargs) -> _PySeries:
+        """每行映射到所在桶的聚合值，结果索引为原始索引（对齐 pandas）。"""
+        if callable(func):
+            buckets: dict = {}
+            order: list = []
+            for i, dt in enumerate(self._index):
+                k = self._bucket_key(dt)
+                if k not in buckets:
+                    buckets[k] = []
+                    order.append(k)
+                buckets[k].append(i)
+            bucket_val = {}
+            for k in order:
+                vals = [
+                    self._values[i] for i in buckets[k] if self._values[i] is not None
+                ]
+                bucket_val[k] = func(vals, *args, **kwargs)
+        else:
+            agg = self._aggregate(func)
+            bucket_val = {idx: v for idx, v in zip(agg.index, agg.values)}
+        out = [bucket_val.get(self._bucket_key(dt)) for dt in self._index]
+        return Series(out, name=self._s.name, index=list(self._index))
+
+    def nearest(self, method: str = "nearest", limit=None) -> _PySeries:
+        """对齐桶标签取最近原始值（对齐 pandas；平局取较早者）。"""
+        import bisect
+
+        if not self._index:
+            return Series([], name=self._s.name)
+        first_key = self._bucket_key(self._index[0])
+        last_key = self._bucket_key(self._index[-1])
+        labels = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+        order = sorted(range(len(self._index)), key=lambda i: self._index[i])
+        ts = [self._index[i] for i in order]
+        out = []
+        for lab in labels:
+            j = bisect.bisect_left(ts, lab)
+            cands = ([j - 1] if j > 0 else []) + ([j] if j < len(ts) else [])
+            best_c, best_d = None, None
+            for c in cands:
+                d = abs((ts[c] - lab).total_seconds())
+                # 平局取较晚者（与 pandas libalgos.nearest 一致）
+                if best_d is None or d <= best_d:
+                    best_d, best_c = d, c
+            out.append(self._values[order[best_c]])
+        return Series(out, name=self._s.name, index=labels)
 
 
 def __getattr__(name: str):

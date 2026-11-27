@@ -591,11 +591,8 @@ def to_datetime(
     :param errors: 'raise' / 'coerce' / 'ignore'
     :return: DatetimeSeries (如果 arg 是序列) 或单个 datetime
     """
-    # 单值情况
-    if isinstance(arg, (str, int, float, datetime, date)) and not (
-        isinstance(arg, str) and "," in arg
-    ):
-        # 标量输入 -> 返回单个 datetime
+    # 单值情况（含逗号的字符串先按标量解析，失败再回退序列路径）
+    if isinstance(arg, (str, int, float, datetime, date)):
         try:
             if isinstance(arg, datetime):
                 return arg
@@ -604,6 +601,9 @@ def to_datetime(
             if isinstance(arg, (int, float)):
                 return datetime.fromtimestamp(float(arg))
             if isinstance(arg, str):
+                if not arg.strip():
+                    # 主流库: 空字符串 -> NaT（用 None 表示）
+                    return arg if errors == "ignore" else None
                 if format:
                     return datetime.strptime(arg, format)
                 return _parse_iso(arg)
@@ -612,7 +612,8 @@ def to_datetime(
                 return None
             if errors == "ignore":
                 return arg
-            raise
+            if not (isinstance(arg, str) and "," in arg):
+                raise
 
     # 序列输入 -> DatetimeSeries
     if isinstance(arg, Series):
@@ -637,7 +638,10 @@ def to_datetime(
             elif isinstance(v, (int, float)):
                 out.append(datetime.fromtimestamp(float(v)))
             elif isinstance(v, str):
-                if format:
+                if not v.strip():
+                    # 主流库: 空字符串 -> NaT（用 None 表示）
+                    out.append(v if errors == "ignore" else None)
+                elif format:
                     out.append(datetime.strptime(v, format))
                 else:
                     out.append(_parse_iso(v))
@@ -657,6 +661,19 @@ def to_datetime(
                 out.append(v)
             else:
                 raise
+
+    # 混合 naive/aware：主流库按首元素推断——raise 报错，coerce 不一致者 NaT
+    dts = [v for v in out if isinstance(v, datetime)]
+    if dts:
+        ref_aware = dts[0].tzinfo is not None
+        for i, v in enumerate(out):
+            if isinstance(v, datetime) and (v.tzinfo is not None) != ref_aware:
+                if errors == "raise":
+                    raise ValueError(
+                        "cannot mix timezone-aware and naive datetimes in one sequence"
+                    )
+                if errors == "coerce":
+                    out[i] = None
 
     # list/tuple 输入返回 DatetimeIndex（对齐 主流库）
     if isinstance(arg, (list, tuple)):

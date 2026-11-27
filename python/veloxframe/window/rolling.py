@@ -25,18 +25,108 @@ class Rolling:
     def __init__(
         self,
         series: _PySeries,
-        window: int,
+        window: Union[int, str],
         min_periods: int,
         center: bool = False,
         win_type: Optional[str] = None,
         closed: Optional[str] = None,
     ):
+        if closed is not None and closed not in ("left", "right", "both", "neither"):
+            raise ValueError("closed must be 'right', 'left', 'both' or 'neither'")
         self._s = series
         self._window = window
         self._min_periods = min_periods
         self._center = center
         self._win_type = win_type
         self._closed = closed or "right"
+        # 偏移量时间窗口 (字符串 window + datetime 索引, pandas 3.1.1)
+        self._is_offset = isinstance(window, str)
+        self._offset = 0.0
+        self._ts: list = []
+        if self._is_offset:
+            import datetime as _dt
+
+            idx = list(self._s._index)
+            if not idx or not all(isinstance(t, (_dt.datetime, _dt.date)) for t in idx):
+                raise ValueError("window must be an integer 0 or greater")
+            self._offset = self._parse_offset(window)
+            self._ts = [self._ts_seconds(t) for t in idx]
+
+    @staticmethod
+    def _parse_offset(window: str) -> float:
+        """解析偏移量字符串为秒数 (对齐 pandas 3.1.1 window 串规则, '12H' 等非法)。"""
+        import re
+
+        m = re.match(
+            r"^(\d+(?:\.\d+)?)\s*(days?|D|h|hours?|min|m|s|ms|us|µs|ns)$",
+            window.strip(),
+        )
+        if not m:
+            raise ValueError(
+                f"passed window {window} is not compatible with a datetimelike index"
+            )
+        val, unit = float(m.group(1)), m.group(2)
+        from .._datetime._common import _parse_timedelta_str
+
+        norm = {
+            "D": "D",
+            "day": "D",
+            "days": "D",
+            "h": "h",
+            "hour": "h",
+            "hours": "h",
+            "min": "min",
+            "m": "min",
+            "s": "s",
+            "ms": "ms",
+            "us": "us",
+            "µs": "us",
+            "ns": "ns",
+        }[unit]
+        return _parse_timedelta_str(f"{val:g}{norm}").total_seconds()
+
+    @staticmethod
+    def _ts_seconds(t) -> float:
+        import datetime as _dt
+
+        if isinstance(t, _dt.datetime):
+            return (t - _dt.datetime(1970, 1, 1)).total_seconds()
+        return t.toordinal() * 86400.0
+
+    def _bounds(self, i: int, n: int):
+        """整数窗口第 i 位的 (start, end) 边界 (对齐 pandas 3.1.1)。
+
+        right: [i-w+1, i]; left: [i-w, i-1]; both: [i-w, i]; neither: [i-w+1, i-1]
+        center 时边界右移 (w-1)//2 位。
+        """
+        w = self._window
+        adj = (w - 1) // 2 if self._center else 0
+        if self._closed == "left":
+            start, end = i - w + adj, i + adj
+        elif self._closed == "both":
+            start, end = i - w + adj, i + 1 + adj
+        elif self._closed == "neither":
+            start, end = i - w + 1 + adj, i + adj
+        else:  # right (默认)
+            start, end = i - w + 1 + adj, i + 1 + adj
+        return max(0, start), min(n, end)
+
+    def _offset_bounds(self, i: int):
+        """偏移量窗口第 i 位的 (lo, hi) 时间边界 (center 时各移一半)。"""
+        t = self._ts[i]
+        if self._center:
+            return t - self._offset / 2, t + self._offset / 2
+        return t - self._offset, t
+
+    def _in_bounds(self, j: int, lo: float, hi: float) -> bool:
+        t = self._ts[j]
+        if self._closed == "right":
+            return lo < t <= hi
+        if self._closed == "left":
+            return lo <= t < hi
+        if self._closed == "both":
+            return lo <= t <= hi
+        return lo < t < hi  # neither
 
     def _apply(self, func) -> _PySeries:
         """应用窗口函数 func(window_values) -> scalar。"""
@@ -44,6 +134,7 @@ class Rolling:
 
         values = self._s.values
         n = len(values)
+
         out = []
 
         # 计算权重 (如果指定了 win_type)
@@ -71,24 +162,12 @@ class Rolling:
                 raise ValueError(f"unsupported window type: {self._win_type}")
 
         for i in range(n):
-            if self._center:
-                start = max(0, i - self._window // 2)
-                end = min(n, i + self._window // 2 + 1)
+            if self._is_offset:
+                lo, hi = self._offset_bounds(i)
+                win = [values[j] for j in range(n) if self._in_bounds(j, lo, hi)]
             else:
-                start = max(0, i - self._window + 1)
-                end = i + 1
-
-            win = values[start:end]
-
-            # 根据 closed 参数调整
-            if self._closed == "left":
-                if len(win) > 0:
-                    win = win[:-1]
-            elif self._closed == "neither":
-                if len(win) >= 2:
-                    win = win[1:-1]
-                else:
-                    win = []
+                start, end = self._bounds(i, n)
+                win = values[start:end]
 
             non_null = [v for v in win if v is not None]
             if len(non_null) < self._min_periods:
@@ -107,7 +186,13 @@ class Rolling:
 
     def sum(self) -> _PySeries:
         # 优先调用 Rust 层（仅支持默认参数: center=False, win_type=None, closed=right）
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 result = self._s._inner.rolling_sum(self._window, self._min_periods)
                 return Series(result, name=self._s.name, index=self._s._index)
@@ -121,7 +206,13 @@ class Rolling:
 
     def mean(self) -> _PySeries:
         # 优先调用 Rust 层（仅支持默认参数: center=False, win_type=None, closed=right）
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 result = self._s._inner.rolling_mean(self._window, self._min_periods)
                 return Series(result, name=self._s.name, index=self._s._index)
@@ -143,7 +234,13 @@ class Rolling:
 
     def min(self) -> _PySeries:
         # 优先调用 Rust 层（仅支持默认参数: center=False, win_type=None, closed=right）
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 result = self._s._inner.rolling_min(self._window, self._min_periods)
                 return Series(result, name=self._s.name, index=self._s._index)
@@ -158,7 +255,13 @@ class Rolling:
 
     def max(self) -> _PySeries:
         # 优先调用 Rust 层（仅支持默认参数: center=False, win_type=None, closed=right）
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 result = self._s._inner.rolling_max(self._window, self._min_periods)
                 return Series(result, name=self._s.name, index=self._s._index)
@@ -173,7 +276,13 @@ class Rolling:
 
     def std(self) -> _PySeries:
         # 优先调用 Rust 层（仅支持默认参数: center=False, win_type=None, closed=right）
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 result = self._s._inner.rolling_std(self._window, self._min_periods)
                 return Series(result, name=self._s.name, index=self._s._index)
@@ -185,7 +294,7 @@ class Rolling:
             if len(nums) < 2:
                 return None
             m = sum(nums) / len(nums)
-            var = sum((x - m) ** 2 for x in nums) / len(nums)
+            var = sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
             return var**0.5
 
         return self._apply(f)
@@ -196,7 +305,7 @@ class Rolling:
             if len(nums) < 2:
                 return None
             m = sum(nums) / len(nums)
-            return sum((x - m) ** 2 for x in nums) / len(nums)
+            return sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
 
         return self._apply(f)
 
@@ -212,17 +321,21 @@ class Rolling:
         return self._apply(f)
 
     def count(self) -> _PySeries:
+        # pandas 3.1.1: min_periods 按窗口跨度 (可用位置数) 校验, 输出非空计数
         values = self._s.values
         n = len(values)
         out = []
         for i in range(n):
-            start = max(0, i - self._window + 1)
-            win = values[start : i + 1]  # noqa
-            cnt = sum(1 for v in win if v is not None)
-            if cnt < self._min_periods:
+            if self._is_offset:
+                lo, hi = self._offset_bounds(i)
+                win = [values[j] for j in range(n) if self._in_bounds(j, lo, hi)]
+            else:
+                start, end = self._bounds(i, n)
+                win = values[start:end]
+            if len(win) < self._min_periods:
                 out.append(None)
             else:
-                out.append(cnt)
+                out.append(sum(1 for v in win if v is not None))
         return Series(out, name=self._s.name, index=self._s._index)
 
     def corr(self, other: _PySeries) -> _PySeries:
@@ -234,9 +347,9 @@ class Rolling:
         n = len(values_a)
         out = []
         for i in range(n):
-            start = max(0, i - self._window + 1)
-            wa = values_a[start : i + 1]  # noqa
-            wb = values_b[start : i + 1]  # noqa
+            start, end = self._bounds(i, n)
+            wa = values_a[start:end]
+            wb = values_b[start:end]
             pairs = [(a, b) for a, b in zip(wa, wb) if a is not None and b is not None]
             if len(pairs) < self._min_periods or len(pairs) < 2:
                 out.append(None)
@@ -261,9 +374,9 @@ class Rolling:
         n = len(values_a)
         out = []
         for i in range(n):
-            start = max(0, i - self._window + 1)
-            wa = values_a[start : i + 1]  # noqa
-            wb = values_b[start : i + 1]  # noqa
+            start, end = self._bounds(i, n)
+            wa = values_a[start:end]
+            wb = values_b[start:end]
             pairs = [(a, b) for a, b in zip(wa, wb) if a is not None and b is not None]
             if len(pairs) < self._min_periods or len(pairs) < 2:
                 out.append(None)
@@ -360,7 +473,13 @@ class Rolling:
         from ..dataframe import DataFrame
 
         rows = None
-        if not self._center and self._win_type is None and self._closed == "right":
+        if (
+            isinstance(self._window, int)
+            and self._window > 0
+            and not self._center
+            and self._win_type is None
+            and self._closed == "right"
+        ):
             try:
                 rows = self._s._inner.rolling_ohlc(self._window, self._min_periods)
             except Exception:

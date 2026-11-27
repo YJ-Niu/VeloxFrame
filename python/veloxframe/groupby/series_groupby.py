@@ -529,6 +529,130 @@ class SeriesGroupBy:
         items = self._groups.get(name, [])
         return Series([v for _, v in items], name=self._s.name)
 
+    def pipe(self, func, *args, **kwargs):
+        """将分组对象传递给函数（对齐 pandas）。"""
+        return func(self, *args, **kwargs)
+
+    def nlargest(self, n: int = 5, keep: str = "first") -> Series:
+        """每组最大的 n 个值（降序），结果索引为 (组键, 原始索引)。"""
+        return self._top_bottom(n, keep, True, "nlargest")
+
+    def nsmallest(self, n: int = 5, keep: str = "first") -> Series:
+        """每组最小的 n 个值（升序），结果索引为 (组键, 原始索引)。"""
+        return self._top_bottom(n, keep, False, "nsmallest")
+
+    def _top_bottom(self, n, keep, descending: bool, op: str) -> Series:
+        if keep not in ("first", "last", "all"):
+            raise ValueError('keep must be either "first", "last" or "all"')
+        from ..indexes import MultiIndex
+
+        mi_tuples: list = []
+        out_vals: list = []
+        for key in self._sorted_keys(list(self._groups.keys())):
+            items = [(pos, v) for pos, v in self._groups[key] if v is not None]
+            if any(not isinstance(v, (int, float)) for _, v in items):
+                raise TypeError(
+                    f"Cannot use method '{op}' with dtype {self._s.dtype}"
+                )
+            if not items:
+                continue
+            if descending:
+                order = sorted(
+                    range(len(items)), key=lambda k: (-items[k][1], items[k][0])
+                )
+            else:
+                order = sorted(
+                    range(len(items)), key=lambda k: (items[k][1], items[k][0])
+                )
+            if n >= len(order):
+                sel = order
+            else:
+                bv = items[order[n - 1]][1]
+                if descending:
+                    above = [k for k in order if items[k][1] > bv]
+                else:
+                    above = [k for k in order if items[k][1] < bv]
+                block = [k for k in order if items[k][1] == bv]
+                need = n - len(above)
+                if keep == "first":
+                    sel = above + block[:need]
+                elif keep == "last":
+                    sel = above + block[-need:]
+                else:  # "all"
+                    sel = above + block
+            for k in sel:
+                pos, v = items[k]
+                mi_tuples.append((key, self._s._index[pos]))
+                out_vals.append(v)
+        return Series(
+            out_vals, name=self._s.name, index=MultiIndex.from_tuples(mi_tuples)
+        )
+
+    def unique(self) -> Series:
+        """每组唯一值（首次出现顺序，含 NaN），结果索引为组键（对齐 pandas）。"""
+        keys: list = []
+        out: list = []
+        for key in self._sorted_keys(list(self._groups.keys())):
+            seen: list = []
+            for _, v in self._groups[key]:
+                if v is None:
+                    if None not in seen:
+                        seen.append(None)
+                elif not any(x is not None and x == v for x in seen):
+                    seen.append(v)
+            keys.append(key)
+            out.append(seen)
+        return Series(out, name=self._s.name, index=keys, dtype="object")
+
+    def sample(
+        self,
+        n=None,
+        frac=None,
+        replace: bool = False,
+        random_state=None,
+        axis: int = 0,
+    ) -> Series:
+        """每组随机抽样（对齐 pandas 语义；随机流内部实现与 pandas 不同）。"""
+        import random as _random
+
+        if n is None and frac is None:
+            n = 1
+        if n is not None and frac is not None:
+            raise ValueError("Please enter a value for `frac` OR `n`, not both")
+        if n is not None and n < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `n` >= 0."
+            )
+        if frac is not None and frac < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `frac` >= 0."
+            )
+        if frac is not None and frac > 1 and not replace:
+            raise ValueError(
+                "Replace has to be set to `True` when upsampling the population "
+                "`frac` > 1."
+            )
+        rng = _random.Random(random_state)
+        out_idx: list = []
+        out_vals: list = []
+        for _key in self._sorted_keys(list(self._groups.keys())):
+            items = self._groups[_key]
+            size = len(items)
+            k = n if n is not None else int(round(frac * size))
+            if k > size and not replace:
+                raise ValueError(
+                    "Cannot take a larger sample than population when 'replace=False'"
+                )
+            if replace:
+                picks = rng.choices(range(size), k=k)
+            else:
+                picks = sorted(rng.sample(range(size), k))
+            for p in picks:
+                pos, v = items[p]
+                out_idx.append(self._s._index[pos])
+                out_vals.append(v)
+        return Series(out_vals, name=self._s.name, index=out_idx)
+
     @property
     def groups(self) -> dict:
         """返回 {分组键: [(索引, 值)]} 字典。"""

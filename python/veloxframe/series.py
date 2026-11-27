@@ -4542,7 +4542,7 @@ class Series:
 
     def rolling(
         self,
-        window: int,
+        window: Union[int, str],
         min_periods: Optional[int] = None,
         center: bool = False,
         win_type: Optional[str] = None,
@@ -4550,62 +4550,97 @@ class Series:
     ) -> "Rolling":
         """返回 Rolling 窗口对象。
 
-        :param window: 窗口大小
-        :param min_periods: 最少非空值数 (默认 = window)
+        :param window: 窗口大小 (int) 或时间偏移串 (datetime 索引, 如 '2D'/'12h')
+        :param min_periods: 最少非空值数 (int 窗口默认 = window; 偏移窗默认 1)
         :param center: 是否居中窗口
         :param win_type: 窗口类型 (boxcar/triang/blackman 等)
         :param closed: 闭合方式 (right/left/both/neither)
         """
-        if window < 1:
-            raise ValueError("window must be >= 1")
-        if min_periods is None:
-            min_periods = window
+        if isinstance(window, str):
+            if min_periods is None:
+                min_periods = 1
+        else:
+            if window < 0:
+                raise ValueError("window must be an integer 0 or greater")
+            if min_periods is None:
+                min_periods = window
         return Rolling(
             self, window, min_periods, center=center, win_type=win_type, closed=closed
         )
 
     def expanding(self, min_periods: int = 1) -> "Expanding":
         """返回 Expanding 窗口对象。"""
-        if min_periods < 1:
-            raise ValueError("min_periods must be >= 1")
+        if min_periods < 0:
+            raise ValueError("min_periods must be >= 0")
         return Expanding(self, min_periods)
 
     def ewm(
         self,
-        alpha: Optional[float] = None,
-        span: Optional[int] = None,
-        halflife: Optional[float] = None,
         com: Optional[float] = None,
+        span: Optional[float] = None,
+        halflife: Optional[float] = None,
+        alpha: Optional[float] = None,
+        min_periods: int = 0,
         adjust: bool = True,
+        ignore_na: bool = False,
     ) -> "EWM":
-        """返回 EWM 指数加权移动窗口对象 (v1.4.0)。
+        """返回 EWM 指数加权移动窗口对象 (pandas 3.1.1 对齐)。
 
-        :param alpha: 平滑因子 (0 < alpha <= 1)
-        :param span: N 日跨度，alpha = 2/(span+1)
-        :param halflife: 半衰期，alpha = 1 - exp(-log(2)/halflife)
         :param com: 质心，alpha = 1/(com+1)
+        :param span: N 日跨度，alpha = 2/(span+1)
+        :param halflife: 半衰期，alpha = 1 - exp(-ln(2)/halflife)
+        :param alpha: 平滑因子 (0 < alpha <= 1)
+        :param min_periods: 最少非空值数
         :param adjust: 是否使用调整因子
+        :param ignore_na: 缺失值是否不计入权重衰减
         :return: EWM 对象
         """
         return EWM(
-            self, alpha=alpha, span=span, halflife=halflife, com=com, adjust=adjust
+            self,
+            com=com,
+            span=span,
+            halflife=halflife,
+            alpha=alpha,
+            min_periods=min_periods,
+            adjust=adjust,
+            ignore_na=ignore_na,
         )
 
-    def resample(self, freq: str) -> "Resampler":
-        """时间序列重采样 (简化版 v1.0.0)。
+    def resample(
+        self,
+        rule,
+        closed=None,
+        label=None,
+        convention="start",
+        on=None,
+        level=None,
+        origin="start_day",
+        offset=None,
+        group_keys: bool = False,
+    ) -> "Resampler":
+        """时间序列重采样 (pandas 3.x 对齐)。
 
-        :param freq: 频率字符串 ('D'日, 'W'周, 'M'月, 'Y'年, 'H'时)
+        :param rule: 频率字符串 ('D'日, 'W'周, 'ME'月末, 'YE'年末, 'h'时, 'min'分)
+        :param origin: 桶网格锚点 'epoch'/'start'/'start_day'/'end'/'end_day' 或时间
         :return: Resampler 对象，可调用 .sum()/.mean() 等聚合方法
         """
         from datetime import datetime
 
-        # 解析 index -> datetime
+        if (
+            convention != "start"
+            or on is not None
+            or level is not None
+            or group_keys
+        ):
+            raise NotImplementedError(
+                "resample: convention/on/level/group_keys are not yet supported"
+            )
         index = self._index if self._index is not None else list(range(len(self)))
         if not all(isinstance(i, datetime) for i in index):
             raise TypeError(
                 "resample requires a datetime index; " "use to_datetime() to convert"
             )
-        return Resampler(self, freq, index)
+        return Resampler(self, rule, index, origin, closed, label, offset)
 
     # ---------- 填充 / 插值 ----------
 

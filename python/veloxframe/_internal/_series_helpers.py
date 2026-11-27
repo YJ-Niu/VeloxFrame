@@ -120,6 +120,10 @@ class _DtypeScalar:
     def __abs__(self):
         return abs(self._value)
 
+    def __iter__(self):
+        # 代理可迭代性到包装值（如 object 序列取出的 list），与裸标量语义一致
+        return iter(self._value)
+
     def __getattr__(self, name):
         """代理到包装的原始值，使标量可访问其属性（如 Period.freq / datetime.year）。
 

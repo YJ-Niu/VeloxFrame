@@ -1237,6 +1237,54 @@ class DataFrameGroupBy:
             keep_indices.extend(idxs[-n:] if n <= len(idxs) else idxs)
         return self._df.iloc[keep_indices]
 
+    def pipe(self, func, *args, **kwargs):
+        """将分组对象传递给函数（对齐 pandas）。"""
+        return func(self, *args, **kwargs)
+
+    def sample(
+        self,
+        n=None,
+        frac=None,
+        replace: bool = False,
+        random_state=None,
+        axis: int = 0,
+    ) -> "DataFrame":
+        """每组随机抽样（对齐 pandas 语义；随机流内部实现与 pandas 不同）。"""
+        import random as _random
+
+        if n is None and frac is None:
+            n = 1
+        if n is not None and frac is not None:
+            raise ValueError("Please enter a value for `frac` OR `n`, not both")
+        if n is not None and n < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `n` >= 0."
+            )
+        if frac is not None and frac < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `frac` >= 0."
+            )
+        if frac is not None and frac > 1 and not replace:
+            raise ValueError(
+                "Replace has to be set to `True` when upsampling the population "
+                "`frac` > 1."
+            )
+        rng = _random.Random(random_state)
+        rows: list = []
+        for _key, idxs in self._groups.items():
+            size = len(idxs)
+            k = n if n is not None else int(round(frac * size))
+            if k > size and not replace:
+                raise ValueError(
+                    "Cannot take a larger sample than population when 'replace=False'"
+                )
+            if replace:
+                picks = rng.choices(range(size), k=k)
+            else:
+                picks = sorted(rng.sample(range(size), k))
+            rows.extend(idxs[p] for p in picks)
+        return self._df.iloc[rows]
+
     def idxmax(self) -> "DataFrame":
         """分组最大值索引。"""
         other_cols = [c for c in self._df._columns if c not in self._by]

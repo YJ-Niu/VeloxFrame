@@ -79,7 +79,7 @@ class Expanding:
             if len(nums) < 2:
                 return None
             m = sum(nums) / len(nums)
-            return (sum((x - m) ** 2 for x in nums) / len(nums)) ** 0.5
+            return (sum((x - m) ** 2 for x in nums) / (len(nums) - 1)) ** 0.5
 
         return self._apply(f)
 
@@ -89,7 +89,7 @@ class Expanding:
             if len(nums) < 2:
                 return None
             m = sum(nums) / len(nums)
-            return sum((x - m) ** 2 for x in nums) / len(nums)
+            return sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
 
         return self._apply(f)
 

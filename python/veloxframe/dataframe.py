@@ -10547,8 +10547,8 @@ class DataFrame:
                 )
             if on not in self._columns:
                 raise ValueError(f"on column {on!r} not found")
-        if window < 1:
-            raise ValueError("window must be >= 1")
+        if not isinstance(window, str) and window < 0:
+            raise ValueError("window must be an integer 0 or greater")
         return _DataFrameRolling(
             self,
             window=window,
@@ -10598,11 +10598,13 @@ class DataFrame:
         """
         return _DataFrameEWM(
             self,
-            alpha=alpha,
+            com=com,
             span=span,
             halflife=halflife,
-            com=com,
+            alpha=alpha,
+            min_periods=min_periods,
             adjust=adjust,
+            ignore_na=ignore_na,
         )
 
     def resample(
@@ -10617,14 +10619,19 @@ class DataFrame:
         on=None,
         level=None,
         base: int = 0,
+        origin="start_day",
         offset=None,
         group_keys: bool = False,
         **kwargs,
     ) -> "_DataFrameResampler":
         """时间序列重采样 (pandas 对齐)。
 
-        :param rule: 频率字符串 ('D'日, 'W'周, 'M'月, 'Y'年, 'H'时)
-        :param on: 按指定列重采样 (暂不支持)
+        :param rule: 频率字符串 ('D'日, 'W'周, 'ME'月末, 'YE'年末, 'h'时, 'min'分)
+        :param on: 按指定列重采样
+        :param origin: 桶网格锚点 'epoch'/'start'/'start_day'/'end'/'end_day' 或时间
+        :param closed: 桶区间闭合侧 'left'/'right'
+        :param label: 桶标签边 'left'/'right'
+        :param offset: 桶网格位移（timedelta 或可解析字符串）
         :return: _DataFrameResampler 重采样对象，可调用 .sum()/.mean() 等
         :raises TypeError: index 非 datetime
         """
@@ -10649,13 +10656,30 @@ class DataFrame:
                     ) from exc
                 if not all(isinstance(v, datetime) for v in on_vals if v is not None):
                     raise TypeError("resample(on=...) requires a datetime column")
-            return _DataFrameResampler(self, rule, on_vals, on_column=on)
+            return _DataFrameResampler(
+                self,
+                rule,
+                on_vals,
+                on_column=on,
+                origin=origin,
+                closed=closed,
+                label=label,
+                offset=offset,
+            )
         index = self._index if self._index is not None else list(range(self._nrows))
         if not all(isinstance(i, datetime) for i in index):
             raise TypeError(
                 "resample requires a datetime index; use to_datetime() to convert"
             )
-        return _DataFrameResampler(self, rule, index)
+        return _DataFrameResampler(
+            self,
+            rule,
+            index,
+            origin=origin,
+            closed=closed,
+            label=label,
+            offset=offset,
+        )
 
     def asof(self, where):
         """返回 index <= where 的最后一行 (pandas 2.1+，要求索引单调)。
@@ -11185,30 +11209,48 @@ class _DataFrameEWM(_DataFrameWindowBase):
     def __init__(
         self,
         df: DataFrame,
-        alpha: Optional[float] = None,
-        span: Optional[int] = None,
-        halflife: Optional[float] = None,
         com: Optional[float] = None,
+        span: Optional[float] = None,
+        halflife: Optional[float] = None,
+        alpha: Optional[float] = None,
+        min_periods: int = 0,
         adjust: bool = True,
+        ignore_na: bool = False,
     ):
         super().__init__(
             df,
-            alpha=alpha,
+            com=com,
             span=span,
             halflife=halflife,
-            com=com,
+            alpha=alpha,
+            min_periods=min_periods,
             adjust=adjust,
+            ignore_na=ignore_na,
         )
 
 
 class _DataFrameResampler:
     """DataFrame.resample 重采样对象：逐列委托 Series.resample，结果索引取首个列。"""
 
-    def __init__(self, df: DataFrame, rule: str, index: list, on_column=None):
+    def __init__(
+        self,
+        df: DataFrame,
+        rule: str,
+        index: list,
+        on_column=None,
+        origin="start_day",
+        closed=None,
+        label=None,
+        offset=None,
+    ):
         self._df = df
         self._rule = rule
         self._index = index
         self._on_column = on_column
+        self._origin = origin
+        self._closed = closed
+        self._label = label
+        self._offset = offset
 
     def _collect(self, op: str, *args, **kwargs) -> DataFrame:
         out: Dict[str, list] = {}
@@ -11225,7 +11267,13 @@ class _DataFrameResampler:
                 )
             else:
                 s = self._df._get_column_as_series(c)
-            r = s.resample(self._rule)
+            r = s.resample(
+                self._rule,
+                origin=self._origin,
+                closed=self._closed,
+                label=self._label,
+                offset=self._offset,
+            )
             result = getattr(r, op)(*args, **kwargs)
             out[c] = result.to_list()
             if result_index is None and result._index is not None:

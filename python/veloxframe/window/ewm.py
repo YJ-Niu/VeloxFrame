@@ -1,6 +1,7 @@
 """EWM 指数加权
 
 由 veloxframe/series.py 拆分而来。
+公式对齐 pandas 3.1.1 (cython/numba 状态机 + 权重公式, 含 comass==1 哨兵分支)。
 """
 
 from __future__ import annotations
@@ -14,363 +15,369 @@ from typing import Any, Optional, Union
 
 
 class EWM:
-    """指数加权移动窗口。
-
-    EWM 通过衰减因子 alpha 对历史值进行加权平均，越近的值权重越大。
+    """指数加权移动窗口 (pandas 3.1.1 对齐)。
 
     Parameters
     ----------
     series : Series
         输入序列。
-    alpha : float, optional
-        平滑因子 (0 < alpha <= 1)。
-    span : int, optional
-        N 日跨度，alpha = 2/(span+1)。
-    halflife : float, optional
-        半衰期，alpha = 1 - exp(-log(2)/halflife)。
     com : float, optional
         质心，alpha = 1/(com+1)。
+    span : float, optional
+        跨度，alpha = 2/(span+1)。
+    halflife : float, optional
+        半衰期，alpha = 1 - exp(-ln(2)/halflife)。
+    alpha : float, optional
+        平滑因子 (0 < alpha <= 1)。
+    min_periods : int, default 0
+        产生值所需的最少非空观测数。
     adjust : bool, default True
-        是否使用调整因子（除以权重和）。
+        是否除以衰减调整因子。
+    ignore_na : bool, default False
+        缺失值是否不计入权重衰减。
 
     Examples:
         >>> s = Series([1, 2, 3, 4, 5])
-        >>> s.ewm(span=3).mean().values
+        >>> s.ewm(span=3, adjust=False).mean().values
         [1.0, 1.5, 2.25, 3.125, 4.0625]
     """
 
     def __init__(
         self,
         series,
-        alpha: Optional[float] = None,
-        span: Optional[int] = None,
-        halflife: Optional[float] = None,
         com: Optional[float] = None,
+        span: Optional[float] = None,
+        halflife: Optional[float] = None,
+        alpha: Optional[float] = None,
+        min_periods: int = 0,
         adjust: bool = True,
+        ignore_na: bool = False,
     ):
         import math
 
         self._s = series
         self._adjust = adjust
+        self._ignore_na = ignore_na
+        self._min_periods = 1 if min_periods is None else max(int(min_periods), 1)
 
-        # 解析 alpha
-        if alpha is not None:
-            if not (0 < alpha <= 1):
-                raise ValueError("alpha must be in (0, 1]")
-            self._alpha = alpha
+        # 解析衰减参数 (报错文案与 pandas 3.1.1 逐字一致)
+        n_specified = sum(v is not None for v in (com, span, halflife, alpha))
+        if n_specified > 1:
+            raise ValueError(
+                "comass, span, halflife, and alpha are mutually exclusive"
+            )
+        if com is not None:
+            if com < 0:
+                raise ValueError("comass must satisfy: comass >= 0")
+            comass = float(com)
         elif span is not None:
             if span < 1:
-                raise ValueError("span must be >= 1")
-            self._alpha = 2.0 / (span + 1)
+                raise ValueError("span must satisfy: span >= 1")
+            comass = (float(span) - 1.0) / 2.0
         elif halflife is not None:
             if halflife <= 0:
-                raise ValueError("halflife must be > 0")
-            self._alpha = 1.0 - math.exp(-math.log(2) / halflife)
-        elif com is not None:
-            if com < 0:
-                raise ValueError("com must be >= 0")
-            self._alpha = 1.0 / (com + 1)
+                raise ValueError("halflife must satisfy: halflife > 0")
+            decay = 1.0 - math.exp(math.log(0.5) / halflife)
+            comass = 1.0 / decay - 1.0
+        elif alpha is not None:
+            if alpha <= 0 or alpha > 1:
+                raise ValueError("alpha must satisfy: 0 < alpha <= 1")
+            comass = (1.0 - float(alpha)) / float(alpha)
         else:
-            raise ValueError("Must provide one of: alpha, span, halflife, com")
+            raise ValueError("Must pass one of comass, span, halflife, or alpha")
 
-    def _get_weights(self, n: int) -> list:
-        """计算衰减权重 (w_k = (1-alpha)^(n-1-k) for k=0..n-1)。"""
-        # 使用列表推导式替代显式 for 循环
-        alpha = self._alpha
-        return [(1 - alpha) ** (n - 1 - k) for k in range(n)]
+        self._comass = comass
+        self._alpha = 1.0 / (1.0 + comass)
+        self._beta = 1.0 - self._alpha
+        # comass == 1 哨兵 (等价 span=3 / alpha=0.5):
+        # pandas 非调整分支改用 new_wt = 1 - old_wt
+        self._com_eq_1 = comass == 1.0
+
+    # ---------- mean / sum (cython/numba 状态机) ----------
+
+    def _mean_values(self) -> list:
+        values = self._s.values
+        n = len(values)
+        alpha, beta = self._alpha, self._beta
+        mp = self._min_periods
+        adjust = self._adjust
+        ignore_na = self._ignore_na
+        out = [None] * n
+        nobs = 0
+        weighted = None
+        old_wt = 1.0
+        for i in range(n):
+            v = values[i]
+            is_obs = v is not None
+            if is_obs:
+                nobs += 1
+            if weighted is not None:
+                if is_obs or not ignore_na:
+                    old_wt *= beta
+                    if adjust:
+                        new_wt = 1.0
+                    elif self._com_eq_1:
+                        new_wt = 1.0 - old_wt
+                    else:
+                        new_wt = alpha
+                    if is_obs:
+                        if weighted != v:
+                            weighted = (old_wt * weighted + new_wt * float(v)) / (
+                                old_wt + new_wt
+                            )
+                        if adjust:
+                            old_wt += new_wt
+                        else:
+                            old_wt = 1.0
+            elif is_obs:
+                weighted = float(v)
+            out[i] = weighted if nobs >= mp else None
+        return out
+
+    def _sum_values(self) -> list:
+        values = self._s.values
+        n = len(values)
+        beta = self._beta
+        mp = self._min_periods
+        ignore_na = self._ignore_na
+        out = [None] * n
+        nobs = 0
+        weighted = None
+        for i in range(n):
+            v = values[i]
+            is_obs = v is not None
+            if is_obs:
+                nobs += 1
+            if weighted is not None:
+                if is_obs or not ignore_na:
+                    weighted *= beta
+                    if is_obs:
+                        weighted += float(v)
+            elif is_obs:
+                weighted = float(v)
+            out[i] = weighted if nobs >= mp else None
+        return out
+
+    # ---------- var / cov / corr (权重公式) ----------
+
+    def _moment_values(self, other_values: list, bias: bool) -> list:
+        """逐位置协方差 cov(x, other); other 与 x 相同时即方差。
+
+        adjust=True:  权重 w_k = beta^(i-k) (缺失位照常衰减) 或
+                      beta^(有效步数) (ignore_na=True);
+                      var = S/(W - W2/W) (bias=False) 或 S/W (bias=True)。
+        adjust=False: 递归权重 (旧权重每步乘 beta, 新权重 = alpha;
+                      comass==1 时新权重 = 1 - old_wt);
+                      权重和不为 1 (缺失间隔) 时归一化后同公式。
+        """
+        values = self._s.values
+        n = len(values)
+        beta = self._beta
+        mp = self._min_periods
+        ignore_na = self._ignore_na
+        out = [None] * n
+
+        if self._adjust:
+            nobs = 0
+            for i in range(n):
+                v = values[i]
+                if v is not None:
+                    nobs += 1
+                if nobs < mp or v is None:
+                    out[i] = out[i - 1] if i > 0 else None
+                    continue
+                pairs: list = []
+                ws: list = []
+                if ignore_na:
+                    pairs = [
+                        (a, b)
+                        for a, b in zip(values[: i + 1], other_values[: i + 1])
+                        if a is not None and b is not None
+                    ]
+                    m = len(pairs)
+                    ws = [beta ** (m - 1 - k) for k in range(m)]
+                else:
+                    for k in range(i + 1):
+                        a = values[k]
+                        b = other_values[k]
+                        if a is not None and b is not None:
+                            pairs.append((a, b))
+                            ws.append(beta ** (i - k))
+                if not pairs:
+                    out[i] = out[i - 1] if i > 0 else None
+                    continue
+                W = sum(ws)
+                W2 = sum(w * w for w in ws)
+                ma = sum(w * a for w, (a, b) in zip(ws, pairs)) / W
+                mb = sum(w * b for w, (a, b) in zip(ws, pairs)) / W
+                S = sum(w * (a - ma) * (b - mb) for w, (a, b) in zip(ws, pairs))
+                if bias:
+                    out[i] = S / W
+                else:
+                    den = W - W2 / W
+                    out[i] = S / den if den > 0 else None
+        else:
+            ws: list = []
+            vals_a: list = []
+            vals_b: list = []
+            ma = mb = None
+            old_wt = 1.0
+            nobs = 0
+            for i in range(n):
+                a = values[i]
+                b = other_values[i]
+                is_obs = a is not None and b is not None
+                if is_obs:
+                    nobs += 1
+                if ma is not None:
+                    if is_obs or not ignore_na:
+                        old_wt *= beta
+                        ws = [w * beta for w in ws]
+                        if is_obs:
+                            new_wt = (
+                                1.0 - old_wt if self._com_eq_1 else self._alpha
+                            )
+                            nma = (old_wt * ma + new_wt * float(a)) / (
+                                old_wt + new_wt
+                            )
+                            nmb = (old_wt * mb + new_wt * float(b)) / (
+                                old_wt + new_wt
+                            )
+                            ws.insert(0, new_wt)
+                            vals_a.insert(0, float(a))
+                            vals_b.insert(0, float(b))
+                            ma, mb = nma, nmb
+                            old_wt = 1.0
+                elif is_obs:
+                    ma, mb = float(a), float(b)
+                    vals_a = [float(a)]
+                    vals_b = [float(b)]
+                    ws = [1.0]
+                    old_wt = 1.0
+                if nobs < mp or ma is None or not is_obs:
+                    out[i] = out[i - 1] if i > 0 else None
+                    continue
+                mass = sum(ws)
+                if mass <= 0:
+                    out[i] = out[i - 1] if i > 0 else None
+                    continue
+                if mass != 1.0:
+                    ws = [w / mass for w in ws]
+                ma2 = sum(w * a for w, a in zip(ws, vals_a))
+                mb2 = sum(w * b for w, b in zip(ws, vals_b))
+                S = sum(
+                    w * (a - ma2) * (b - mb2) for w, a, b in zip(ws, vals_a, vals_b)
+                )
+                if bias:
+                    out[i] = S
+                else:
+                    W2 = sum(w * w for w in ws)
+                    den = 1.0 - W2
+                    out[i] = S / den if den > 0 else None
+        return out
+
+    # ---------- 公共方法 ----------
 
     def mean(self):
         """指数加权均值。"""
-        # 优先调用 Rust 层（仅支持非调整版 adjust=False，使用递推公式）
-        if not self._adjust:
-            try:
-                result = self._s._inner.ewm_mean(self._alpha, 0)
-                return Series(result, name=self._s.name, index=self._s._index)
-            except Exception:
-                pass
-
-        # 回退到 Python 实现
-        values = self._s.values
-        n = len(values)
-
-        def _mean_at(i):
-            """计算第 i 位的指数加权均值。"""
-            win = values[: i + 1]
-            non_null = [(k, v) for k, v in enumerate(win) if v is not None]
-            if not non_null:
-                return None
-            if self._adjust:
-                # 调整版: sum(w_k * x_k) / sum(w_k)
-                weights = self._get_weights(i + 1)
-                num = sum(weights[k] * v for k, v in non_null)
-                den = sum(weights[k] for k, _ in non_null)
-                return num / den if den > 0 else None
-            # 非调整版: 递推公式
-            return self._mean_recursive(non_null)
-
-        # 使用列表推导式替代显式 for 循环
-        out = [_mean_at(i) for i in range(n)]
-        return Series(out, name=self._s.name, index=self._s._index)
+        return Series(self._mean_values(), name=self._s.name, index=self._s._index)
 
     def sum(self):
-        """指数加权求和。"""
-        # 优先调用 Rust 层（仅支持非调整版 adjust=False，使用递推公式）
+        """指数加权和 (adjust=False 未实现, 与 pandas 3.1.1 一致)。"""
         if not self._adjust:
-            try:
-                result = self._s._inner.ewm_sum(self._alpha, 0)
-                return Series(result, name=self._s.name, index=self._s._index)
-            except Exception:
-                pass
+            raise NotImplementedError(
+                "sum is not implemented with adjust=False"
+            )
+        return Series(self._sum_values(), name=self._s.name, index=self._s._index)
 
-        # 回退到 Python 实现
+    def var(self, bias: bool = False):
+        """指数加权方差。"""
         values = self._s.values
-        n = len(values)
-        out = []
-        for i in range(n):
-            win = values[: i + 1]
-            non_null = [(k, v) for k, v in enumerate(win) if v is not None]
-            if not non_null:
-                out.append(None)
-                continue
-            if self._adjust:
-                # 调整版: sum(w_k * x_k)（不归一化）
-                weights = self._get_weights(i + 1)
-                out.append(sum(weights[k] * v for k, v in non_null))
-            else:
-                # 非调整版: 递推 y_t = (1-alpha)*y_{t-1} + alpha*x_t
-                y = None
-                for _, v in non_null:
-                    y = v if y is None else (1 - self._alpha) * y + self._alpha * v
-                out.append(y)
-        return Series(out, name=self._s.name, index=self._s._index)
+        return Series(
+            self._moment_values(values, bias),
+            name=self._s.name,
+            index=self._s._index,
+        )
 
-    def _mean_recursive(self, non_null):
-        """非调整版 EWM 均值的递推计算。"""
-        result = None
-        alpha = self._alpha
-        for _, v in non_null:
-            if result is None:
-                result = float(v)
-            else:
-                result = alpha * float(v) + (1 - alpha) * result
-        return result
+    def std(self, bias: bool = False):
+        """指数加权标准差。"""
+        v = self.var(bias=bias)
+        return Series(
+            [None if x is None else x**0.5 for x in v.values],
+            name=self._s.name,
+            index=self._s._index,
+        )
 
-    def std(self):
-        """指数加权标准差 (调整版)。"""
-        values = self._s.values
-        n = len(values)
-
-        if self._adjust:
-
-            def _std_at(i):
-                win = values[: i + 1]
-                non_null = [(k, v) for k, v in enumerate(win) if v is not None]
-                if len(non_null) < 2:
-                    return None
-                weights = self._get_weights(i + 1)
-                w_k = [weights[k] for k, _ in non_null]
-                vals = [v for _, v in non_null]
-                w_sum = sum(w_k)
-                mean = sum(w * v for w, v in zip(w_k, vals)) / w_sum
-                # 偏差修正: 除以 w_sum (总体), 或除以 w_sum - sum(w_k^2)/w_sum (样本)
-                var = sum(w * (v - mean) ** 2 for w, v in zip(w_k, vals)) / w_sum
-                return var**0.5
-
-            # 使用列表推导式替代显式 for 循环
-            out = [_std_at(i) for i in range(n)]
-        else:
-            # 非调整版: 使用递推公式（state-dependent，保留循环）
-            out = [None] * n
-            mean = None
-            s2 = None
-            alpha = self._alpha
-            for i in range(n):
-                v = values[i]
-                if v is None:
-                    continue
-
-                if mean is None:
-                    mean = v
-                    s2 = 0.0
-                else:
-                    old_mean = mean
-                    mean = alpha * v + (1 - alpha) * old_mean
-                    s2 = (1 - alpha) * (s2 + alpha * (v - old_mean) ** 2)
-
-                if s2 is not None and s2 >= 0:
-                    out[i] = s2**0.5
-
-        return Series(out, name=self._s.name, index=self._s._index)
-
-    def var(self):
-        """指数加权方差 (调整版)。"""
-        values = self._s.values
-        n = len(values)
-
-        if self._adjust:
-
-            def _var_at(i):
-                win = values[: i + 1]
-                non_null = [(k, v) for k, v in enumerate(win) if v is not None]
-                if len(non_null) < 2:
-                    return None
-                weights = self._get_weights(i + 1)
-                w_k = [weights[k] for k, _ in non_null]
-                vals = [v for _, v in non_null]
-                w_sum = sum(w_k)
-                mean = sum(w * v for w, v in zip(w_k, vals)) / w_sum
-                var = sum(w * (v - mean) ** 2 for w, v in zip(w_k, vals)) / w_sum
-                return var
-
-            # 使用列表推导式替代显式 for 循环
-            out = [_var_at(i) for i in range(n)]
-        else:
-            mean = None
-            s2 = None
-            alpha = self._alpha
-            for i in range(n):
-                v = values[i]
-                if v is None:
-                    continue
-
-                if mean is None:
-                    mean = v
-                    s2 = 0.0
-                else:
-                    old_mean = mean
-                    mean = alpha * v + (1 - alpha) * old_mean
-                    s2 = (1 - alpha) * (s2 + alpha * (v - old_mean) ** 2)
-
-                if s2 is not None:
-                    out[i] = s2
-
-        return Series(out, name=self._s.name, index=self._s._index)
-
-    # ---------- v2.0.0: corr / cov ----------
-
-    def corr(self, other):
-        """指数加权相关系数。
-
-        :param other: 另一个 Series
-        """
-        cov = self.cov(other)
-        var_a = self.var()
-        var_b = type(self)(
-            other,
-            alpha=self._alpha,
-            adjust=self._adjust,
-        ).var()
-        out = []
-        for i in range(len(var_a)):
-            if var_a[i] is None or var_b[i] is None or cov[i] is None:
-                out.append(None)
-            elif var_a[i] == 0 or var_b[i] == 0:
-                out.append(None)
-            else:
-                out.append(cov[i] / ((var_a[i] * var_b[i]) ** 0.5))
-        return Series(out, name=self._s.name, index=self._s._index)
-
-    def cov(self, other):
+    def cov(self, other, bias: bool = False):
         """指数加权协方差。
 
         :param other: 另一个 Series
+        :param bias: 是否不做偏差修正
         """
         values_a = self._s.values
         values_b = other.values
         if len(values_a) != len(values_b):
             raise ValueError("lengths must match")
-        n = len(values_a)
-        out = [None] * n
+        return Series(
+            self._moment_values(values_b, bias),
+            name=self._s.name,
+            index=self._s._index,
+        )
 
-        if self._adjust:
-            for i in range(n):
-                wa = values_a[: i + 1]
-                wb = values_b[: i + 1]
-                pairs = [
-                    (k, a, b)
-                    for k, (a, b) in enumerate(zip(wa, wb))
-                    if a is not None and b is not None
-                ]
-                if len(pairs) < 2:
-                    continue
-                weights = self._get_weights(i + 1)
-                w_k = [weights[k] for k, _, _ in pairs]
-                vals_a = [a for _, a, _ in pairs]
-                vals_b = [b for _, _, b in pairs]
-                w_sum = sum(w_k)
-                ma = sum(w * a for w, a in zip(w_k, vals_a)) / w_sum
-                mb = sum(w * b for w, b in zip(w_k, vals_b)) / w_sum
-                cov_val = (
-                    sum(w * (a - ma) * (b - mb) for w, a, b in zip(w_k, vals_a, vals_b))
-                    / w_sum
-                )
-                out[i] = cov_val
-        else:
-            # 非调整版: 递推公式
-            ma = None
-            mb = None
-            cov_val = None
-            alpha = self._alpha
-            for i in range(n):
-                a = values_a[i]
-                b = values_b[i]
-                if a is None or b is None:
-                    continue
-                if ma is None:
-                    ma = float(a)
-                    mb = float(b)
-                    cov_val = 0.0
-                else:
-                    old_ma = ma
-                    old_mb = mb
-                    ma = alpha * float(a) + (1 - alpha) * old_ma
-                    mb = alpha * float(b) + (1 - alpha) * old_mb
-                    cov_val = (1 - alpha) * (
-                        cov_val + alpha * (a - old_ma) * (b - old_mb)
-                    )
-                if cov_val is not None:
-                    out[i] = cov_val
-
+    def corr(self, other, bias: bool = False):
+        """指数加权相关系数 (内部用 bias=True 协方差, 与 pandas 3.1.1 一致)。"""
+        values_a = self._s.values
+        values_b = other.values
+        if len(values_a) != len(values_b):
+            raise ValueError("lengths must match")
+        cy = self._moment_values(values_b, True)
+        cx = self._moment_values(values_a, True)
+        other_ewm = EWM(
+            other,
+            com=self._comass,
+            min_periods=self._min_periods,
+            adjust=self._adjust,
+            ignore_na=self._ignore_na,
+        )
+        cyy = other_ewm._moment_values(values_b, True)
+        out = []
+        for i in range(len(values_a)):
+            vx, vy, c = cx[i], cyy[i], cy[i]
+            if vx is None or vy is None or c is None or vx <= 0 or vy <= 0:
+                out.append(None)
+            else:
+                out.append(c / (vx * vy) ** 0.5)
         return Series(out, name=self._s.name, index=self._s._index)
 
-    # ---------- 第三轮补全: agg / apply / count ----------
-
-    def apply(self, func):
-        """对每个扩展窗口应用函数 (原始值, 不加权, 与 pandas 一致)。
-
-        :param func: 接受值列表的函数
-        """
-        min_periods = getattr(self, "_min_periods", 0)
-        values = self._s.values
-        n = len(values)
-        out = [None] * n
-        for i in range(n):
-            win = [v for v in values[: i + 1] if v is not None]
-            if len(win) < min_periods:
-                continue
-            try:
-                out[i] = func(win)
-            except Exception:
-                out[i] = None
-        return Series(out, name=self._s.name, index=self._s._index)
+    # ---------- agg ----------
 
     def agg(self, func, *args, **kwargs):
-        """对每个扩展窗口应用函数 (与 apply 等价)。"""
-        return self.apply(func, *args, **kwargs)
+        """聚合 (函数名列表 -> DataFrame); 可调用对象不支持 (对齐 pandas 3.1.1)。"""
+        if callable(func):
+            raise NotImplementedError(
+                "ExponentialMovingWindow.aggregate does not support arbitrary "
+                "callables; supported aggregations are mean, sum, std, var, cov, corr."
+            )
+        if isinstance(func, (list, tuple)):
+            from ..dataframe import DataFrame
+
+            supported = ("mean", "sum", "std", "var", "cov", "corr")
+            out = {}
+            for f in func:
+                if f not in supported:
+                    raise NotImplementedError(
+                        "ExponentialMovingWindow.aggregate does not support arbitrary "
+                        "callables; supported aggregations are mean, sum, std, var, "
+                        f"cov, corr. (got {f!r})"
+                    )
+                res = getattr(self, f)()
+                out[str(f)] = res.values
+            return DataFrame(out, index=self._s._index)
+        raise TypeError(
+            f"invalid function for {type(self).__name__}.agg: {func!r}"
+        )
 
     aggregate = agg  # pandas 别名
-
-    def count(self):
-        """每个扩展窗口中非缺失值个数 (O(n) 前缀计数)。"""
-        min_periods = getattr(self, "_min_periods", 0)
-        values = self._s.values
-        out = []
-        cnt = 0
-        for i in range(len(values)):
-            if values[i] is not None:
-                cnt += 1
-            out.append(cnt if cnt >= min_periods else None)
-        return Series(out, name=self._s.name, index=self._s._index)
 
 
 def __getattr__(name: str):

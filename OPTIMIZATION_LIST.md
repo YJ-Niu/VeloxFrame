@@ -556,7 +556,7 @@ veloxframe/
 | 脚本                                    | 说明                                                     |
 | --------------------------------------- | -------------------------------------------------------- |
 | `testing/verify/behavior_probe.py`      | ~133 项 pandas vs velox 行为对照（None↔NaN 归一、float isclose、dict/list 递归比较、异常类型对照） |
-| `testing/test_pandas3_parity.py`        | 154 项 pytest 回归（新增 API + 行为修复 + dtype 类族 + Flags + read_fwf + Grouper（key/freq/level）+ read_sas + W-DOW + groupby int dtype），新进程运行 |
+| `testing/test_pandas3_parity.py`        | 251 项 pytest 回归（新增 API + 行为修复 + dtype 类族 + Flags + read_fwf + Grouper（key/freq/level）+ read_sas + W-DOW + groupby int dtype + 多倍数频率 + resample origin + closed/label/offset + to_datetime 格式覆盖），新进程运行 |
 | `testing/test_api_parity.py` / `test_api_gaps.py` | 基线回归（合计 73 项）                                 |
 
 ### 7.9 dtype 类族与 Flags（2026-11 第二轮）
@@ -644,9 +644,108 @@ veloxframe/
 | DF groupby int dtype 还原     | ✓    | DataFrameGroupBy Rust 聚合路径：count 恒 int；sum/min/max 源列全 int 时 int（mean 恒 float），与 pandas dtype 对齐 |
 | Series groupby int dtype      | ✓    | 第六轮 _agg_single 修复（Rust 快速路径限制 + int 还原），回归保持 |
 
-已知偏差：多周频率（如 "2W"）的桶锚点未实现（Rust 分桶忽略倍数，既有缺口）；MultiIndex 未实现。
+已知偏差：MultiIndex 未实现（多倍数频率已支持，见 7.15）。
 
 回归：154 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.15 resample 多倍数频率（N×D/ME/YE/W）（2026-11 第八轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| 多倍数锚点语义                | ✓    | pandas 默认 origin "start_day"：网格锚定第一个数据点所在周期——ND 标签为左端（floor），NME/NYE/NW 标签为右端（ceil）；逐项与 pandas 对照一致 |
+| ND 天桶                       | ✓    | 网格 = 首日 00:00 + Nk 天；跨月/跨年正确 |
+| NME 月桶                      | ✓    | 网格 = 首月月末 + Nk 月（含闰年月长变化） |
+| NYE 年桶                      | ✓    | 网格 = 首年 12-31 + Nk 年 |
+| NW / NW-DOW 周桶              | ✓    | 网格 = 首个 DOW 端点 + 7Nk 天，与单周 W-DOW 一致 |
+| 完整区间补齐                  | ✓    | `_bucket_range` 按 N 单位步进；空桶 sum/count 填 0、其余 None 与单倍一致 |
+| 单倍/子天回归                 | ✓    | N=1 走原快速路径；h/min/s 多倍数（Rust epoch 路径）不受影响 |
+
+已知偏差：MultiIndex 未实现（origin/closed/label/offset 参数已支持，见 7.16/7.17）。
+
+回归：168 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.16 resample origin 参数（2026-11 第九轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| Series/DataFrame 签名对齐      | ✓    | `resample(rule, closed, label, convention, on, level, origin='start_day', offset, group_keys)` 与 pandas 3.1.1 一致；closed/label/offset 等非默认值报 NotImplementedError |
+| D/ND origin 全组合            | ✓    | epoch/start/start_day/自定义时间戳 → 左闭（标签=左端）；end/end_day → 右闭（标签=右端，end_day 锚点=末日结束边界，末点恰为午夜时即该点）；pandas 同款报错文案 |
+| 子天 Tick origin              | ✓    | h/min/s 同规则；Rust 路径改为锚点网格 + 墙钟秒（消除时区/epoch 近似误差），右闭经坐标取反 + Rust floor 实现 ceil |
+| 修复既有 Tick 对齐缺口         | ✓    | 原 Rust epoch 对齐在 24h 不能被 N 整除时（5h/7min 等）与 pandas start_day 默认网格不符，已修正 |
+| W/ME/YE origin 忽略           | ✓    | pandas 语义：origin 对非 Tick 的周/月/年频率不生效并发 RuntimeWarning（同款文案） |
+| _DataFrameResampler 透传      | ✓    | origin 经 DataFrame 路径逐列传递 |
+
+已知偏差：DataFrame.resample 保留旧版 kind/loffset/base 兼容参数（pandas 3.x 已移除）；convention/on（Series）/level/group_keys 非默认值报 NotImplementedError。
+
+回归：193 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.17 resample closed/label/offset 参数（2026-11 第十轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| D/tick closed/label 四组合     | ✓    | closed 控区间闭合侧（'left'=[e, e+N)，'right'=(e, e+N]），label 控标签边（'left'=e，'right'=e+N），两者独立；非法值报 pandas 同款 "Unsupported value … for `closed`/`label`" |
+| W/ME/YE closed/label          | ✓    | 周期网格（周日/月末/年末）；closed='left' 时恰在边界 00:00 的点归该天开始的桶；label='left' 标签移到上一周期端点 |
+| 默认值规则                    | ✓    | D/tick：origin 为 end 侧时默认 'right'，否则 'left'；W/ME/YE 恒 'right'/'right'；显式指定覆盖 origin 默认 |
+| D/tick offset                 | ✓    | 桶网格整体位移；接受 timedelta 与可解析字符串（复用 to_timedelta，"12h"/"90s" 等）；与 closed/label/origin 正交组合 |
+| W/ME/YE offset 忽略           | ✓    | pandas 语义：对非 Tick 的周/月/年频率不生效并发 RuntimeWarning（同款文案） |
+| Rust 路径泛化                 | ✓    | tick 右闭经"坐标取反 + Rust floor"实现 ceil，结果换算到标签坐标（右端- N/右端） |
+| 签名与透传                    | ✓    | Series/DataFrame.resample 全签名与 pandas 3.1.1 一致；closed/label/offset 经 _DataFrameResampler 逐列透传（index 与 on= 两路径） |
+
+已知偏差：DataFrame.resample on= 列的字符串解析受 to_datetime 格式支持限制（需传 datetime 对象）。
+
+回归：214 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.18 to_datetime 格式覆盖（2026-11 第十一轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| ISO 8601 变体                 | ✓    | 新增 %Y-%m-%dT%H:%M（T 无秒）、%Y-%m-%dT%H / %Y-%m-%d %H（仅时）、尾部 T/t、T1000/T100000 无冒号时间 |
+| 时区后缀                      | ✓    | Z / 小写 z（naive，对齐 pandas）/ ±HH:MM / ±HHMM / ±HH；含小数秒+偏移组合 |
+| 英文月名                      | ✓    | "%b %d, %Y" / "%B %d, %Y" / "%d %b %Y" 等 6 种（C locale） |
+| 空字符串                      | ✓    | pandas 语义：'' -> NaT（None）而非报错（errors='ignore' 返回原值） |
+| 含逗号字符串调度              | ✓    | 先按标量解析（"Jan 1, 2026" -> 标量 datetime，对齐 pandas），失败再回退序列路径 |
+| 混合 naive/aware 序列         | ✓    | 按首元素风格推断：raise 报 ValueError，coerce 不一致者变 NaT（对齐 pandas） |
+
+回归：251 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+### 7.19 rolling / expanding / ewm 窗口对齐（2026-11 第十二轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| int 窗口 closed 语义修复      | ✓    | 原"裁首尾元素"实现与 pandas 全 off-by-one。对齐 pandas 位置边界：right `[i-w+1, i]`、left `[i-w, i-1]`、both `[i-w, i]`、neither `[i-w+1, i-1]`；center 时右移 `(w-1)//2`（偶数 w 行为与 pandas 一致） |
+| rolling count min_periods 语义 | ✓    | pandas 对 count 按**窗口跨度（可用位置数）**校验 min_periods 而非非空计数，输出非空计数本身 |
+| 时间偏移窗口 (feature)        | ✓    | datetime 索引 + `'2D'/'12h'/'90s'` 等偏移串；默认右闭 `(t-off, t]`，left/both/neither 全支持；center 取 `[t-off/2, t+off/2]`；min_periods 默认 1；严格正则前置校验：非法串报 `passed window {w} is not compatible with a datetimelike index`（`'12H'` 大写非法），非 datetime 索引 + 偏移串 / 负窗口报 `window must be an integer 0 or greater` |
+| rolling(0) 语义              | ✓    | pandas：sum/count = 0.0，mean/std/var/min/max/median = NaN（原实现全 None，现按空窗口自然推导） |
+| EWM 签名对齐 (pandas 3.1.1)   | ✓    | `(com, span, halflife, alpha, min_periods=0, adjust=True, ignore_na=False)`；报错文案逐字对齐（`Must pass one of comass, span, halflife, or alpha` 等 6 条）；comass 换算：span→(span-1)/2、halflife→1/(1-e^{ln0.5/h})-1、alpha→(1-a)/a |
+| EWM mean (adjust 双模式)      | ✓    | 逐字复刻 pandas numba/cython 状态机（含 comass==1 哨兵分支 new_wt=1-old_wt、ignore_na 双模式、gap 衰减）；span 2-5 × 5 组数据 × adjust × ignore_na 全位一致 |
+| EWM sum                      | ✓    | adjust=True 状态机对齐；`sum(adjust=False)` 抛 `NotImplementedError("sum is not implemented with adjust=False")`（与 pandas 3.1.1 一致） |
+| EWM var/std/cov/corr          | ✓    | 统一 `_moment_values(other, bias)` 权重公式：adjust=True 逐点 β^(i-k) 权重 var=S/(W-W²/W)（bias=False）或 S/W（bias=True）；adjust=False 递归权重（新点 new_wt，旧权重每步×β，mass≠1 时归一化）；corr 内部恒用 bias=True 协方差；min_periods/NaN 位置 carry 对齐 |
+| EWM API 裁剪 (对齐 3.1.1)     | ✓    | 移除 `ewm.apply`/`ewm.count`（pandas 3.1.1 AttributeError）；`aggregate(callable)` 抛 NotImplementedError（文案对齐）；`agg(list)` → DataFrame |
+| expanding(0) / std ddof       | ✓    | expanding min_periods 允许 0；expanding std/var 原总体方差（÷n）改样本方差（ddof=1）对齐 pandas |
+| Rust 快速路径守卫             | ✓    | rolling 6 处快速路径条件加 `isinstance(window, int) and window > 0`，偏移窗/0 窗口回落 Python |
+| EWM adjust=False 方差 gap 角落 | ☐    | **已知偏差**：span=3（comass==1）+ adjust=False + ignore_na=False + 数据含 NaN 时，cython ewmcov 的 gap 状态机与权重公式存在小偏差（例：[1,2,None,4,5] 第 3 位 var 我们 3.0385 vs pandas 2.9444）。cython 源码（aggregations.pyx）所有可得版本均超 50000 字符截断线，状态机无法取回；数值拟合确认其 gap 处理非常规线性结构。测试中 skip 该角落（10 项），其余全部对齐 |
+
+回归：589 项对齐测试（含 338 项新增窗口类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与窗口无关）。
+
+### 7.20 GroupBy / Resampler 方法补齐（2026-11 第十三轮）
+
+方法表面系统性 diff（Series/DataFrame/GroupBy/Resampler/Index 类级 diff vs pandas 3.1.1）后选定本批：
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| SGB nlargest / nsmallest      | ✓    | 每组最大/最小 n 个值（降/升序）；keep first/last/all 平局语义对齐；结果索引为 (组键, 原始索引) MultiIndex；NaN 排除；非数值报 `TypeError: Cannot use method 'nlargest' with dtype {dtype}`（文案与 pandas 逐字一致）；非法 keep 报 `keep must be either "first", "last" or "all"` |
+| SGB unique                    | ✓    | 每组唯一值（首次出现顺序，含 NaN），结果 index 为组键、值类型为 list（对齐 pandas） |
+| SGB/DGB sample                | ✓    | n/frac/replace/random_state 全支持；**无参默认 n=1**（每组抽 1 行，对齐 pandas 3.1.1）；5 条报错文案与 pandas 逐字一致；同种子可复现、组内数量/成员语义对齐（随机抽取序列的 RNG 内部实现与 pandas 不同，测试按语义校验） |
+| SGB/DGB pipe                  | ✓    | `func(self, *args, **kwargs)` 透传分组对象 |
+| Resampler transform           | ✓    | 每行映射到所在桶的聚合值，结果索引为原始索引；字符串聚合（sum/mean/count/first/last/min/max）+ callable 双支持；D/h/15min/W 及 closed/label 组合对齐 pandas |
+| Resampler get_group           | ✓    | 按桶标签（str 或 datetime）取原始行；缺失标签 KeyError（对齐 pandas） |
+| Resampler nearest             | ✓    | 对齐桶标签取最近原始值，空桶填补（2D 间隔）；**平局取较晚者**（与 pandas libalgos.nearest 一致，D/h/W 均验证） |
+| Resampler pipe                | ✓    | 透传 Resampler 对象 |
+| _DtypeScalar __iter__ 代理    | ✓    | `Series.__getitem__` 对 object 值（如 unique 返回的 list）也包 _DtypeScalar，原不可迭代导致 `series_of_lists['a']` 崩；补 `__iter__` 代理到包装值，与裸标量语义一致 |
+| GroupBy take                  | ☐    | **暂缓**：pandas 3.1.1 自身 `groupby.take` 有 bug（字符串索引 TypeError / int64 索引 AssertionError），无可对齐行为 |
+| SGB resample                  | ☐    | 暂缓（高级用法，低频） |
+
+回归：648 项对齐测试（含 59 项新增 GroupBy/Resampler 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
 
 ---
 
@@ -659,9 +758,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~4       | ~2       | 67%     |
-| pandas 3.1.1 对齐        | ~67      | ~3       | 96%     |
-| **总计**                 | **~262** | **~25**  | **91%** |
+| 测试与验证               | ~6       | ~2       | 75%     |
+| pandas 3.1.1 对齐        | ~90      | ~4       | 95%     |
+| **总计**                 | **~292** | **~24**  | **92%** |
 
 ---
 
