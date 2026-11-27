@@ -1688,6 +1688,31 @@ class Series:
         vals = arr.tolist()
         return cls(vals, name=name, index=index)
 
+    @classmethod
+    def from_arrow(cls, data) -> "Series":
+        """从 pyarrow Array/ChunkedArray/单列表格 构造 Series (pandas 对齐)。
+
+        :param data: pyarrow.Array / pyarrow.ChunkedArray / 单列 pyarrow.Table
+            / 任何提供 to_pylist() 的对象
+        """
+        try:
+            import pyarrow as pa
+        except ImportError:
+            raise ImportError("pyarrow is required for from_arrow()")
+        if isinstance(data, pa.Table):
+            if data.num_columns != 1:
+                raise ValueError("from_arrow: expected a single-column pyarrow.Table")
+            vals = data.column(0).to_pylist()
+        elif isinstance(data, (pa.Array, pa.ChunkedArray)):
+            vals = data.to_pylist()
+        elif hasattr(data, "to_pylist"):
+            vals = data.to_pylist()
+        elif hasattr(data, "as_py"):
+            vals = [data.as_py()]
+        else:
+            raise TypeError(f"unsupported object for from_arrow: {type(data).__name__}")
+        return cls(list(vals))
+
     def to_dict(self) -> dict:
         """转换为 dict (index -> value)。"""
         return {
@@ -2288,13 +2313,18 @@ class Series:
         :param deep: True=深拷贝, False=浅拷贝
         """
         if deep:
-            return Series(
+            out = Series(
                 list(self.values),
                 name=self.name,
                 dtype=self._dtype_str,
                 index=list(self._index) if self._index is not None else None,
             )
-        return Series(self._inner, name=self.name, dtype=self._dtype_str)
+        else:
+            out = Series(self._inner, name=self.name, dtype=self._dtype_str)
+        out._flags = dict(getattr(self, "_flags", {}))
+        if hasattr(self, "_attrs"):
+            out._attrs = dict(self._attrs)
+        return out
 
     def drop(
         self,
@@ -3006,7 +3036,7 @@ class Series:
     ) -> "SeriesGroupBy":
         """分组操作。
 
-        :param by: 分组依据 (列名、函数或 Series)
+        :param by: 分组依据 (列名、函数或 Series，可含 Grouper)
         :param axis: 分组轴 (未使用，保持兼容性)
         :param level: 多级索引的级别 (未实现)
         :param as_index: 是否将分组键作为索引 (默认 True)
@@ -3016,6 +3046,22 @@ class Series:
         :param observed: 是否仅使用观察到的分类值 (未实现)
         :param dropna: 是否丢弃 None 组 (默认 True)
         """
+        from .groupby.grouper import Grouper, resolve_series_groupers
+
+        # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
+        if by is not None:
+            items = (
+                [by]
+                if isinstance(by, (str, Grouper)) or not isinstance(by, (list, tuple))
+                else list(by)
+            )
+            if len(items) == 1 and isinstance(items[0], Grouper) and items[0].freq is not None:
+                if items[0].key is None and items[0].level is None:
+                    return self.resample(items[0].freq)
+                raise NotImplementedError(
+                    "Series.groupby: Grouper(freq=...) 仅支持按索引的时间频率分组"
+                )
+        by = resolve_series_groupers(self, by)
         return SeriesGroupBy(
             self,
             by,
@@ -3275,6 +3321,9 @@ class Series:
             return None
         if len(non_null) < min_count:
             return None
+        # 字符串列：拼接 (pandas 语义)
+        if non_null and all(isinstance(v, str) for v in non_null):
+            return "".join(non_null)
         return self._inner.sum()
 
     def mean(
@@ -3295,6 +3344,9 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
+        # 字符串列：pandas 3.x 对非数值列的 mean 直接报错
+        if non_null and all(isinstance(v, str) for v in non_null):
+            raise TypeError("Cannot perform numeric operation 'mean' on string values")
         return self._inner.mean()
 
     def min(
@@ -3315,6 +3367,8 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
+        if non_null and all(isinstance(v, str) for v in non_null):
+            return min(non_null)
         return self._inner.min()
 
     def max(
@@ -3335,6 +3389,8 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
+        if non_null and all(isinstance(v, str) for v in non_null):
+            return max(non_null)
         return self._inner.max()
 
     def count(self) -> int:
@@ -3361,7 +3417,11 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
-        return self._inner.std()
+        n = len(non_null)
+        if n == 0 or n <= ddof:
+            return None
+        m = sum(non_null) / n
+        return (sum((x - m) ** 2 for x in non_null) / (n - ddof)) ** 0.5
 
     def var(
         self,
@@ -3383,7 +3443,11 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
-        return self._inner.var()
+        n = len(non_null)
+        if n == 0 or n <= ddof:
+            return None
+        m = sum(non_null) / n
+        return sum((x - m) ** 2 for x in non_null) / (n - ddof)
 
     def sem(
         self,
@@ -3910,15 +3974,13 @@ class Series:
         skipna: bool = True,
         level=None,
         numeric_only=None,
-        bias: bool = True,
     ) -> float:
-        """计算样本偏度 (3rd moment)。
+        """计算样本偏度 (3rd moment，无偏估计，pandas 3.x 对齐)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
         :param level: 多级索引级别 (未实现)
         :param numeric_only: 是否仅计算数值 (未实现)
-        :param bias: 是否计算有偏估计 (默认 True; False 时进行无偏修正)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3933,9 +3995,8 @@ class Series:
             return 0.0
         std = var**0.5
         g = sum((x - m) ** 3 for x in non_null) / (n * std**3)
-        if not bias:
-            # 无偏修正 (与 主流库/scipy 一致)
-            g *= (n * (n - 1)) ** 0.5 / (n - 2)
+        # 无偏修正 (pandas 3.x 语义)
+        g *= (n * (n - 1)) ** 0.5 / (n - 2)
         return g
 
     def kurt(
@@ -3944,17 +4005,13 @@ class Series:
         skipna: bool = True,
         level=None,
         numeric_only=None,
-        bias: bool = True,
-        fisher: bool = True,
     ) -> float:
-        """计算样本峰度 (4th moment)。
+        """计算样本峰度 (4th moment，Fisher + 无偏，pandas 3.x 对齐)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
         :param level: 多级索引级别 (未实现)
         :param numeric_only: 是否仅计算数值 (未实现)
-        :param bias: 是否计算有偏估计 (默认 True; False 时进行无偏修正)
-        :param fisher: True 时返回 Fisher 峰度 (正态分布=0); False 时返回 Pearson 峰度 (+3)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3969,17 +4026,173 @@ class Series:
             return 0.0
         std = var**0.5
         g2 = sum((x - m) ** 4 for x in non_null) / (n * std**4) - 3
-        if not bias and n > 3:
-            # 无偏修正 (与 主流库/scipy 一致)
-            factor = ((n - 1) * (n + 1)) / ((n - 2) * (n - 3))
-            g2 = factor * (g2 + 6 / (n + 1))
-        if not fisher:
-            g2 += 3
+        # 无偏修正 (pandas 3.x 语义)
+        factor = ((n - 1) * (n + 1)) / ((n - 2) * (n - 3))
+        g2 = factor * (g2 + 6 / (n + 1))
         return g2
 
     def kurtosis(self, *args, **kwargs) -> float:
         """kurt() 的别名 (pandas 对齐)。"""
         return self.kurt(*args, **kwargs)
+
+    def case_when(self, caselist) -> "Series":
+        """条件分支赋值 (pandas 3.x 对齐)。
+
+        :param caselist: (条件, 值) 元组列表，按顺序求值，首个命中的条件生效；
+            所有条件均未命中的位置为缺失 (None)。条件可为布尔 Series/列表，
+            值可为标量或等长序列。
+        """
+        values = list(self.values)
+        n = len(values)
+        result = [None] * n
+        for pair in caselist:
+            cond, value = pair
+            if callable(cond):
+                cond = cond(self)
+            if isinstance(cond, Series):
+                cond = list(cond.values)
+            elif not isinstance(cond, (list, tuple)):
+                cond = [cond] * n
+            cond = list(cond)
+            if callable(value):
+                value = value(self)
+            if isinstance(value, Series):
+                value = list(value.values)
+            elif not isinstance(value, (list, tuple)):
+                value = [value] * n
+            else:
+                value = list(value)
+            scalar_value = len(value) == 1
+            for i in range(n):
+                if result[i] is None and bool(cond[i]):
+                    result[i] = value[i] if not scalar_value else value[0]
+        return Series(
+            result,
+            name=self.name,
+            index=list(self._index) if self._index is not None else None,
+        )
+
+    def set_flags(self, *, copy=None, allows_duplicate_labels=None) -> "Series":
+        """设置标志并返回新 Series (pandas 3.x 对齐，CoW 语义)。
+
+        :param copy: 已弃用参数，保留以对齐签名（pandas 3.0 起 CoW 恒开启）
+        :param allows_duplicate_labels: 是否允许重复标签
+        """
+        if allows_duplicate_labels is not None and not isinstance(
+            allows_duplicate_labels, bool
+        ):
+            raise TypeError("allows_duplicate_labels must be a bool or None")
+        out = self.copy(deep=True)
+        flags = dict(getattr(self, "_flags", {}))
+        if allows_duplicate_labels is not None:
+            flags["allows_duplicate_labels"] = allows_duplicate_labels
+        out._flags = flags
+        return out
+
+    def info(
+        self,
+        verbose=None,
+        buf=None,
+        max_cols=None,
+        memory_usage=None,
+        show_counts: bool = True,
+    ) -> None:
+        """输出 Series 信息 (pandas 对齐)。
+
+        :param buf: 输出目标 (支持 write 的对象)，默认 stdout
+        :param show_counts: 是否输出 Non-NA count
+        """
+        import sys
+
+        out = buf if buf is not None else sys.stdout
+        lines = ["Class: veloxframe.Series", f"Length: {len(self)}"]
+        if show_counts:
+            lines.append(f"Non-NA count: {self.count()}")
+        if self.name is not None:
+            lines.append(f"Name: {self.name}")
+        lines.append(f"dtype: {self.dtype}")
+        out.write("\n".join(lines) + "\n")
+
+    def hist(
+        self,
+        by=None,
+        ax=None,
+        grid: bool = True,
+        xlabelsize=None,
+        xrot=None,
+        ylabelsize=None,
+        yrot=None,
+        figsize=None,
+        bins=10,
+        backend=None,
+        legend: bool = False,
+        **kwargs,
+    ):
+        """直方图 (pandas 对齐，matplotlib 后端)。"""
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            raise ImportError("matplotlib is required for hist()")
+        if ax is None:
+            fig, ax = plt.subplots(figsize=figsize)
+        else:
+            fig = ax.figure
+        vals = [
+            v
+            for v in self.values
+            if v is not None
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+        ]
+        ax.hist(vals, bins=bins, **kwargs)
+        if grid:
+            ax.grid(True)
+        if xlabelsize is not None:
+            ax.tick_params(axis="x", labelsize=xlabelsize)
+        if ylabelsize is not None:
+            ax.tick_params(axis="y", labelsize=ylabelsize)
+        if xrot is not None:
+            plt.setp(ax.get_xticklabels(), rotation=xrot)
+        if yrot is not None:
+            plt.setp(ax.get_yticklabels(), rotation=yrot)
+        if legend and self.name is not None:
+            ax.legend([self.name])
+        return ax
+
+    def reorder_levels(self, order) -> "Series":
+        """重排 MultiIndex 层级 (pandas 对齐)。
+
+        :param order: 层级编号列表（支持负数），须覆盖全部层级且不可重复
+        """
+        if not self._index or not all(isinstance(v, tuple) for v in self._index):
+            raise TypeError("reorder_levels is only valid for a MultiIndex")
+        n_levels = len(self._index[0])
+        resolved = []
+        for o in order:
+            if isinstance(o, bool) or not isinstance(o, int):
+                raise KeyError(f"level {o!r} not found (only integer levels supported)")
+            pos = o % n_levels if o < 0 else o
+            if not (0 <= pos < n_levels):
+                raise IndexError(f"level {o} out of bounds")
+            resolved.append(pos)
+        if len(resolved) != n_levels or len(set(resolved)) != n_levels:
+            raise ValueError(
+                f"order must contain each level exactly once; got {list(order)}"
+            )
+        new_index = [tuple(v[o] for o in resolved) for v in self._index]
+        return Series(list(self.values), name=self.name, index=new_index)
+
+    def to_xarray(self):
+        """转换为 xarray.DataArray (需安装 xarray)。"""
+        try:
+            import xarray as xr
+        except ImportError:
+            raise ImportError("xarray is required for to_xarray()")
+        index = (
+            list(self._index) if self._index is not None else list(range(len(self)))
+        )
+        dim = self.name or "index"
+        return xr.DataArray(list(self.values), dims=[dim], coords={dim: index})
 
     def transpose(self) -> "Series":
         """T 的别名 (pandas 对齐)。"""
@@ -4170,12 +4383,12 @@ class Series:
 
         values = self.values
         if skipna:
-            # 跳过 None，保留前一个有效累加值
+            # 跳过 None：None 位置保持 None，累加在有效值上继续 (pandas 语义)
             acc: Any = None
             out = []
             for v in values:
                 if v is None:
-                    out.append(acc)
+                    out.append(None)
                 else:
                     acc = v if acc is None else acc + v
                     out.append(acc)
@@ -4212,7 +4425,7 @@ class Series:
             out = []
             for v in values:
                 if v is None:
-                    out.append(acc)
+                    out.append(None)
                 else:
                     acc = v if acc is None else acc * v
                     out.append(acc)
@@ -5359,13 +5572,42 @@ class Series:
 
     @property
     def flags(self):
-        """返回标志字典。"""
-        return {"allows_duplicate_labels": True}
+        """Flags 对象 (pandas 3.x 对齐，属性/下标读写均作用于父对象)。"""
+        from .dtypes import Flags
+
+        return Flags(self)
 
     @property
     def sparse(self):
         """稀疏访问器（仅对稀疏 dtype 有效，这里返回 NotImplementedError）。"""
         raise NotImplementedError("Series.sparse only available for SparseDtype")
+
+    # ------------------------------------------------------------------
+    # pandas 3.x 对齐：axes / attrs / hasnans
+    # ------------------------------------------------------------------
+
+    @property
+    def axes(self) -> list:
+        """轴列表 (pandas 对齐): [index]。"""
+        return [self.index]
+
+    @property
+    def attrs(self) -> dict:
+        """全局属性字典 (pandas 对齐)。"""
+        if not hasattr(self, "_attrs"):
+            self._attrs = {}
+        return self._attrs
+
+    @attrs.setter
+    def attrs(self, value: dict) -> None:
+        if not isinstance(value, dict):
+            raise TypeError("attrs must be a dict")
+        self._attrs = value
+
+    @property
+    def hasnans(self) -> bool:
+        """是否包含缺失值 (pandas 对齐)。"""
+        return bool(self.isna().any())
 
     def _format_repr(self) -> str:
         # 辅助函数：格式化 datetime 值

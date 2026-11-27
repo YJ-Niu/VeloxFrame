@@ -225,3 +225,165 @@ def to_gbq(
 # ============================================================================
 # 辅助函数：to_csv（用于剪贴板等）
 # ============================================================================
+
+
+def _infer_fwf_colspecs(lines: list, nrows: int) -> list:
+    """按前 nrows 行的空白对齐推断列范围 [(start, end), ...]。
+
+    算法：以首行的 token 起点为基准列数，每列取所有行中该位置 token 起点
+    的众数（平手取最小），与 pandas read_fwf 的推断行为对齐。
+    """
+    sample = lines[: max(1, int(nrows))]
+    if not sample:
+        return []
+
+    def _token_starts(line: str) -> list:
+        out, i, n = [], 0, len(line)
+        while i < n:
+            while i < n and line[i] == " ":
+                i += 1
+            if i < n:
+                out.append(i)
+                while i < n and line[i] != " ":
+                    i += 1
+        return out
+
+    base = _token_starts(sample[0])
+    if not base:
+        return []
+    cols = []
+    for j in range(len(base)):
+        counts: dict = {}
+        for line in sample:
+            ts = _token_starts(line)
+            if j < len(ts):
+                counts[ts[j]] = counts.get(ts[j], 0) + 1
+        if counts:
+            cols.append(min(counts, key=lambda p: (-counts[p], p)))
+    cols = sorted(set(cols))
+    max_len = max(len(ln) for ln in sample)
+    return [(s, e) for s, e in zip(cols, cols[1:] + [max_len])]
+
+
+def read_fwf(
+    filepath_or_buffer,
+    *,
+    colspecs: "str | list" = "infer",
+    widths: "list | None" = None,
+    infer_nrows: int = 100,
+    iterator: bool = False,
+    chunksize: "int | None" = None,
+    **kwds,
+) -> DataFrame:
+    """读取定宽格式文本 (pandas 3.x read_fwf 对齐)。
+
+    :param filepath_or_buffer: 文件路径或文件对象
+    :param colspecs: 列范围 [(start, end), ...] / "infer" / "s-e,s-e,..." 字符串
+    :param widths: 列宽列表（colspecs="infer" 时生效）
+    :param infer_nrows: colspecs="infer" 时用于推断的行数
+    :param iterator: 不支持（抛 NotImplementedError）
+    :param chunksize: 不支持（抛 NotImplementedError）
+    :param kwds: 兼容 read_csv 风格参数，支持 header (0/None) 与 names
+
+    Examples:
+        >>> # a.txt 内容: "A   B  C\\n1   2  3\\n45  6  78\\n"
+        >>> df = read_fwf("a.txt")
+    """
+    import os
+
+    if iterator or chunksize is not None:
+        raise NotImplementedError("read_fwf: iterator/chunksize not supported")
+
+    # 读取内容
+    if hasattr(filepath_or_buffer, "read"):
+        text = filepath_or_buffer.read()
+    elif isinstance(filepath_or_buffer, (bytes, bytearray)):
+        text = filepath_or_buffer.decode("utf-8")
+    elif isinstance(filepath_or_buffer, str):
+        if not os.path.exists(filepath_or_buffer):
+            raise FileNotFoundError(
+                f"[Errno 2] No such file or directory: '{filepath_or_buffer}'"
+            )
+        with open(filepath_or_buffer, "r", encoding="utf-8") as f:
+            text = f.read()
+    else:
+        raise TypeError(
+            f"Unsupported buffer type: {type(filepath_or_buffer).__name__}"
+        )
+
+    lines = [ln.rstrip("\r\n") for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln.strip() != ""]
+    if not lines:
+        raise ValueError("No rows to read")
+
+    # 解析 colspecs
+    if colspecs == "infer" and widths is not None:
+        starts, pos = [], 0
+        for w in widths:
+            starts.append(pos)
+            pos += int(w)
+        max_len = max(len(ln) for ln in lines)
+        specs = [(s, e) for s, e in zip(starts, starts[1:] + [max_len])]
+    elif colspecs == "infer":
+        specs = _infer_fwf_colspecs(lines, infer_nrows)
+    elif isinstance(colspecs, str):
+        specs = [
+            (int(a), int(b))
+            for part in colspecs.split(",")
+            for a, b in [part.split("-")]
+        ]
+    else:
+        specs = [(int(s), int(e)) for s, e in colspecs]
+
+    if not specs:
+        raise ValueError("No columns could be inferred from the file")
+
+    ncols = len(specs)
+
+    # 表头
+    names = kwds.get("names")
+    if names is not None:
+        names = list(names)
+        data_lines = lines
+    else:
+        header = kwds.get("header", 0)
+        if header is None:
+            names = [str(i) for i in range(ncols)]
+            data_lines = lines
+        elif header == 0:
+            names = [lines[0][s:e].strip() for s, e in specs]
+            data_lines = lines[1:]
+        else:
+            raise NotImplementedError("read_fwf: header only supports 0/None")
+
+    if len(names) != ncols:
+        raise ValueError(
+            f"Number of names {len(names)} does not match number of columns {ncols}"
+        )
+
+    # 逐行解析：token 数与列数一致时按 token 取，否则按位置切片
+    rows = []
+    for ln in data_lines:
+        toks = ln.split()
+        if len(toks) == ncols:
+            rows.append(toks)
+        else:
+            rows.append([ln[s:e].strip() for s, e in specs])
+
+    def _convert(vals: list) -> list:
+        vals = [None if v == "" else v for v in vals]
+        non_null = [v for v in vals if v is not None]
+        if not non_null:
+            return vals
+        try:
+            return [int(v) if v is not None else None for v in vals]
+        except (ValueError, TypeError):
+            pass
+        try:
+            return [float(v) if v is not None else None for v in vals]
+        except (ValueError, TypeError):
+            pass
+        return vals
+
+    data = {name: _convert([r[j] for r in rows]) for j, name in enumerate(names)}
+    return DataFrame(data)

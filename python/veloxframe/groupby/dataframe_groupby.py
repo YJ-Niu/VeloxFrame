@@ -921,6 +921,9 @@ class DataFrameGroupBy:
                             sizes = [p[1] for p in sorted_pairs]
                         break
 
+        # 单列分组：键为标量（pandas 语义）；多列分组保持元组键
+        if len(self._by) == 1:
+            keys = [k[0] if isinstance(k, tuple) else k for k in keys]
         return Series(sizes, index=keys)
 
     def describe(self) -> "DataFrame":

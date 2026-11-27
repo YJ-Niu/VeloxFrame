@@ -177,12 +177,14 @@ def test_skew_kurt_correctness():
     assert sk_r > 0, f"右偏分布 skew 应>0, got {sk_r}"
     print(f"  右偏分布 skew={sk_r:.6f} ✓")
 
-    # kurt 对比 Fisher vs Pearson
+    # kurt: 默认 Fisher + 无偏 (pandas 3.x 语义, bias/fisher 参数已移除)
+    import pandas as _pd
+
     s_k = Series([float(i) for i in range(1, 21)], name="x", dtype="float64")
-    f = s_k.kurt(bias=True, fisher=True)
-    p = s_k.kurt(bias=True, fisher=False)
-    assert abs((p - f) - 3.0) < 1e-9, f"Pearson - Fisher 应为 3, got {p - f}"
-    print(f"  Fisher={f:.6f}, Pearson={p:.6f}, 差={p - f:.6f} ✓")
+    k = s_k.kurt()
+    kp = _pd.Series([float(i) for i in range(1, 21)]).kurtosis()
+    assert abs(k - kp) < 1e-9, f"kurt 应与 pandas 一致, got {k} vs {kp}"
+    print(f"  Fisher(unbiased)={k:.6f} == pandas {kp:.6f} ✓")
 
     # n < 3 → None
     s_short = Series([1.0, 2.0], name="x", dtype="float64")

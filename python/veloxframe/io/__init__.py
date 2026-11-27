@@ -32,6 +32,7 @@ from .csv import read_csv, read_csv_chunked, to_csv
 from .excel import ExcelWriter, read_excel, to_excel
 from .json import read_json, to_json
 from .other import (
+    read_fwf,
     read_gbq,
     read_hdf,
     read_orc,
@@ -54,6 +55,7 @@ __all__ = [
     "read_clipboard",
     "read_excel",
     "read_feather",
+    "read_fwf",
     "read_gbq",
     "read_hdf",
     "read_html",

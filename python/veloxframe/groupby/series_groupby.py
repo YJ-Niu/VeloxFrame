@@ -1002,11 +1002,7 @@ class SeriesGroupBy:
             result: Dict[str, list] = {}
             keys = self._sorted_keys(self._groups.keys())
             for col_name, f in func.items():
-                series_result = self._agg_single(f, *args, **kwargs)
-                result[col_name] = [
-                    series_result[k] if k in (series_result._index or []) else None
-                    for k in keys
-                ]
+                result[col_name] = self._agg_values(f, keys, *args, **kwargs)
             df = DataFrame(result)
             df._index = list(keys)
             return df
@@ -1015,15 +1011,25 @@ class SeriesGroupBy:
             result: Dict[str, list] = {}
             keys = self._sorted_keys(self._groups.keys())
             for fname in func:
-                series_result = self._agg_single(fname, *args, **kwargs)
-                result[str(fname)] = [
-                    series_result[k] if k in (series_result._index or []) else None
-                    for k in keys
-                ]
+                result[str(fname)] = self._agg_values(fname, keys, *args, **kwargs)
             df = DataFrame(result)
             df._index = list(keys)
             return df
         raise TypeError(f"agg: unsupported func type {type(func).__name__}")
+
+    def _agg_values(self, f, keys, *args, **kwargs) -> list:
+        """取聚合结果与 keys 对齐的原始值。
+
+        避免经 ``Series.__getitem__`` 返回的标量包装（存入 DataFrame 时
+        会被转成字符串）。
+        """
+        sr = self._agg_single(f, *args, **kwargs)
+        vals = list(sr.values)
+        sr_index = list(sr._index or [])
+        if sr_index == list(keys):
+            return vals
+        pos = {k: i for i, k in enumerate(sr_index)}
+        return [vals[pos[k]] if k in pos else None for k in keys]
 
     aggregate = agg
 

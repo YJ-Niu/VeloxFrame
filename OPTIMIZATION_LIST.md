@@ -465,6 +465,148 @@ veloxframe/
 
 ---
 
+## 七、pandas 3.1.1 API 与行为对齐（2026-11）
+
+### 目标
+
+与 pandas 3.1.1（venv 安装的基线版本）对齐公开 API 与行为。Python 层保持"薄"：参数签名/默认值与 pandas 完全一致，核心计算尽量走 Rust 层（本轮改动均为纯 Python 层补齐与语义修正）。
+
+### 7.1 Series
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `case_when`                   | ✓    | 条件分支赋值 (pandas 3.x 新增)                                       |
+| `from_arrow`                  | ✓    | pyarrow 构造（惰性导入，未安装抛 ImportError）                       |
+| `axes` / `attrs` / `hasnans`  | ✓    | attrs + setter；copy 传播 attrs/flags                                |
+| `set_flags`                   | ✓    | 返回 flags 被改的新对象，原对象不变 (CoW 语义)                       |
+| `info`                        | ✓    | 类型/Length/Non-Null/Dtype 输出，支持 buf 参数                       |
+| `hist` / `to_xarray`          | ✓    | matplotlib/xarray 惰性导入，未安装抛 ImportError                     |
+| `reorder_levels`              | ✓    | MultiIndex 层级重排（仅整数层级）                                    |
+| `skew` / `kurt` 签名对齐      | ✓    | pandas 3.x 已移除 bias/fisher 参数；默认无偏 Fisher 估计             |
+| `std` / `var`                 | ✓    | ddof 参数生效（原 Rust 层忽略 ddof，恒为 0）                         |
+| 字符串列 sum/min/max          | ✓    | sum=拼接，min/max=字典序                                             |
+| 字符串列 mean                 | ✓    | 抛 TypeError (pandas 3.x 语义)                                       |
+| `cumsum` / `cumprod`          | ✓    | None 位置保持 None，累加在有效值上继续（原为前值填充）               |
+
+### 7.2 DataFrame
+
+| 任务                           | 状态 | 说明                                                                 |
+| ------------------------------ | ---- | -------------------------------------------------------------------- |
+| `divide`                       | ✓    | truediv 别名                                                         |
+| `kurt` / `kurtosis`            | ✓    | 修正 kurt 公式错误（[1,2,3,10] 原 -11.64，pandas 为 3.228）；字符串列抛 TypeError；numeric_only 参数 |
+| `isetitem`                     | ✓    | 按行位置原地更新（经 \_reload\_inplace 回写）                        |
+| `select`                       | ✓    | 标签/col 表达式/lambda/kwargs；位置表达式经 \_Expr.\_col 跟踪保留列名；未命名表达式抛 ValueError，重复列抛 NotImplementedError |
+| `set_flags` / `reorder_levels` / `hist` / `to_xarray` | ✓ | 同 Series                                                          |
+| 字符串列 sum/min/max           | ✓    | 同 Series                                                            |
+| 字符串列 mean/std/var          | ✓    | 抛 TypeError（numeric_only 默认 False）                              |
+| `where`                        | ✓    | 增加 Series cond 分支（原被 hasattr(cond,"keys") 误判为 dict）       |
+| `melt`                         | ✓    | 移除 Rust 路径（值被字符串化 + 行优先序错误），改纯 Python 列优先 + 保留 dtype |
+| `corr` / `cov`                 | ✓    | 结果加 index=列名，`df.corr()["a"]["b"]` 可用                        |
+| `reset_index`                  | ✓    | 按 new_columns 序重建（原索引列在最后）                              |
+| 构造/合并后状态初始化          | ✓    | \_from\_inner 补 \_col\_categories（原 merge 后 AttributeError）     |
+| `copy`                         | ✓    | 传播 \_flags/\_attrs                                                 |
+
+### 7.3 顶层函数
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `read_table`                  | ✓    | sep 默认 '\t'                                                        |
+| `json_normalize`              | ✓    | 嵌套字段展开、record_path/meta                                       |
+| `from_dummies`                | ✓    | sep 单字符校验、default_category 标量/dict、unassigned 抛 ValueError |
+| `IndexSlice` / `_IndexSlice`  | ✓    | 下标 → tuple                                                         |
+| `NamedFunc`                   | ✓    | (column, aggfunc, \*\*kwargs)                                        |
+| `describe_option` / `set_eng_float_format` | ✓ | 全局选项（describe_option 支持 \_print\_desc）                      |
+| `factorize`                   | ✓    | 接受 Series 输入（原仅 list）                                        |
+
+### 7.4 indexes / binning
+
+| 任务            | 状态 | 说明                                                                 |
+| --------------- | ---- | -------------------------------------------------------------------- |
+| `get_dummies`   | ✓    | Series 无默认前缀 (pandas 3.x)；DataFrame 移除被独热化原列；值为 bool；str dtype 列参与 |
+| `crosstab`      | ✓    | 行值作 index（无名）；margins 重建含 All 行/列；normalize 三分支基于 index 重建 |
+
+### 7.5 groupby
+
+| 任务                            | 状态 | 说明                                                                 |
+| ------------------------------- | ---- | -------------------------------------------------------------------- |
+| `SeriesGroupBy.agg` list/dict   | ✓    | 经 \_agg\_values 取原始 .values（原标量包装经 DataFrame 构造被 str 化） |
+| `DataFrameGroupBy.size`         | ✓    | 单 by 时 tuple 键解包为标量（pandas 语义）                            |
+
+### 7.6 本轮跳过项（记录在案）
+
+| 项                                   | 原因                                   |
+| ------------------------------------ | -------------------------------------- |
+| `to_iceberg`                         | 依赖 iceberg 后端                      |
+| `DataFrame.eval`                     | 需要表达式解析器，复杂度高             |
+| `Grouper` level 路径                | freq/key 路径已实现（见 7.10/7.11）；索引层级分组未实现 |
+| `Series.list` / `Series.struct` 访问器 | 依赖嵌套类型存储                      |
+| 顶层 `Dtype` 与内部存储集成            | dtype 类族已作为独立描述类落地（见 7.9）；与内部字符串 dtype 存储系统的互通未做 |
+
+### 7.7 已知限制（待架构级修复）
+
+| 限制                                   | 说明                                                                       |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `explode` 列表单元格                   | 类型化列构造器把 list 单元格字符串化，结果为 `['[1, 2]', '[3]']` 而非 `[1, 2, 3]`；需对象列支持 |
+| merge int→float dtype 提升             | pandas merge 时提升 dtype，velox 保持原 dtype（值比较已对齐）              |
+| `select` 重复列名                      | 抛 NotImplementedError（pandas 返回重复列名）                               |
+| 行为对照覆盖率                         | behavior\_probe 133 项，132 通过，剩余 1 项为 explode 限制                 |
+
+### 7.8 验证入口
+
+| 脚本                                    | 说明                                                     |
+| --------------------------------------- | -------------------------------------------------------- |
+| `testing/verify/behavior_probe.py`      | ~133 项 pandas vs velox 行为对照（None↔NaN 归一、float isclose、dict/list 递归比较、异常类型对照） |
+| `testing/test_pandas3_parity.py`        | 117 项 pytest 回归（新增 API + 行为修复 + dtype 类族 + Flags + read_fwf + Grouper + freq 时间分组），新进程运行 |
+| `testing/test_api_parity.py` / `test_api_gaps.py` | 基线回归（合计 73 项）                                 |
+
+### 7.9 dtype 类族与 Flags（2026-11 第二轮）
+
+新增 `python/veloxframe/dtypes.py`，全部语义用 venv 内 pandas 3.1.1 实测校准：
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `Int8/16/32/64Dtype`          | ✓    | name="Int8"…，kind="i"，itemsize 1/2/4/8，repr 如 "Int64Dtype()"     |
+| `UInt8/16/32/64Dtype`         | ✓    | 同上，kind="u"                                                       |
+| `Float32Dtype` / `Float64Dtype` | ✓    | kind="f"，itemsize 4/8                                              |
+| `BooleanDtype`                | ✓    | name="boolean"，kind="b"，itemsize=1，repr 无括号 "BooleanDtype"     |
+| `StringDtype`                 | ✓    | storage="python"/"pyarrow"（后者无 pyarrow 时 ImportError）；默认 repr `<StringDtype(storage='python', na_value=<NA>)>` |
+| `CategoricalDtype`            | ✓    | categories/ordered/categories_dtype；categories_dtype 按元素推断并在 repr 中以类型名呈现 |
+| `IntervalDtype`               | ✓    | name 恒为 "interval"（pandas 3.x），repr 带 subtype                  |
+| `PeriodDtype`                 | ✓    | freq 必填，name/repr 形如 "period[D]"                                |
+| `SparseDtype`                 | ✓    | 默认 "Sparse[float64, nan]"；int64 默认填充 0；kind 按子类型推断     |
+| `DatetimeTZDtype`             | ✓    | 位置参数序 (unit, tz)，tz 必填（TypeError）；kind="M"，itemsize=8    |
+| `ArrowDtype`                  | ✓    | pyarrow 占位：无 pyarrow 时构造抛 ImportError（venv 无 pyarrow，仅该路径可验证） |
+| 通用协议                      | ✓    | eq/ne/hash/repr；dtype 实例不可调用（pandas 3.x 移除构造数组入口）   |
+| `Flags`                       | ✓    | 绑定父对象：属性/下标读写均作用于父对象；`__setitem__` 对非 bool 值做 `bool()` 强转；未知键 getitem→KeyError / setitem→ValueError；无 keys/len/iter（迭代回退 `__getitem__(0)` 抛 KeyError 0，与 pandas 一致）；Series/DataFrame 的 `flags` 属性返回 Flags 对象（原为 dict） |
+
+回归：88 项对齐测试 + 73 项基线测试全部通过；behavior_probe 维持 132/133。
+
+### 7.10 read_fwf 与 Grouper（2026-11 第三轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `read_fwf`                    | ✓    | 定宽文本解析（io/other.py 纯 Python）：colspecs="infer"（按前 infer_nrows 行空白对齐的 token 起点众数推断列范围，含表头/数据起点错位场景，与 pandas 推断行为对齐）/ 显式 (start,end) 列表 / "s-e,..." 字符串 / widths 列宽；header 0/None 与 names；列类型推断 int→float→str；缺文件抛 FileNotFoundError；iterator/chunksize 抛 NotImplementedError |
+| `Grouper`                     | ✓    | pandas 3.x 签名 (key, level, freq, sort, dropna)；key 路径：DataFrame.groupby 按列分组（列缺失抛 `KeyError: The grouper name X is not found`），Series.groupby 仅接受 key=自身名（按自身值分组）；repr 与 pandas 对齐（freq 路径 pandas 显示 TimeGrouper，velox 显示 Grouper(freq=...)）；freq/level 路径抛 NotImplementedError（resample / 索引层级分组未实现） |
+
+回归：102 项对齐测试 + 73 项基线测试全部通过；behavior_probe 维持 132/133。
+
+### 7.11 Grouper(freq=...) 时间频率分组与 freq 别名系统（2026-11 第四轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| `Grouper(freq=...)` 索引路径  | ✓    | Series/DataFrame.groupby(Grouper(freq=...)) 委托 resample：sum/mean/count/size/first/last/ohlc/agg 与 pandas 逐项对照一致；非 datetime 索引抛 TypeError |
+| `Grouper(key=..., freq=...)`  | ✓    | datetime 列时间频率分组，委托 resample(on=...)                       |
+| freq 别名系统对齐              | ✓    | pandas 3.x 已移除的旧别名按 pandas 文案报错：H→h / T→min / S→s / M→ME / Y→YE；新增 ME（月末 00:00）/ YE（12-31 00:00）支持；'W' 改为 pandas W-SUN 语义（标签为以周日结尾周的周日 00:00） |
+| resample 完整桶区间补齐        | ✓    | pandas resample 语义：空桶 sum/count 填 0、其余 None；Python 墙钟路径（D/W/ME/YE）与 Rust 子日路径（h/min/s）均补齐 |
+| 墙钟时区修正                  | ✓    | D/W/ME/YE 不再走 Rust epoch 近似（非 UTC 时区按 UTC 午夜分桶，本机实测偏移 8h），改 Python 墙钟分桶 |
+| `_DataFrameResampler.__getitem__` | ✓ | `df.resample("D")["v"].sum()` 列选择（pandas DataFrameResampler 语义），同时是 Grouper 列选择入口 |
+
+已知偏差：'W-MON' 等带星期后缀的频率不支持（报 unsupported freq）；Grouper level 路径未实现。
+
+回归：117 项对齐测试 + 93 项基线测试（parity+gaps+gaps4）全部通过；behavior_probe 维持 132/133。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -475,7 +617,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~4       | ~2       | 67%     |
-| **总计**                 | **~195** | **~22**  | **90%** |
+| pandas 3.1.1 对齐        | ~64      | ~6       | 92%     |
+| **总计**                 | **~259** | **~28**  | **90%** |
 
 ---
 

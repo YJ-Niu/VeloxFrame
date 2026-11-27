@@ -5,12 +5,39 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
 from typing import Any, Optional, Union
+
+
+def _bucket_range(first, last, unit):
+    """生成 [first, last] 内全部桶 key（pandas resample 完整区间语义）。"""
+    import calendar
+
+    keys = [first]
+    cur = first
+    guard = 0
+    while cur < last and guard < 100000:
+        guard += 1
+        if unit == "D":
+            cur = cur + timedelta(days=1)
+        elif unit == "W":
+            cur = cur + timedelta(days=7)
+        elif unit == "ME":
+            y, m = cur.year, cur.month + 1
+            if m > 12:
+                y, m = y + 1, 1
+            cur = cur.replace(year=y, month=m, day=calendar.monthrange(y, m)[1])
+        elif unit == "YE":
+            cur = cur.replace(year=cur.year + 1)
+        else:
+            break
+        keys.append(cur)
+    return keys
 
 
 class Resampler:
@@ -28,16 +55,30 @@ class Resampler:
     _FREQ_MAP = {
         "D": "day",
         "W": "week",
-        "M": "month",
-        "Y": "year",
-        "H": "hour",
+        "ME": "month_end",
+        "YE": "year_end",
         "h": "hour",
-        "S": "second",
         "s": "second",
-        "T": "minute",
         "min": "minute",
         "Min": "minute",
         "m": "minute",
+    }
+
+    # pandas 3.x 已移除的旧别名，报错文案与 pandas 一致
+    _REMOVED_ALIASES = {
+        "H": "Invalid frequency: H. Did you mean h?",
+        "T": "Invalid frequency: T. Did you mean min?",
+        "S": "Invalid frequency: S. Did you mean s?",
+        "M": (
+            'Invalid frequency: M. Failed to parse with error message: '
+            "ValueError(\"'M' is no longer supported for offsets. "
+            "Please use 'ME' instead.\")"
+        ),
+        "Y": (
+            'Invalid frequency: Y. Failed to parse with error message: '
+            "ValueError(\"'Y' is no longer supported for offsets. "
+            "Please use 'YE' instead.\")"
+        ),
     }
 
     def __init__(self, series: _PySeries, freq: str, index: list):
@@ -53,6 +94,8 @@ class Resampler:
             self._freq_num = int(match.group(1))
             self._freq_unit = match.group(2)
 
+        if self._freq_unit in self._REMOVED_ALIASES:
+            raise ValueError(self._REMOVED_ALIASES[self._freq_unit])
         if self._freq_unit not in self._FREQ_MAP:
             raise ValueError(f"unsupported freq: {freq!r}")
         self._s = series
@@ -66,13 +109,22 @@ class Resampler:
         if self._freq_unit == "D":
             return dt.replace(hour=0, minute=0, second=0, microsecond=0)
         if self._freq_unit == "W":
-            # 周一开始
+            # pandas 3.x 'W' == 'W-SUN'：以周日结尾的一周，标签为该周日 00:00
             start = dt - timedelta(days=dt.weekday())
-            return start.replace(hour=0, minute=0, second=0, microsecond=0)
-        if self._freq_unit == "M":
-            return dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if self._freq_unit == "Y":
-            return dt.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            return (start + timedelta(days=6)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+        if self._freq_unit == "ME":
+            # pandas 3.x 'ME'：月末 00:00
+            import calendar
+
+            last_day = calendar.monthrange(dt.year, dt.month)[1]
+            return dt.replace(
+                day=last_day, hour=0, minute=0, second=0, microsecond=0
+            )
+        if self._freq_unit == "YE":
+            # pandas 3.x 'YE'：年末 00:00
+            return dt.replace(month=12, day=31, hour=0, minute=0, second=0, microsecond=0)
         if self._freq_unit in ("H", "h"):
             # 小时桶，支持倍数
             hour_bucket = (dt.hour // self._freq_num) * self._freq_num
@@ -92,6 +144,10 @@ class Resampler:
         try:
             from datetime import datetime
 
+            # 天及以上频率走 Python 墙钟分桶：Rust 的 epoch 近似对 D/W/ME/YE
+            # 会因时区偏移错桶（epoch 按 UTC 午夜对齐）
+            if self._freq_unit in ("D", "W", "ME", "YE"):
+                raise ValueError("wall-clock freq: use python fallback")
             # 将索引转为 epoch 秒
             timestamps = []
             for dt in self._index:
@@ -103,17 +159,10 @@ class Resampler:
                     timestamps.append(0.0)
             # 计算 freq_seconds，支持倍数
             freq_map = {
-                "D": 86400.0,
-                "W": 86400.0 * 7,
-                "M": 86400.0 * 30,
-                "Y": 86400.0 * 365,
-                "H": 3600.0,
                 "h": 3600.0,
-                "T": 60.0,
                 "min": 60.0,
                 "Min": 60.0,
                 "m": 60.0,
-                "S": 1.0,
                 "s": 1.0,
             }
             if self._freq_unit not in freq_map:
@@ -122,6 +171,14 @@ class Resampler:
             ts_list, val_list = self._s._inner.resample(
                 timestamps, freq_seconds, aggfunc
             )
+            # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
+            if ts_list:
+                default = 0.0 if aggfunc in ("sum", "count") else None
+                n = int(round((ts_list[-1] - ts_list[0]) / freq_seconds)) + 1
+                full = [ts_list[0] + i * freq_seconds for i in range(n)]
+                m = dict(zip(ts_list, val_list))
+                ts_list = full
+                val_list = [m.get(t, default) for t in full]
             # 将 epoch 秒转回 datetime
             from datetime import datetime as _dt
 
@@ -194,12 +251,20 @@ class Resampler:
                 return nums[-1]
             raise ValueError(f"unsupported aggfunc: {aggfunc}")
 
-        # 对每个桶计算聚合值，过滤掉结果为 None 的桶
+        # 对每个桶计算聚合值
         agg_pairs = [
             (k, _agg_bucket([v for v in buckets[k] if v is not None]))
             for k in bucket_order
         ]
-        agg_pairs = [(k, v) for k, v in agg_pairs if v is not None]
+        if self._freq_unit in ("D", "W", "ME", "YE"):
+            # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
+            if bucket_order:
+                agg_map = dict(agg_pairs)
+                default = 0 if aggfunc in ("sum", "count") else None
+                filled = _bucket_range(bucket_order[0], bucket_order[-1], self._freq_unit)
+                agg_pairs = [(k, agg_map.get(k, default)) for k in filled]
+        else:
+            agg_pairs = [(k, v) for k, v in agg_pairs if v is not None]
         out_values = [v for _, v in agg_pairs]
         out_index = [k for k, _ in agg_pairs]
         result = Series(out_values, name=self._s.name, index=out_index)
