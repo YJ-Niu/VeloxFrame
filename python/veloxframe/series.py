@@ -1541,9 +1541,9 @@ class Series:
         """Categorical 访问器。"""
         return CatAccessor(self)
 
-    def isin(self, other) -> _PySeries:
-        """判断每个元素是否在 other 中。"""
-        s = set(other)
+    def isin(self, values) -> _PySeries:
+        """判断每个元素是否在 values 中 (pandas 参数名)。"""
+        s = set(values)
         out = [v in s for v in self.values]
         return Series(out, name=self.name, index=self._index, dtype="bool")
 
@@ -1788,8 +1788,11 @@ class Series:
         return result
 
     # ---------- 展开方法 (v1.0.0) ----------
-    def explode(self) -> _PySeries:
-        """展开列表元素为单独行。"""
+    def explode(self, ignore_index: bool = False) -> _PySeries:
+        """展开列表元素为单独行。
+
+        :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x 签名)
+        """
         from itertools import chain
 
         values = self.values
@@ -1806,9 +1809,11 @@ class Series:
         )
         return Series(out, name=self.name)
 
-    def repeat(self, repeats) -> _PySeries:
+    def repeat(self, repeats, axis=None) -> _PySeries:
         """重复元素。
+
         :param repeats: 重复次数 (int 或 list[int])
+        :param axis: 轴 (占位, Series 仅 0)
         """
         values = self.values
         # 使用列表推导式 + itertools.chain 替代显式 for 循环
@@ -2078,12 +2083,20 @@ class Series:
             return DataFrame(col_data, index=list(self._index))
         return Series(out, name=self.name, index=self._index)
 
-    def map(self, arg, na_action: Optional[str] = None) -> _PySeries:
+    def map(
+        self,
+        func,
+        na_action: Optional[str] = None,
+        engine: Optional[str] = None,
+        **kwargs,
+    ) -> _PySeries:
         """映射: 可以传 dict、callable 或 Series。
 
-        :param arg: 映射字典、可调用函数或 Series (用索引作映射键)
+        :param func: 映射字典、可调用函数或 Series (用索引作映射键) (pandas 参数名)
         :param na_action: None 值处理方式 ('ignore' 跳过 NA, None 对 NA 也调用函数)
+        :param engine: 执行引擎 (占位, 仅 python)
         """
+        arg = func
         if isinstance(arg, dict):
             if na_action == "ignore":
                 out = [arg.get(v, v) if not _is_missing(v) else v for v in self.values]
@@ -2113,18 +2126,16 @@ class Series:
         to_replace=None,
         value=None,
         inplace: bool = False,
-        limit=None,
         regex: bool = False,
-        method: str = "pad",
+        **kwargs,
     ) -> _PySeries:
         """替换值。
 
         :param to_replace: 要替换的值 (标量、列表、字典或正则)
         :param value: 替换后的值 (标量、列表，字典时忽略)
         :param inplace: 是否原地修改 (默认 False)
-        :param limit: 最大替换次数 (未实现)
         :param regex: 是否使用正则表达式 (默认 False)
-        :param method: 填充方法 ('pad'/'ffill'/'bfill')
+        :param kwargs: 兼容旧调用 (limit/method 占位, 未实现)
         """
         if to_replace is None:
             raise ValueError("'to_replace' must be specified")
@@ -2207,11 +2218,14 @@ class Series:
             raise ValueError("keep must be 'first', 'last', or False")
         return Series(out, name=self.name, index=self._index, dtype="bool")
 
-    def drop_duplicates(self, keep: str = "first", inplace: bool = False) -> _PySeries:
+    def drop_duplicates(
+        self, keep: str = "first", inplace: bool = False, ignore_index: bool = False
+    ) -> _PySeries:
         """删除重复值。
 
         keep="first"/"last" 保留首次/末次出现；
         keep=False 删除所有重复值，仅保留只出现一次的元素 (pandas 语义)。
+        ignore_index=True 时新索引为 RangeIndex (pandas 3.x)。
         """
         src_index = self._index if self._index else range(len(self))
         if keep == "last":
@@ -2246,8 +2260,16 @@ class Series:
             return self
         return Series(out, name=self.name, index=new_index)
 
-    def where(self, cond, other=None) -> _PySeries:
-        """三元: cond 为 True 保留 self, 否则取 other (other 支持标量或等长 Series)。"""
+    def where(
+        self, cond, other=float("nan"), inplace: bool = False, axis=None, level=None
+    ) -> _PySeries:
+        """三元: cond 为 True 保留 self, 否则取 other (other 支持标量或等长 Series)。
+
+        :param other: 替换值 (pandas 默认 NaN)
+        :param inplace: 是否原地修改
+        :param axis: 轴 (占位)
+        :param level: 多级索引级别 (占位)
+        """
         if isinstance(cond, Series):
             cond = cond.values
         other_seq = other.values if isinstance(other, Series) else None
@@ -2261,8 +2283,16 @@ class Series:
                 out.append(v)
         return Series(out, name=self.name, index=self._index)
 
-    def mask(self, cond, other=None) -> _PySeries:
-        """where 的反义: cond 为 True 替换为 other, 否则保留 self (other 支持标量或等长 Series)。"""
+    def mask(
+        self, cond, other=float("nan"), inplace: bool = False, axis=None, level=None
+    ) -> _PySeries:
+        """where 的反义: cond 为 True 替换为 other, 否则保留 self (other 支持标量或等长 Series)。
+
+        :param other: 替换值 (pandas 默认 NaN)
+        :param inplace: 是否原地修改
+        :param axis: 轴 (占位)
+        :param level: 多级索引级别 (占位)
+        """
         if isinstance(cond, Series):
             cond = cond.values
         other_seq = other.values if isinstance(other, Series) else None
@@ -2427,17 +2457,19 @@ class Series:
         axis: int = 0,
         inplace: bool = False,
         how: str = "any",
-        thresh=None,
-        subset=None,
+        ignore_index: bool = False,
+        **kwargs,
     ) -> _PySeries:
         """删除缺失值。
 
         :param axis: 0=索引 (仅支持 0)
         :param inplace: 是否原地修改
         :param how: 'any' (有一个 NaN 就删) 或 'all' (全是 NaN 才删)
-        :param thresh: 要求至少 N 个非 NaN 值
-        :param subset: 对 Series 无意义（为兼容 DataFrame API 保留）
+        :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x)
+        :param kwargs: 兼容旧调用 (thresh/subset 占位)
         """
+        thresh = kwargs.pop("thresh", None)
+        subset = kwargs.pop("subset", None)
         values = self.values
         index = self._index or list(range(len(values)))
 
@@ -2531,13 +2563,24 @@ class Series:
         return self.copy()
 
     def reindex(
-        self, index=None, method=None, copy=True, limit=None, tolerance=None, **kwargs
+        self,
+        index=None,
+        axis=None,
+        method=None,
+        copy=True,
+        level=None,
+        fill_value=None,
+        limit=None,
+        tolerance=None,
     ) -> _PySeries:
-        """重新索引。
+        """重新索引 (pandas 3.x 签名)。
 
         :param index: 新的索引
+        :param axis: 轴 (占位, Series 仅 0)
         :param method: 填充方法 ('ffill'/'bfill'/'nearest'/None)
         :param copy: 是否复制数据
+        :param level: 多级索引级别 (占位)
+        :param fill_value: 缺失位置填充值 (默认 None/NaN)
         :param limit: 最大连续填充次数
         :param tolerance: 最大距离限制（如 '1 day'、2.0）
         """
@@ -2847,22 +2890,34 @@ class Series:
 
     def sort_index(
         self,
+        axis: int = 0,
+        level=None,
         ascending: bool = True,
         inplace: bool = False,
         kind: str = "quicksort",
         na_position: str = "last",
+        sort_remaining: bool = True,
+        ignore_index: bool = False,
+        key=None,
     ) -> _PySeries:
-        """按索引排序。
+        """按索引排序 (pandas 3.x 签名)。
 
+        :param axis: 轴 (占位, Series 仅 0)
+        :param level: 多级索引级别 (未实现)
         :param ascending: 是否升序
         :param inplace: 是否原地修改
         :param kind: 排序算法
         :param na_position: NaN 位置 ('first' 或 'last')
+        :param sort_remaining: 多级索引剩余级别排序 (占位)
+        :param ignore_index: True 时新索引为 RangeIndex
+        :param key: 排序前对索引标签应用的函数
         """
+        if level is not None:
+            raise NotImplementedError("sort_index: level is not supported")
         # 尝试调用 Rust 层加速（仅在默认 RangeIndex 时）
         # Rust 层 sort_index: ascending=True 保持原顺序，ascending=False 反转
         # 对默认 RangeIndex 而言，按索引值排序等价于保持/反转原顺序
-        if _is_range_index(self._index):
+        if _is_range_index(self._index) and key is None:
             try:
                 new_inner = self._inner.sort_index(ascending=ascending)
                 new_values = list(new_inner.values)
@@ -2886,12 +2941,15 @@ class Series:
         if self._index is None:
             return self.copy()
         pairs = list(zip(self._index, self.values))
+        sort_key = (lambda x: key(x[0]) if key is not None else x[0])
         try:
-            pairs.sort(key=lambda x: x[0], reverse=not ascending)
+            pairs.sort(key=sort_key, reverse=not ascending)
         except TypeError:
             raise TypeError("cannot sort mixed types in index")
         new_index = [idx for idx, _ in pairs]
         new_values = [val for _, val in pairs]
+        if ignore_index:
+            new_index = list(range(len(new_index)))
         if inplace:
             self._inner = _PySeries(new_values, self.name, dtype=self._dtype_str)
             self._index = new_index
@@ -2900,11 +2958,15 @@ class Series:
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
         )
 
-    def clip(self, lower=None, upper=None) -> _PySeries:
-        """裁剪值到指定范围。
+    def clip(
+        self, lower=None, upper=None, axis=None, inplace: bool = False, **kwargs
+    ) -> _PySeries:
+        """裁剪值到指定范围 (pandas 3.x 签名)。
 
         :param lower: 下界
         :param upper: 上界
+        :param axis: 轴 (占位, Series 仅 0)
+        :param inplace: 是否原地修改
         """
         out = [
             (
@@ -2918,7 +2980,12 @@ class Series:
             )
             for v in self.values
         ]
-        return Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        result = Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        if inplace:
+            self._inner = result._inner
+            self._dtype_str = result._dtype_str
+            return self
+        return result
 
     def compare(self, other, align_axis: int = 1) -> "DataFrame":
         """与另一个 Series 比较差异。
@@ -3185,9 +3252,8 @@ class Series:
         level=None,
         copy: bool = True,
         fill_value=None,
-        method=None,
     ):
-        """同时按索引对齐两个 Series。
+        """同时按索引对齐两个 Series (pandas 3.x 签名)。
 
         :param other: 另一个 Series
         :param join: 连接方式 ('outer'/'left'/'right'/'inner')
@@ -3195,7 +3261,6 @@ class Series:
         :param level: 多级索引级别（未实现，仅占位）
         :param copy: 是否复制数据（未实现，仅占位）
         :param fill_value: 缺失值填充（填充所有 NaN，与 主流库 行为一致）
-        :param method: 填充方法（未实现，仅占位）
         :return: (aligned_self, aligned_other) 两个重新索引后的 Series
         """
         if not isinstance(other, Series):
@@ -3231,8 +3296,8 @@ class Series:
 
         return _AlignmentResult((self_aligned, other_aligned))
 
-    def swaplevel(self, i: int = -2, j: int = -1) -> _PySeries:
-        """交换多级索引的级别。"""
+    def swaplevel(self, i: int = -2, j: int = -1, copy: bool = True) -> _PySeries:
+        """交换多级索引的级别 (pandas 3.x 签名)。"""
         return self.copy()
 
     def rename(
@@ -3318,11 +3383,26 @@ class Series:
         return self.copy()
 
     def rename_axis(
-        self, mapper=None, axis: int = 0, copy: bool = True, inplace: bool = False
+        self,
+        mapper=None,
+        index=None,
+        axis=None,
+        copy: bool = True,
+        inplace: bool = False,
     ) -> _PySeries:
-        """重命名索引轴。"""
+        """重命名索引轴 (pandas 3.x 签名)。
+
+        :param mapper: 映射函数或 dict
+        :param index: 新索引标签 (占位)
+        :param axis: 轴 (默认 0)
+        """
         # Series 只有一个轴，这里简化处理
-        return self.rename(mapper=mapper, axis=axis, copy=copy, inplace=inplace)
+        return self.rename(
+            mapper=mapper,
+            axis=0 if axis is None else axis,
+            copy=copy,
+            inplace=inplace,
+        )
 
     def add(self, other, level=None, fill_value=None, axis: int = 0) -> _PySeries:
         """加法运算。"""
@@ -3592,10 +3672,12 @@ class Series:
             return None
         return self._inner.median()
 
-    def any(self) -> Any:
+    def any(self, axis=0, bool_only=False, skipna=True, **kwargs) -> Any:
+        """任一元素为 True (pandas 3.x 签名)。"""
         return self._inner.any()
 
-    def all(self) -> Any:
+    def all(self, axis=0, bool_only=False, skipna=True, **kwargs) -> Any:
+        """所有元素为 True (pandas 3.x 签名)。"""
         return self._inner.all()
 
     def describe(
@@ -3748,15 +3830,15 @@ class Series:
             return None
         return min(non_null_indices, key=lambda i: values[i])
 
-    def idxmax(self):
-        """返回最大值的标签索引。"""
+    def idxmax(self, axis=None, skipna: bool = True, *args, **kwargs):
+        """返回最大值的标签索引 (pandas 3.x 签名)。"""
         idx = self.argmax()
         if idx is None:
             return None
         return self._index[idx] if self._index is not None else idx
 
-    def idxmin(self):
-        """返回最小值的标签索引。"""
+    def idxmin(self, axis=None, skipna: bool = True, *args, **kwargs):
+        """返回最小值的标签索引 (pandas 3.x 签名)。"""
         idx = self.argmin()
         if idx is None:
             return None
@@ -5109,10 +5191,11 @@ class Series:
             return self.values[0]
         return self
 
-    def take(self, indices) -> _PySeries:
-        """按位置索引取值。
+    def take(self, indices, axis=0, **kwargs) -> _PySeries:
+        """按位置索引取值 (pandas 3.x 签名)。
 
         :param indices: 位置索引列表
+        :param axis: 轴 (占位, Series 仅 0)
         """
         vals = self.values
         result = [vals[i] if 0 <= i < len(vals) else None for i in indices]

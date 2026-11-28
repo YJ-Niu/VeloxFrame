@@ -837,6 +837,27 @@ veloxframe/
 
 ---
 
+### 7.26 Resampler/GroupBy 表面属性 + 网格方法 pandas 3.x 语义重写（2026-11-28 第十九轮）
+
+| 任务                              | 状态 | 说明                                                                 |
+| --------------------------------- | ---- | -------------------------------------------------------------------- |
+| Resampler 表面属性                | ✓    | SRR/DFR 补 `ax`（原始索引 DatetimeIndex）/`binner`/`groups`/`indices`/`ndim`/`ngroups`（pandas 3.x 表面）；DFR 经首列 SRR 委托 |
+| binner 边界列表                   | ✓    | 实证钉死：pandas binner = **bins+1 个桶边界**——left-closed (D 等) = 标签 + 尾边界；right-closed (W/ME/YE) = 首桶左边界 + 标签（W probe：[12-28, 01-04, 01-11]）；`_step_bucket` 加 backward 参数支持回退 |
+| 网格方法 pandas 3.x 语义重写      | ✓    | asfreq/ffill/bfill/pad/interpolate/nearest 由"桶首行/桶内填充"改为**严格时间匹配**（bisect 原始时间戳）：asfreq = 桶起点精确行（缺失保留不填）；ffill/bfill = 精确行取自身值否则之前最后/之后第一观测；`limit` = 网格标签步数（bisect 距离，W 实证推翻"桶标签位置"假设），limit≤0 抛 `ValueError: Limit must be greater than 0` |
+| interpolate 4 步流程              | ✓    | 对齐 pandas resample.py:1009-1054 源码：asfreq 网格 + 非网格原始行 concat 回插 + **按时间排序后**位置线性插值 + 取回网格行（append 序插值 valid 索引错位是首跑冒烟实证 bug）；尾端缺失按最后有效值**常数填充**（pandas forward 语义，probe 实证非斜率外推：[1,2,None,None,None]→[1,2,2,2,2]），首端不填 |
+| prod 空桶语义                     | ✓    | 空桶 = 1.0（乘法单位元）、全缺失桶 = NaN——两者需区分，`_apply_bucket` 无法表达，改自定义实现 |
+| DataFrameResampler apply/transform | ✓   | apply：每桶子 DF（含空桶；空桶列传原列 dtype 避免 object 推断崩 `mean`）→ 全标量→Series，否则按列名并集组合 DataFrame（pandas 语义，与 DF.apply 列向语义不同）；transform：str→逐列 `_aggregate` 广播；callable→标量广播全列/DF 取行 0/**Series（索引=列名）解释为一行广播全组**（probe 实证），无法对齐抛 KeyError；空桶无行（输出仅原始行） |
+| DataFrameResampler 其余           | ✓    | `aggregate` 别名、`pipe`、`prod`、网格方法委托首列 SRR、`__getattr__` 列访问→单列 Resampler（`self.__dict__.get` 防递归） |
+| SeriesGroupBy 表面                | ✓    | `ngroups`/`ndim=1`/`dtype`（按组 Series，键排序）/`is_monotonic_increasing`/`is_monotonic_decreasing`（按组 bool Series，单元素组 True，None 值 False） |
+| DataFrameGroupBy 表面             | ✓    | `ngroups`/`ndim=2`/`__getattr__` 列访问→SeriesGroupBy |
+| 基线测试更新                      | ✓    | `test_api_gaps4.py::test_resampler_fill_interpolate` 旧"桶内填充 4 行"断言更新为网格语义 1 行 `[1.0]`（pandas 实证：D resample 同日 4 行 = 1 桶） |
+| 已知偏差：ohlc 需 MultiIndex      | ☐    | pandas resample.ohlc 返回 open/high/low/close 多级列，需 MultiIndex 支持（架构限制，记录未修） |
+| 已知偏差：dfr.a 类型名            | ☐    | 我方列访问返回 SeriesResampler vs pandas SeriesGroupBy（行为对齐、类型名差异）；GroupBy.take（pandas 自身 bug）、GroupBy.resample（组内 resample）、hist/plot（需 rsplotlib）暂缓 |
+
+回归：788 项对齐测试（含 30 项新增 Resampler/GroupBy 表面类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -847,8 +868,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~8       | ~2       | 80%     |
-| pandas 3.1.1 对齐        | ~134     | ~9       | 94%     |
-| **总计**                 | **~336** | **~29**  | **92%** |
+| pandas 3.1.1 对齐        | ~159     | ~9       | 95%     |
+| **总计**                 | **~361** | **~29**  | **93%** |
 
 ---
 

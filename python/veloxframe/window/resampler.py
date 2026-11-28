@@ -47,9 +47,12 @@ def _bucket_range(first, last, unit, num=1):
     return keys
 
 
-def _step_bucket(key, unit, num=1):
-    """将 key 推进一个周期 (binner 尾边界用)。"""
+def _step_bucket(key, unit, num=1, backward=False):
+    """将 key 推进/回退 num 个周期 (binner 边界用)。"""
     import calendar
+
+    if backward:
+        return _step_bucket(key, unit, -num)
 
     if unit == "D":
         return key + timedelta(days=num)
@@ -198,6 +201,9 @@ class Resampler:
         self._closed = self._normalize_side(closed, "closed", _default_side)
         self._label = self._normalize_side(label, "label", _default_side)
         self._right_closed = self._closed == "right"
+        # 桶的边界侧（pandas binner 以左边界为基元：
+        # left-closed = [label, label+N)，right-closed = (label-N, label]）
+        self._left_closed = self._closed == "left"
         self._anchor = None
         self._tick_anchor = None
         if index and (self._freq_unit == "D" or self._is_tick):
@@ -776,13 +782,34 @@ class Resampler:
         return result
 
     def prod(self) -> _PySeries:
-        def f(nums):
-            r = 1
-            for v in nums:
-                r *= v
-            return r
-
-        return self._apply_bucket(f)
+        """桶乘积：空桶 1.0 (乘法单位元, pandas 语义)，全缺失桶 NaN。"""
+        buckets, bucket_order = self._bucketed()
+        pairs = []
+        for k in bucket_order:
+            raw = buckets[k]
+            vals = [v for v in raw if v is not None]
+            if raw and not vals:
+                pairs.append((k, None))  # 全缺失桶 → NaN
+            else:
+                r = 1
+                for v in vals:
+                    r *= v
+                pairs.append((k, r))
+        if not pairs:
+            raise ValueError("没有非空桶")
+        if self._is_wallclock or self._is_tick:
+            agg_map = dict(pairs)
+            filled = _bucket_range(
+                bucket_order[0], bucket_order[-1], self._freq_unit, self._freq_num
+            )
+            pairs = [(k, agg_map.get(k, 1.0)) for k in filled]
+        result = Series(
+            [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
+        )
+        result._freq = (
+            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+        )
+        return result
 
     def nunique(self) -> _PySeries:
         return self._apply_bucket(lambda nums: len(set(nums)), empty_default=0)
@@ -870,7 +897,6 @@ class Resampler:
         first_key = self._bucket_key(self._index[0])
         last_key = self._bucket_key(self._index[-1])
         labels = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
-        label_pos = {k: i for i, k in enumerate(labels)}
         order = sorted(range(len(self._index)), key=lambda i: self._index[i])
         ts = [self._index[i] for i in order]
         out = []
@@ -882,7 +908,8 @@ class Resampler:
             elif forward:
                 src = j - 1  # 之前最后一个观测
                 if src >= 0:
-                    dist = gi - label_pos[self._bucket_key(ts[src])]
+                    # 距离 = 网格标签步数 (pandas get_indexer limit 语义)
+                    dist = gi - (bisect.bisect_right(labels, ts[src]) - 1)
                     out.append(
                         self._values[order[src]]
                         if (limit is None or dist <= limit)
@@ -893,7 +920,7 @@ class Resampler:
             else:
                 src = j  # 之后第一个观测
                 if src < len(ts):
-                    dist = label_pos[self._bucket_key(ts[src])] - gi
+                    dist = bisect.bisect_left(labels, ts[src]) - gi
                     out.append(
                         self._values[order[src]]
                         if (limit is None or dist <= limit)
@@ -938,34 +965,22 @@ class Resampler:
             entries.append((self._index[i], False, len(vals)))
             vals.append(self._values[i])
         entries.sort(key=lambda e: e[0])
-        # 按时间排序后的位置做线性插值 (limit_direction="forward"：首端不填, 尾端外推)
+        # 按时间排序后的位置做线性插值 (pandas forward 语义：中间线性，
+        # 尾端缺失按最后有效值常数填充，首端缺失不填)
         svals = [vals[e[2]] for e in entries]
         valid = [j for j, v in enumerate(svals) if v is not None]
-        if len(valid) >= 2:
-            for i in range(len(svals)):
-                if svals[i] is not None:
-                    continue
-                left = max((j for j in valid if j < i), default=None)
-                right = min((j for j in valid if j > i), default=None)
-                if left is not None and right is not None:
-                    svals[i] = svals[left] + (
-                        svals[right] - svals[left]
-                    ) * (i - left) / (right - left)
-                elif left is not None:
-                    prev = [j for j in valid if j < left]
-                    if prev:
-                        j0 = prev[-1]
-                        svals[i] = svals[left] + (
-                            svals[left] - svals[j0]
-                        ) * (i - left) / (left - j0)
-                    else:
-                        svals[i] = svals[left]
-                # left 为 None → 首端缺失, 不填
-        elif len(valid) == 1:
-            v0 = valid[0]
-            for i in range(len(svals)):
-                if svals[i] is None and i > v0:
-                    svals[i] = svals[v0]
+        for i in range(len(svals)):
+            if svals[i] is not None:
+                continue
+            left = max((j for j in valid if j < i), default=None)
+            right = min((j for j in valid if j > i), default=None)
+            if left is not None and right is not None:
+                svals[i] = svals[left] + (
+                    svals[right] - svals[left]
+                ) * (i - left) / (right - left)
+            elif left is not None:
+                svals[i] = svals[left]
+            # left 为 None → 首端缺失, 不填 (limit_direction="forward")
         return Series(
             [v for v, e in zip(svals, entries) if e[1]],
             name=self._s.name,
@@ -1082,28 +1097,41 @@ class Resampler:
         return 1
 
     @property
-    def binner(self) -> list:
-        """完整桶区间 (含尾部边界, pandas Resampler.binner)。"""
+    def _bucket_labels(self) -> list:
+        """完整桶标签区间 (含数据跨度内无数据的空桶)。"""
         if not self._index:
             return []
         first_key = self._bucket_key(self._index[0])
         last_key = self._bucket_key(self._index[-1])
-        full = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
-        if full:
+        return _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+
+    @property
+    def binner(self) -> list:
+        """桶左边界列表 (pandas Resampler.binner)。
+
+        left-closed = [label, label+N) → 左边界 = 桶标签；
+        right-closed (W/ME/YE 等) = (label-N, label] → 左边界 = 标签回退一步。
+        """
+        full = self._bucket_labels
+        if not full:
+            return []
+        if self._left_closed:
             nxt = _step_bucket(full[-1], self._freq_unit, self._freq_num)
-            if nxt is not None:
-                full = full + [nxt]
-        return full
+            return full + ([nxt] if nxt is not None else [])
+        first_left = _step_bucket(full[0], self._freq_unit, self._freq_num, backward=True)
+        if first_left is None:
+            return full
+        return [first_left] + full
 
     @property
     def ngroups(self) -> int:
-        """桶数 (pandas Resampler.ngroups = 完整桶区间)。"""
-        return max(len(self.binner) - 1, 0)
+        """桶数 (pandas Resampler.ngroups = 完整桶标签区间)。"""
+        return len(self._bucket_labels)
 
     @property
     def groups(self) -> dict:
-        """{桶: 累计末行位置 (1-based, 空桶前向填充)} (pandas Resampler.groups)。"""
-        full = self.binner[:-1] if len(self.binner) > 1 else []
+        """{桶标签: 累计末行位置 (1-based, 空桶前向填充)} (pandas Resampler.groups)。"""
+        full = self._bucket_labels
         out: dict = {}
         last = 0
         for k in full:

@@ -11495,6 +11495,8 @@ class _DataFrameResampler:
             sub = DataFrame(
                 {c: [self._df[c].values[i] for i in rows] for c in cols},
                 index=[self._index[i] for i in rows],
+                # 空桶列传原列 dtype，避免推断成 object (对齐 pandas 空列 float64)
+                dtype=(self._df[cols[0]].dtype if not rows and cols else None),
             )
             results.append(func(sub, *args, **kwargs))
         if all(
@@ -11539,6 +11541,7 @@ class _DataFrameResampler:
                 sub = DataFrame(
                     {c: [self._df[c].values[i] for i in rows] for c in cols},
                     index=[self._index[i] for i in rows],
+                    dtype=(self._df[cols[0]].dtype if not rows and cols else None),
                 )
                 res = func(sub, *args, **kwargs)
                 if isinstance(res, (int, float)) and not isinstance(res, bool):
@@ -11552,8 +11555,17 @@ class _DataFrameResampler:
                         )
                         for c in cols
                     }
+                elif isinstance(res, Series):
+                    # 索引为列名 → 解释为一行，广播到组内各行 (pandas 3.x)
+                    ridx = res._index or []
+                    if any(c in ridx for c in cols):
+                        m = dict(zip(ridx, res.values))
+                        bucket_val[k] = {c: m.get(c) for c in cols}
+                    else:
+                        missing = next((c for c in cols if c not in ridx), 0)
+                        raise KeyError(missing)
                 else:
-                    raise TypeError("transform func must return a scalar or DataFrame")
+                    raise TypeError("transform func must return a scalar, Series, or DataFrame")
         else:
             for c in cols:
                 agg = self._sres(c)._aggregate(func)
