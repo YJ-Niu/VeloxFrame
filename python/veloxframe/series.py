@@ -1947,11 +1947,11 @@ class Series:
             return self
         return Series(new_values, name=self.name, index=new_index)
 
-    def apply(self, func, convert_dtype: bool = True, args=(), **kwargs) -> _PySeries:
-        """对每个非 None 元素应用 func。
+    def apply(self, func, args=(), **kwargs) -> _PySeries:
+        """逐元素应用 func (对齐 pandas 3.1.1: 缺失值以 NaN 参与计算,
+        字符串 func 做属性查找, **kwargs 透传给 func, func 返回 Series 时组合为 DataFrame)。
 
-        :param func: callable (scalar) -> scalar
-        :param convert_dtype: 是否尝试转换 dtype (默认 True)
+        :param func: callable 或属性名字符串
         :param args: 传递给 func 的额外位置参数
         :param kwargs: 传递给 func 的关键字参数
         """
@@ -1990,13 +1990,20 @@ class Series:
                 rv._type_value_counts_cache = {"bool": cnt} if cnt else {}
                 return rv
             if dt == "str":
-                rv = Series._from_const_type(
-                    str, "<class 'str'>", len(self), self.name, self._index
-                )
                 try:
                     cnt = self._inner.count()
                 except Exception:
                     cnt = len(self)
+                if cnt != len(self):
+                    # str 列含缺失: 缺失的类型是 float (pandas NaN 语义)
+                    return Series._from_object_values(
+                        [str if v is not None else float for v in self.values],
+                        self.name,
+                        self._index,
+                    )
+                rv = Series._from_const_type(
+                    str, "<class 'str'>", len(self), self.name, self._index
+                )
                 rv._type_value_counts_cache = {"str": cnt} if cnt else {}
                 return rv
             if dt == "object":
@@ -2019,20 +2026,56 @@ class Series:
                         pass
                     return rv
             # 其它 dtype（datetime/category/period 等）或回退：Python 类型推断
+            # (缺失的类型是 float: pandas 对 NaN 应用 func)
             _vals = self.values
-            _out = [None if v is None else type(v) for v in _vals]
+            _out = [type(v if v is not None else float("nan")) for v in _vals]
             return Series._from_object_values(_out, self.name, self._index)
 
-        # 使用辅助函数 + 列表推导式替代显式 for 循环
-        def _apply_one(v):
-            if v is None:
-                return None
-            try:
-                return func(v, *args, **kwargs)
-            except Exception:
-                return None
+        # 对齐 pandas 3.1.1: 缺失值以 NaN 参与计算、字符串 func 属性查找、
+        # func 异常向上传播、**kwargs 透传给 func
+        if isinstance(func, str):
+            def _str_call(v):
+                x = v if v is not None else float("nan")
+                try:
+                    return getattr(x, func)(*args, **kwargs)
+                except AttributeError:
+                    # Python 数值标量缺少 np 标量方法 (round 等), 回退内置等价
+                    if (
+                        func == "round"
+                        and isinstance(x, (int, float))
+                        and not args
+                        and not kwargs
+                    ):
+                        return x if x != x else float(round(x))
+                    raise
 
-        out = [_apply_one(v) for v in self.values]
+            out = [_str_call(v) for v in self.values]
+        else:
+            out = [
+                func(v if v is not None else float("nan"), *args, **kwargs)
+                for v in self.values
+            ]
+
+        # func 对每个元素返回 Series (或 None) → 组合为 DataFrame (对齐 pandas)
+        if out and all(r is None or isinstance(r, Series) for r in out):
+            cols: list = []
+            for r in out:
+                if r is not None:
+                    for c in r.index.values:
+                        if c not in cols:
+                            cols.append(c)
+            col_data = {c: [] for c in cols}
+            for r in out:
+                if r is None:
+                    for c in cols:
+                        col_data[c].append(float("nan"))
+                else:
+                    rv = dict(zip(r.index.values, r.values))
+                    for c in cols:
+                        col_data[c].append(rv.get(c, float("nan")))
+            from .dataframe import DataFrame
+
+            return DataFrame(col_data, index=list(self._index))
         return Series(out, name=self.name, index=self._index)
 
     def map(self, arg, na_action: Optional[str] = None) -> _PySeries:
@@ -2964,6 +3007,30 @@ class Series:
                 return result
             return Series([result] * len(self), name=self.name, index=self._index)
         raise TypeError("func must be callable, string, or list")
+
+    def memory_usage(self, deep: bool = False, index: bool = True) -> int:
+        """估算内存占用字节数 (对齐 pandas 3.1.1)。"""
+        import sys as _sys
+
+        n = len(self)
+        dt = self._dtype_str
+        if not n:
+            total = 0
+        elif dt == "bool":
+            total = n
+        elif dt in ("str", "object"):
+            total = 8 * n
+            if deep:
+                missing = 24 if dt == "str" else 16
+                total += sum(
+                    _sys.getsizeof(v) if v is not None else missing
+                    for v in self.values
+                )
+        else:
+            total = 8 * n
+        if index:
+            total += self.index.memory_usage(deep=deep)
+        return total
 
     def agg(self, func, axis: int = 0, *args, **kwargs) -> Any:
         """聚合操作。

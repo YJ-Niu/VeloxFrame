@@ -411,6 +411,22 @@ class StringAccessor:
             [str(v).zfill(width) if v is not None else None for v in self._s.values]
         )
 
+    def join(self, pattern: str) -> _PySeries:
+        """以分隔符连接各元素 (list 元素连接其成员, 字符串按字符, 对齐 pandas)。"""
+
+        def _join_one(v):
+            if v is None:
+                return None
+            if isinstance(v, (list, tuple)):
+                if all(isinstance(x, str) for x in v):
+                    return pattern.join(v)
+                return None
+            if isinstance(v, str):
+                return pattern.join(v)
+            return None
+
+        return self._wrap([_join_one(v) for v in self._s.values])
+
     def wrap(self, width, **kwargs) -> _PySeries:
         import textwrap
 

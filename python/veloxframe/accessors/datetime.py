@@ -290,6 +290,55 @@ class DatetimeAccessor:
         return self._apply_dt(lambda x: calendar.monthrange(x.year, x.month)[1])
 
     @property
+    def daysinmonth(self) -> Series:
+        """所在月份的天数 (pandas 别名)。"""
+        return self.days_in_month
+
+    @property
+    def is_month_start(self) -> Series:
+        """是否为当月第一天。"""
+        return self._apply_dt(lambda x: x.day == 1)
+
+    @property
+    def is_month_end(self) -> Series:
+        """是否为当月最后一天。"""
+        import calendar
+
+        return self._apply_dt(
+            lambda x: x.day == calendar.monthrange(x.year, x.month)[1]
+        )
+
+    @property
+    def is_quarter_start(self) -> Series:
+        """是否为当季第一天。"""
+        return self._apply_dt(lambda x: x.day == 1 and x.month in (1, 4, 7, 10))
+
+    @property
+    def is_quarter_end(self) -> Series:
+        """是否为当季最后一天。"""
+        import calendar
+
+        return self._apply_dt(
+            lambda x: x.day == calendar.monthrange(x.year, x.month)[1]
+            and x.month in (3, 6, 9, 12)
+        )
+
+    @property
+    def is_year_start(self) -> Series:
+        """是否为 1 月 1 日。"""
+        return self._apply_dt(lambda x: x.month == 1 and x.day == 1)
+
+    @property
+    def is_year_end(self) -> Series:
+        """是否为 12 月 31 日。"""
+        return self._apply_dt(lambda x: x.month == 12 and x.day == 31)
+
+    @property
+    def freq(self):
+        """Series 索引的频率 (未知时 None, 对齐 pandas)。"""
+        return getattr(self._s._index, "_freq", None)
+
+    @property
     def unit(self) -> Series:
         """序列的最小精确单位 (D/h/min/s/ms/us)。"""
         u = self._infer_unit(self._get_dt_values())

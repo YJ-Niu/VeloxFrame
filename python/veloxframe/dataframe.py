@@ -1278,8 +1278,11 @@ class DataFrame:
         # str -> 单列
         if isinstance(key, str):
             return self._get_column_as_series(key)
-        # list[str] -> 多列（保留索引）
-        if isinstance(key, list) and all(isinstance(x, str) for x in key):
+        # list 列名 -> 多列（保留索引; str 或已存在的其他类型列名如 int）
+        if isinstance(key, list) and (
+            all(isinstance(x, str) for x in key)
+            or all(x in self._columns for x in key)
+        ):
             new_data = {c: list(self._inner.get_column(c).values) for c in key}
             new_df = DataFrame(new_data, index=self._index)
             new_df._col_dtypes = {k: v for k, v in self._col_dtypes.items() if k in key}
@@ -1295,6 +1298,9 @@ class DataFrame:
             return self._filter_with_mask(list(key.values))
         if isinstance(key, list) and all(isinstance(x, bool) for x in key):
             return self._filter_with_mask(key)
+        # int 列名 -> 单列 (pandas 标签语义); 否则按行位置
+        if isinstance(key, int) and key in self._columns:
+            return self._get_column_as_series(key)
         # int -> 单行 dict
         if isinstance(key, int):
             if key < 0:
@@ -2623,6 +2629,14 @@ class DataFrame:
                 hasattr(v, "__iter__") and not isinstance(v, str)
             )
 
+        from ._internal._series_helpers import _DtypeScalar
+
+        def _unwrap(v):
+            return v._value if isinstance(v, _DtypeScalar) else v
+
+        def _unl(l):
+            return [_unwrap(x) for x in l]
+
         # 获取列数据
         def _get_col_data(c):
             col = self._inner.get_column(c)
@@ -2683,7 +2697,7 @@ class DataFrame:
                 new_data = {}
                 for i, c in enumerate(self._columns):
                     new_data[c] = (
-                        list(results[i])
+                        _unl(list(results[i]))
                         if _is_list_like(results[i])
                         else [results[i]] * self._nrows
                     )
@@ -2693,7 +2707,7 @@ class DataFrame:
                 for j, c in enumerate(self._columns):
                     new_data[c] = [
                         (
-                            list(results[i])[j]
+                            _unwrap(list(results[i])[j])
                             if _is_list_like(results[i])
                             else results[i]
                         )
@@ -2701,10 +2715,17 @@ class DataFrame:
                     ]
                 return DataFrame(new_data, index=self._index)
 
+        # func 返回 DataFrame (pandas 3.1.1):
+        # - axis=0 (expand 与否) / axis=1+expand: all-scalar 错误
+        # - axis=1 默认: 返回 Series (每个元素是 DataFrame 结果)
+        if any(isinstance(r, DataFrame) for r in results):
+            if axis == 0 or result_type == "expand":
+                raise ValueError("If using all scalar values, you must pass an index")
+            return Series(results, index=result_index)
+
         if result_type == "expand":
-            # list-like 结果展开为多列
-            if axis == 0:
-                # 每个结果是一个 list，展开为行
+            if axis == 1:
+                # 行方向: list-like 结果展开为列 (对齐 pandas)
                 max_len = max(
                     (len(list(r)) for r in results if _is_list_like(r)),
                     default=0,
@@ -2713,29 +2734,29 @@ class DataFrame:
                 for j in range(max_len):
                     new_data[j] = [
                         (
-                            list(results[i])[j]
+                            _unwrap(list(results[i])[j])
                             if _is_list_like(results[i]) and j < len(list(results[i]))
                             else None
                         )
                         for i in range(len(results))
                     ]
                 return DataFrame(new_data, index=result_index)
-            else:
-                max_len = max(
-                    (len(list(r)) for r in results if _is_list_like(r)),
-                    default=0,
-                )
-                new_data = {}
-                for j in range(max_len):
-                    new_data[j] = [
-                        (
-                            list(results[i])[j]
-                            if _is_list_like(results[i]) and j < len(list(results[i]))
-                            else None
-                        )
-                        for i in range(len(results))
-                    ]
-                return DataFrame(new_data, index=result_index)
+            if not all_series:
+                # 列方向: list-like 结果与默认一致 (每列 list 成为列值);
+                # Series 结果走默认 Series 组合路径 (对齐 pandas)
+                lengths = [len(list(r)) for r in results if _is_list_like(r)]
+                if lengths and len(set(lengths)) == 1:
+                    new_data = {
+                        c: _unl(list(results[i]))
+                        for i, c in enumerate(self._columns)
+                    }
+                    common_len = lengths[0]
+                    df_index = (
+                        self._index
+                        if common_len == self._nrows
+                        else list(range(common_len))
+                    )
+                    return DataFrame(new_data, index=df_index)
 
         # 默认行为
         if all_series:
@@ -2766,41 +2787,29 @@ class DataFrame:
                 return DataFrame(new_data, index=result_index)
 
         if all_list_like and not all_scalar:
-            # list-like 结果: 默认尝试展开
-            # 检查所有 list 长度是否相同
-            lengths = [len(list(r)) for r in results]
-            if len(set(lengths)) == 1 and lengths[0] > 0:
-                # 长度相同
-                common_len = lengths[0]
-                if axis == 0:
-                    # 列方向: 如果结果长度等于行数，保持原始结构 (每列一个结果)
-                    if common_len == self._nrows:
-                        new_data = {}
-                        for i, c in enumerate(self._columns):
-                            new_data[c] = list(results[i])
-                        return DataFrame(new_data, index=self._index)
-                    # 否则展开为行
-                    new_data = {}
-                    for j in range(common_len):
-                        new_data[j] = [list(results[i])[j] for i in range(len(results))]
-                    return DataFrame(new_data, index=result_index)
-                else:
-                    # 行方向: 如果结果长度等于列数，保持原始结构
-                    if common_len == len(self._columns):
-                        new_data = {}
-                        for j, c in enumerate(self._columns):
-                            new_data[c] = [
-                                list(results[i])[j] for i in range(len(results))
-                            ]
-                        return DataFrame(new_data, index=result_index)
-                    # 否则展开为列
-                    new_data = {}
-                    for j in range(common_len):
-                        new_data[j] = [list(results[i])[j] for i in range(len(results))]
-                    return DataFrame(new_data, index=result_index)
-            else:
+            if axis == 0:
+                # 列方向: 每列 list 成为列值 (长度==行数时保留原 index, 对齐 pandas)
+                lengths = [len(list(r)) for r in results]
+                if len(set(lengths)) == 1:
+                    common_len = lengths[0]
+                    new_data = {
+                        c: _unl(list(results[i]))
+                        for i, c in enumerate(self._columns)
+                    }
+                    df_index = (
+                        self._index
+                        if common_len == self._nrows
+                        else list(range(common_len))
+                    )
+                    return DataFrame(new_data, index=df_index)
                 # 长度不同 → 返回 Series (list 作为元素)
-                return Series(results, index=result_index)
+                return Series(
+                    [_unl(list(r)) for r in results], index=result_index
+                )
+            # 行方向: list 作为元素返回 Series (对齐 pandas)
+            return Series(
+                [_unl(list(r)) for r in results], index=result_index
+            )
 
         # 标量结果 → Series
         return Series(results, index=result_index)

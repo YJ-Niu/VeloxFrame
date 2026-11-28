@@ -747,6 +747,59 @@ veloxframe/
 
 回归：648 项对齐测试（含 59 项新增 GroupBy/Resampler 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
 
+### 7.21 Index 扩展方法补齐（2026-11 第十四轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| Index isnull / notnull        | ✓    | isna/notna 别名（pandas 提供两组名字） |
+| Index diff                    | ✓    | 相邻元素差值，首位/含缺失处为 NaN；字符串索引 TypeError 自然传播（与 pandas 一致） |
+| Index replace                 | ✓    | dict / 等长列表双形式；长度不匹配报 `Replacement lists must match in length. Expecting {n} got {m}`（文案逐字一致） |
+| Index reindex                 | ✓    | **pandas 3.1.1 返回 (新 Index, indexer)** 元组（新 Index 由目标标签构成，indexer 指向源位置，缺失 -1）；method=pad/backfill 前驱/后继填充 |
+| Index groupby                 | ✓    | 按键列表分组返回 {键: Index}（首现顺序，对齐 pandas） |
+| Index get_level_values        | ✓    | 单层 Index: level 0 / 名称匹配返回自身副本；越界 `Too many levels: Index has only 1 level, not {n}`；名称不符 `Requested level ({x}) does not match index name ({name})`（文案逐字一致）；MultiIndex 沿用自身实现 |
+| Index sortlevel               | ✓    | 返回 (新 Index, indexer)；**pandas 3.1.1 行为：缺失值恒排最前**（na_position 参数无效，降序时缺失仍居首，与 sort_values 不同）；MultiIndex.sortlevel(level) 支持按指定层 + 剩余层排序 |
+| Index infer_objects / view / is_ | ✓ | infer_objects/view 返回新对象（与 pandas 非同一对象）；is_ 身份比较 |
+| Index putmask                 | ✓    | 按布尔条件替换，返回新 Index |
+| Index round                   | ✓    | 无参返回副本；str freq 报 `TypeError: 'str' object cannot be interpreted as an integer`（对齐 pandas 通用 Index 行为）；DatetimeIndex.round 保留原实现 |
+| Index shift (通用)            | ✓    | pandas 3.1.1 对通用 Index 抛 `NotImplementedError: This method is only implemented for DatetimeIndex, PeriodIndex and TimedeltaIndex; Got type {cls}`（文案一致） |
+| DatetimeIndex shift           | ✓    | `shift(periods, freq)` 全量实现：tick 频率（D/h/min/s/ms，含数字前缀如 `12h`/`30min`）+ **ME 月末 / YE 年末 / W-W-DOW 周末 DateOffset 偏移语义**（已至月末/年末/周末日走下一周期，否则先滚动至周期末再偏移，正负方向均对齐）；时间分量保留；无 freq 抛 NullFrequencyError `Cannot shift with no freq`（动态复用 pandas 错误类） |
+| 低频底层 API                  | ☐    | 暂缓：asof/asof_locs/get_indexer_non_unique/get_slice_bound/slice_indexer/slice_locs/to_flat_index（内部/低频） |
+
+回归：683 项对齐测试（含 35 项新增 Index 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
+### 7.22 Series.memory_usage + Series.apply 边界对齐（2026-11 第十五轮）
+
+| 任务                          | 状态 | 说明                                                                 |
+| ----------------------------- | ---- | -------------------------------------------------------------------- |
+| Series memory_usage           | ✓    | `memory_usage(deep=False, index=True)`：int/float 8n 字节、bool n 字节、str/object 8n（deep 时 + Σ getsizeof）；索引部分走 `index.memory_usage(deep)`（deep 同样下传到索引） |
+| Index/RangeIndex memory_usage | ✓    | 缺失值 deep 成本对齐（str dtype 按 24 字节 = NaN float、object 按 16 字节 = getsizeof(None)）；**RangeIndex 恒 132 字节**（pandas 常量，与长度无关）；空 Index 0 |
+| apply 签名 + kwargs 透传      | ✓    | pandas 3.x 移除 `convert_dtype` 具名参数，**kwargs 直接透传给 func**（传 `convert_dtype=False`/`result_type="expand"` 与 pandas 同样在 func 处报 TypeError） |
+| apply 缺失值参与计算          | ✓    | pandas 对 NaN 应用 func（不再跳过）：`apply(lambda x: [x, x])` 的缺失行为 `[nan, nan]`；字符串 func 对 NaN 走 `nan.round()` → nan |
+| apply 字符串 func             | ✓    | 属性查找 `getattr(v, func)`；Python 数值标量无 np 标量方法（如 `round`）时回退内置等价（`float(round(x))`，NaN 直通） |
+| apply 异常传播                | ✓    | func 抛异常向上传播（原实现 per-element 吞异常返回 None，与 pandas 不符） |
+| apply 返回 Series → DataFrame | ✓    | func 对每元素返回 Series（或 None）时组合为 DataFrame：列取首现序并集、缺失补 NaN、保留原始 index（含动态列场景） |
+| apply(type) 缺失类型          | ✓    | 缺失元素的类型是 float（pandas NaN 语义）；str 列含缺失走逐元素类型（str/float 混合），不再误走 const 快路径 |
+| 访问器类缺口                  | ☐    | 暂缓：Series.list/struct/sparse 访问器（需 'list[pyarrow]' 等 arrow dtype，venv 无 pyarrow）、plot（需 rsplotlib，无则报 NotImplementedError） |
+
+回归：705 项对齐测试（含 22 项新增 memory_usage/apply 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
+### 7.23 DataFrame.apply 结果语义 + dt 日历谓词 + str.join（2026-11-28 第十六轮）
+
+| 任务                                    | 状态 | 说明                                                                 |
+| --------------------------------------- | ---- | -------------------------------------------------------------------- |
+| apply result_type="expand" 修正         | ✓    | Series 结果不再被 expand 分支劫持转置（与 pandas 默认 Series 组合一致）；list 结果与默认列值语义一致 |
+| apply 默认 list 结果                    | ✓    | axis=0：每列 list → 列=列名、list=列值（长度==行数时保留原 index，否则 RangeIndex(len)）；长度不一 → Series（list 作元素，index=列名）；axis=1：list → Series of lists（长度==列数也不展开） |
+| apply axis=1 + expand                   | ✓    | 行方向 list 结果展开为列 0..n-1（index 保留原始行索引）              |
+| apply func 返回 DataFrame               | ✓    | axis=0（expand 与否）/ axis=1+expand → `ValueError: If using all scalar values, you must pass an index`；axis=1 默认 → Series of DataFrames（object 元素，与 pandas 一致） |
+| apply _DtypeScalar 解包                 | ✓    | 行 Series getitem 的值带 `_DtypeScalar` 包装，list/expand/broadcast 路径构造结果前统一解包原始值（否则构造器字符串化，a1 expand 数值列变 '1.0'） |
+| DataFrame getitem int/list 列名         | ✓    | `df[0]`：int 键命中列名 → 列 Series（pandas 标签语义）；未命中保持行 dict 惯用法；`df[[0,1]]`：支持全部为已存在列名的非 str 列名列表 |
+| dt 日历谓词 + freq                      | ✓    | is_month_start/is_month_end/is_quarter_start/is_quarter_end/is_year_start/is_year_end（bool Series）+ daysinmonth 别名（pandas 已弃用但仍存在）+ freq 属性（无频率索引 → None） |
+| str.join                                | ✓    | list 元素连接其成员、普通字符串按字符连接、None → None、list 含非 str 元素 → NaN（对齐 pandas） |
+| 已知偏差：int 列标签                    | ☐    | apply a1 expand 的列标签 0,1 在我们侧存为 str "0","1"（Rust 核心列键仅支持 str，端到端对齐需 Rust 层改动） |
+| 已知偏差：全 Series 列字符串化          | ☐    | 元素全为 Series 的 list 列经 DataFrame 构造器被 str(repr) 化（既有构造器 dtype 推断限制，pandas 保留 Series 对象） |
+
+回归：722 项对齐测试（含 17 项新增 apply/dt/str 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
 ---
 
 ## 统计汇总
@@ -758,9 +811,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~6       | ~2       | 75%     |
-| pandas 3.1.1 对齐        | ~90      | ~4       | 95%     |
-| **总计**                 | **~292** | **~24**  | **92%** |
+| 测试与验证               | ~8       | ~2       | 80%     |
+| pandas 3.1.1 对齐        | ~115     | ~8       | 94%     |
+| **总计**                 | **~317** | **~28**  | **92%** |
 
 ---
 
