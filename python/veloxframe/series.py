@@ -1952,7 +1952,7 @@ class Series:
             return self
         return Series(new_values, name=self.name, index=new_index)
 
-    def apply(self, func, args=(), **kwargs) -> _PySeries:
+    def apply(self, func, args=(), by_row: Optional[str] = "compat", **kwargs) -> _PySeries:
         """逐元素应用 func (对齐 pandas 3.1.1: 缺失值以 NaN 参与计算,
         字符串 func 做属性查找, **kwargs 透传给 func, func 返回 Series 时组合为 DataFrame)。
 
@@ -2085,7 +2085,7 @@ class Series:
 
     def map(
         self,
-        func,
+        func=None,
         na_action: Optional[str] = None,
         engine: Optional[str] = None,
         **kwargs,
@@ -2456,20 +2456,22 @@ class Series:
         self,
         axis: int = 0,
         inplace: bool = False,
-        how: str = "any",
+        how: Optional[str] = None,
         ignore_index: bool = False,
         **kwargs,
     ) -> _PySeries:
-        """删除缺失值。
+        """删除缺失值 (pandas 3.x 签名)。
 
         :param axis: 0=索引 (仅支持 0)
         :param inplace: 是否原地修改
-        :param how: 'any' (有一个 NaN 就删) 或 'all' (全是 NaN 才删)
+        :param how: 'any' (有一个 NaN 就删) 或 'all' (全是 NaN 才删), 默认 None 按 'any'
         :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x)
         :param kwargs: 兼容旧调用 (thresh/subset 占位)
         """
         thresh = kwargs.pop("thresh", None)
         subset = kwargs.pop("subset", None)
+        if how is None:
+            how = "any"
         values = self.values
         index = self._index or list(range(len(values)))
 
@@ -3075,8 +3077,8 @@ class Series:
             return Series([result] * len(self), name=self.name, index=self._index)
         raise TypeError("func must be callable, string, or list")
 
-    def memory_usage(self, deep: bool = False, index: bool = True) -> int:
-        """估算内存占用字节数 (对齐 pandas 3.1.1)。"""
+    def memory_usage(self, index: bool = True, deep: bool = False) -> int:
+        """估算内存占用字节数 (pandas 3.x 参数顺序)。"""
         import sys as _sys
 
         n = len(self)
@@ -3099,8 +3101,8 @@ class Series:
             total += self.index.memory_usage(deep=deep)
         return total
 
-    def agg(self, func, axis: int = 0, *args, **kwargs) -> Any:
-        """聚合操作。
+    def agg(self, func=None, axis: int = 0, *args, **kwargs) -> Any:
+        """聚合操作 (pandas 3.x 签名)。
 
         :param func: 聚合函数、函数名或其列表
         :param axis: 轴 (未使用，保持兼容性)
@@ -3238,11 +3240,20 @@ class Series:
             dropna=dropna,
         )
 
-    def reindex_like(self, other, method: str = None, copy: bool = True) -> _PySeries:
-        """按另一个 Series 的索引重新索引。"""
+    def reindex_like(
+        self,
+        other,
+        method: str = None,
+        copy: bool = True,
+        limit=None,
+        tolerance=None,
+    ) -> _PySeries:
+        """按另一个 Series 的索引重新索引 (pandas 3.x 签名)。"""
         if not isinstance(other, Series):
             raise TypeError("other must be Series")
-        return self.reindex(other._index)
+        return self.reindex(
+            index=other._index, method=method, limit=limit, tolerance=tolerance
+        )
 
     def align(
         self,
@@ -3386,7 +3397,7 @@ class Series:
         self,
         mapper=None,
         index=None,
-        axis=None,
+        axis: int = 0,
         copy: bool = True,
         inplace: bool = False,
     ) -> _PySeries:
@@ -3399,7 +3410,7 @@ class Series:
         # Series 只有一个轴，这里简化处理
         return self.rename(
             mapper=mapper,
-            axis=0 if axis is None else axis,
+            axis=axis,
             copy=copy,
             inplace=inplace,
         )
@@ -3479,16 +3490,15 @@ class Series:
         self,
         axis=None,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
+        numeric_only: bool = False,
         min_count: int = 0,
+        **kwargs,
     ) -> Any:
-        """求和。
+        """求和 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         :param min_count: 最少非空值数 (默认 0)
         """
         values = list(self.values)
@@ -3504,17 +3514,16 @@ class Series:
 
     def mean(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """均值。
+        """均值 (pandas 3.x 签名)。
 
-        :param axis: 轴 (未使用，保持兼容性)
+        :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3527,17 +3536,16 @@ class Series:
 
     def min(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """最小值。
+        """最小值 (pandas 3.x 签名)。
 
-        :param axis: 轴 (未使用，保持兼容性)
+        :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3549,17 +3557,16 @@ class Series:
 
     def max(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """最大值。
+        """最大值 (pandas 3.x 签名)。
 
-        :param axis: 轴 (未使用，保持兼容性)
+        :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3577,17 +3584,16 @@ class Series:
         self,
         axis=None,
         skipna: bool = True,
-        level=None,
         ddof: int = 1,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """标准差。
+        """标准差 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
         :param ddof: 自由度调整 (默认 1)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3603,17 +3609,16 @@ class Series:
         self,
         axis=None,
         skipna: bool = True,
-        level=None,
         ddof: int = 1,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """方差。
+        """方差 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
         :param ddof: 自由度调整 (默认 1)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3629,17 +3634,16 @@ class Series:
         self,
         axis=None,
         skipna: bool = True,
-        level=None,
         ddof: int = 1,
-        numeric_only=None,
+        numeric_only: bool = False,
+        **kwargs,
     ) -> Any:
-        """返回平均值的标准误差。
+        """返回平均值的标准误差 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
         :param ddof: 自由度调整 (默认 1)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         """
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
@@ -3830,14 +3834,14 @@ class Series:
             return None
         return min(non_null_indices, key=lambda i: values[i])
 
-    def idxmax(self, axis=None, skipna: bool = True, *args, **kwargs):
+    def idxmax(self, axis=0, skipna: bool = True, *args, **kwargs):
         """返回最大值的标签索引 (pandas 3.x 签名)。"""
         idx = self.argmax()
         if idx is None:
             return None
         return self._index[idx] if self._index is not None else idx
 
-    def idxmin(self, axis=None, skipna: bool = True, *args, **kwargs):
+    def idxmin(self, axis=0, skipna: bool = True, *args, **kwargs):
         """返回最小值的标签索引 (pandas 3.x 签名)。"""
         idx = self.argmin()
         if idx is None:
@@ -3859,10 +3863,10 @@ class Series:
     def fillna(
         self,
         value=None,
-        method=None,
         axis=None,
         inplace: bool = False,
         limit=None,
+        method=None,
         downcast=None,
     ) -> _PySeries:
         """填充缺失值。
@@ -4021,16 +4025,18 @@ class Series:
 
     def rank(
         self,
+        axis: int = 0,
         method: str = "average",
-        numeric_only=None,
+        numeric_only: bool = False,
         na_option: str = "keep",
         ascending: bool = True,
         pct: bool = False,
     ) -> _PySeries:
-        """计算排名。
+        """计算排名 (pandas 3.x 签名)。
 
+        :param axis: 轴 (占位, Series 仅 0)
         :param method: 排名方法 ('average'/'min'/'max'/'first'/'dense')
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         :param na_option: None 值处理 ('keep'/'top'/'bottom')
         :param ascending: 是否升序排名 (默认 True)
         :param pct: 是否返回百分比排名 (默认 False)
@@ -4412,13 +4418,27 @@ class Series:
 
     # ---------- 时序操作 (v1.0.0) ----------
 
-    def shift(self, periods: int = 1) -> _PySeries:
-        """将数据移动 periods 位。
+    def shift(
+        self,
+        periods: int = 1,
+        freq=None,
+        axis=0,
+        fill_value=None,
+        suffix=None,
+    ) -> _PySeries:
+        """将数据移动 periods 位 (pandas 3.x 签名)。
+
         :param periods: 移动位数 (正数向后, 负数向前)
+        :param freq: 按频率移动索引 (datetime 索引, 未实现)
+        :param axis: 轴 (占位, Series 仅 0)
+        :param fill_value: 移位空位填充值 (默认 None/NaN)
+        :param suffix: axis=1 移位后缀 (占位)
         """
+        if freq is not None:
+            raise NotImplementedError("shift: freq is not supported")
         values = self.values
         n = len(values)
-        out: list = [None] * n
+        out: list = [fill_value] * n
         if periods > 0 and periods < n:
             # 切片批量赋值，比逐元素循环快
             out[periods:] = values[: n - periods]
@@ -4509,10 +4529,15 @@ class Series:
             return result
         return Series(out, name=self.name, index=self._index)
 
-    def pct_change(self, periods: int = 1, fill_method: str = "pad") -> _PySeries:
-        """计算百分比变化。
+    def pct_change(
+        self, periods: int = 1, fill_method: Optional[str] = None, freq=None, **kwargs
+    ) -> _PySeries:
+        """计算百分比变化 (pandas 3.x 签名)。
+
         :param periods: 间隔位数
-        :param fill_method: 'pad' (填充前值) / 'backfill' / None
+        :param fill_method: 预填充方法 (默认 None: 不填充, 缺失传播;
+            'pad'/'backfill' 未实现, 传入将按 None 处理)
+        :param freq: 占位
         """
         values = self.values
         n = len(values)
@@ -4543,19 +4568,15 @@ class Series:
 
     def cumsum(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
         *args,
         **kwargs,
     ) -> _PySeries:
-        """累加和。
+        """累加和 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否跳过 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
         """
         from itertools import accumulate
 
@@ -4581,10 +4602,8 @@ class Series:
 
     def cumprod(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
         *args,
         **kwargs,
     ) -> _PySeries:
@@ -4617,10 +4636,8 @@ class Series:
 
     def cummax(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
         *args,
         **kwargs,
     ) -> _PySeries:
@@ -4653,10 +4670,8 @@ class Series:
 
     def cummin(
         self,
-        axis=None,
+        axis=0,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
         *args,
         **kwargs,
     ) -> _PySeries:
@@ -4695,7 +4710,10 @@ class Series:
         min_periods: Optional[int] = None,
         center: bool = False,
         win_type: Optional[str] = None,
+        on: Optional[str] = None,
         closed: Optional[str] = None,
+        step: Optional[int] = None,
+        method: str = "single",
     ) -> "Rolling":
         """返回 Rolling 窗口对象。
 
@@ -4717,8 +4735,8 @@ class Series:
             self, window, min_periods, center=center, win_type=win_type, closed=closed
         )
 
-    def expanding(self, min_periods: int = 1) -> "Expanding":
-        """返回 Expanding 窗口对象。"""
+    def expanding(self, min_periods: int = 1, method: str = "single") -> "Expanding":
+        """返回 Expanding 窗口对象 (pandas 3.x 签名)。"""
         if min_periods < 0:
             raise ValueError("min_periods must be >= 0")
         return Expanding(self, min_periods)
@@ -4732,6 +4750,8 @@ class Series:
         min_periods: int = 0,
         adjust: bool = True,
         ignore_na: bool = False,
+        times=None,
+        method: str = "single",
     ) -> "EWM":
         """返回 EWM 指数加权移动窗口对象 (pandas 3.1.1 对齐)。
 
@@ -4793,74 +4813,102 @@ class Series:
 
     # ---------- 填充 / 插值 ----------
 
-    def ffill(self, limit=None) -> _PySeries:
-        """前向填充缺失值。
+    def ffill(
+        self, axis=None, inplace: bool = False, limit=None, limit_area=None
+    ) -> _PySeries:
+        """前向填充缺失值 (pandas 3.x 签名)。
 
+        :param axis: 轴 (占位, Series 仅 0)
+        :param inplace: 是否原地修改
         :param limit: 最大连续填充数量
+        :param limit_area: 区域限制 (占位)
         """
+        result = None
         # 尝试调用 Rust 层加速（limit=None 时，Rust 层暂不支持 limit 参数）
         if limit is None:
             try:
                 new_inner = self._inner.ffill()
-                return Series(new_inner, name=self.name, index=self._index)
+                result = Series(new_inner, name=self.name, index=self._index)
             except Exception:
                 pass
-        # 回退到原 Python 实现
-        values = self.values
-        result = []
-        last_valid = None
-        fill_count = 0
-        for v in values:
-            if v is not None:
-                result.append(v)
-                last_valid = v
-                fill_count = 0
-            else:
-                if last_valid is not None and (limit is None or fill_count < limit):
-                    result.append(last_valid)
-                    fill_count += 1
+        if result is None:
+            # 回退到原 Python 实现
+            values = self.values
+            out = []
+            last_valid = None
+            fill_count = 0
+            for v in values:
+                if v is not None:
+                    out.append(v)
+                    last_valid = v
+                    fill_count = 0
                 else:
-                    result.append(None)
-        return Series(result, name=self.name, dtype=self._dtype_str, index=self._index)
+                    if last_valid is not None and (limit is None or fill_count < limit):
+                        out.append(last_valid)
+                        fill_count += 1
+                    else:
+                        out.append(None)
+            result = Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        if inplace:
+            self._inner = result._inner
+            self._dtype_str = result._dtype_str
+            return self
+        return result
 
-    def bfill(self, limit=None) -> _PySeries:
-        """后向填充缺失值。
+    def bfill(
+        self, axis=None, inplace: bool = False, limit=None, limit_area=None
+    ) -> _PySeries:
+        """后向填充缺失值 (pandas 3.x 签名)。
 
+        :param axis: 轴 (占位, Series 仅 0)
+        :param inplace: 是否原地修改
         :param limit: 最大连续填充数量
+        :param limit_area: 区域限制 (占位)
         """
+        result = None
         # 尝试调用 Rust 层加速（limit=None 时，Rust 层暂不支持 limit 参数）
         if limit is None:
             try:
                 new_inner = self._inner.bfill()
-                return Series(new_inner, name=self.name, index=self._index)
+                result = Series(new_inner, name=self.name, index=self._index)
             except Exception:
                 pass
-        # 回退到原 Python 实现
-        values = self.values
-        n = len(values)
-        result = [None] * n
-        next_valid = None
-        fill_count = 0
-        for i in range(n - 1, -1, -1):
-            if values[i] is not None:
-                result[i] = values[i]
-                next_valid = values[i]
-                fill_count = 0
-            else:
-                if next_valid is not None and (limit is None or fill_count < limit):
-                    result[i] = next_valid
-                    fill_count += 1
+        if result is None:
+            # 回退到原 Python 实现
+            values = self.values
+            n = len(values)
+            out = [None] * n
+            next_valid = None
+            fill_count = 0
+            for i in range(n - 1, -1, -1):
+                if values[i] is not None:
+                    out[i] = values[i]
+                    next_valid = values[i]
+                    fill_count = 0
                 else:
-                    result[i] = None
-        return Series(result, name=self.name, dtype=self._dtype_str, index=self._index)
+                    if next_valid is not None and (limit is None or fill_count < limit):
+                        out[i] = next_valid
+                        fill_count += 1
+                    else:
+                        out[i] = None
+            result = Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        if inplace:
+            self._inner = result._inner
+            self._dtype_str = result._dtype_str
+            return self
+        return result
 
-    def pad(self, limit=None) -> _PySeries:
-        """pad 的别名，等价于 ffill。"""
-        return self.ffill(limit=limit)
+    def pad(
+        self, axis=None, inplace: bool = False, limit=None, limit_area=None
+    ) -> _PySeries:
+        """pad 的别名，等价于 ffill (pandas 3.x 签名)。"""
+        return self.ffill(axis=axis, inplace=inplace, limit=limit, limit_area=limit_area)
 
-    def backfill(self, limit=None) -> _PySeries:
-        """backfill 的别名，等价于 bfill。"""
-        return self.bfill(limit=limit)
+    def backfill(
+        self, axis=None, inplace: bool = False, limit=None, limit_area=None
+    ) -> _PySeries:
+        """backfill 的别名，等价于 bfill (pandas 3.x 签名)。"""
+        return self.bfill(axis=axis, inplace=inplace, limit=limit, limit_area=limit_area)
 
     def interpolate(
         self,
@@ -4868,20 +4916,19 @@ class Series:
         axis: int = 0,
         limit=None,
         inplace: bool = False,
-        limit_direction: str = "forward",
+        limit_direction: Optional[str] = None,
         limit_area=None,
-        downcast=None,
         **kwargs,
     ) -> _PySeries:
-        """插值填充缺失值。
+        """插值填充缺失值 (pandas 3.x 签名)。
 
         :param method: 插值方法 ('linear'/'pad'/'index'/'nearest'/'zero'/'slinear')
         :param axis: 轴（仅支持 0）
         :param limit: 最大连续填充数量
         :param inplace: 是否原地修改
-        :param limit_direction: 填充方向 ('forward'/'backward'/'both')
+        :param limit_direction: 填充方向 ('forward'/'backward'/'both', 默认前向)
         :param limit_area: 区域限制 ('inside'/'outside'/None)
-        :param downcast: 类型降级（未实现）
+        :param kwargs: 兼容旧调用 (downcast 占位, 未实现)
         """
         # 优先调用 Rust 层 interpolate
         if method == "linear":
@@ -4968,16 +5015,15 @@ class Series:
         self,
         axis=None,
         skipna: bool = True,
-        level=None,
-        numeric_only=None,
+        numeric_only: bool = False,
         min_count: int = 0,
+        **kwargs,
     ) -> Any:
-        """返回所有元素的乘积。
+        """返回所有元素的乘积 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否跳过 None/NaN 值 (默认 True)
-        :param level: 多级索引级别 (未实现)
-        :param numeric_only: 是否仅计算数值 (未实现)
+        :param numeric_only: 是否仅计算数值 (占位)
         :param min_count: 最少非空值数 (默认 0)
         """
         import math
@@ -5291,11 +5337,21 @@ class Series:
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
         )
 
-    def argsort(self, ascending: bool = True, kind: str = "quicksort") -> _PySeries:
-        """返回排序后的索引位置。
+    def argsort(
+        self,
+        axis: int = 0,
+        kind: str = "quicksort",
+        order=None,
+        stable=None,
+        ascending: bool = True,
+    ) -> _PySeries:
+        """返回排序后的索引位置 (pandas 3.x 签名 + ascending 扩展)。
 
-        :param ascending: 是否升序
+        :param axis: 轴 (占位, Series 仅 0)
         :param kind: 排序算法
+        :param order: 结构体字段 (占位)
+        :param stable: 是否稳定排序 (占位)
+        :param ascending: 是否升序 (扩展参数, pandas 恒升序)
         """
         indexed = list(enumerate(self.values))
         non_none = [(i, v) for i, v in indexed if v is not None]
@@ -5695,8 +5751,12 @@ class Series:
         convert_integer: bool = True,
         convert_boolean: bool = True,
         convert_floating: bool = True,
+        dtype_backend: str = "numpy_nullable",
     ) -> _PySeries:
-        """将列转换为最佳可能的 dtype。"""
+        """转换为最佳可能的 dtype (pandas 3.x 签名)。
+
+        :param dtype_backend: dtype 后端 (占位)
+        """
         # 简化实现：根据值推断
         vals = self.values
         non_none = [v for v in vals if v is not None]
@@ -6466,13 +6526,12 @@ class Series:
         return all(a >= b for a, b in zip(vals, vals[1:]))
 
     def set_axis(
-        self, labels, axis: int = 0, level=None, copy: bool = True
+        self, labels, axis: int = 0, copy: bool = True
     ) -> _PySeries:
         """设置轴标签。
 
         :param labels: 标签列表 (axis=0) 或单元素 (axis=1 即 name)
         :param axis: 0 表示 index，1 表示 name
-        :param level: 多级索引级别 (签名兼容)
         :param copy: 是否复制
         """
         s = self.copy(deep=copy) if copy else self
