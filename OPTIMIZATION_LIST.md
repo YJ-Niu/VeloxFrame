@@ -858,6 +858,51 @@ veloxframe/
 
 ---
 
+### 7.27 Series/DataFrame 签名对齐 + 行为修正（2026-11-28 第二十轮）
+
+**Series ~35 方法签名对齐（pandas 3.1.1 参数名/默认值/顺序，Python 层保持薄）**：
+- isin / explode / repeat（+axis 运行时守卫）/ map / replace / drop_duplicates / dropna（how=None 默认 any，+ignore_index）
+- reindex（fill_value=None）/ reindex_like（+limit/tolerance）/ sort_index（+ignore_index）/ clip / where / mask
+- align / rename_axis（axis=0）/ swaplevel / take / any / all / idxmax / idxmin（axis=0）
+- ffill / bfill（全参 + inplace 返回 Self）/ interpolate / agg / apply / shift（fill_value）
+- pct_change（fill_method=None）/ cumsum / cumprod / cummax / cummin（axis=0）/ rolling / expanding / ewm（ignore_na=False）
+- sum / mean / min / max / std / var / sem / prod / argsort / **fillna（method/downcast 已移除，传入抛 TypeError）**
+- set_axis / memory_usage（index, deep 参数顺序）/ rank（+axis，numeric_only 默认 False）/ nlargest / nsmallest / value_counts / diff
+
+**DataFrame ~35 方法签名对齐**：
+- where / mask（other 默认 nan，+inplace/axis/level）/ **fillna（method/downcast 已移除）** / interpolate
+- ffill / bfill（全参，inplace 返回 Self）/ quantile（全参）/ set_index / reset_index（+allow_duplicates/names）
+- to_dict（+index 参数，仅 split/tight 合法）/ insert（+allow_duplicates）/ `__dir__` 暴露列名
+- dropna（how=None 默认 any，+ignore_index）/ drop_duplicates（+ignore_index）/ nunique（axis, dropna，axis=1 行级）
+- melt（var_name=None）/ pivot（columns, index, values 顺序）/ reindex_like / transpose / count（+numeric_only）
+- any/all（+bool_only）/ cum*（+numeric_only）/ corr（+numeric_only）/ cov（min_periods=None）/ sem（+ddof/numeric_only）
+- 统计方法 axis 默认统一 0 / clip（axis=None，+inplace 返回 Self）/ prod（+min_count）/ round（*args, **kwargs）
+- pct_change（全参）/ from_records（+exclude）/ convert_dtypes（+dtype_backend）/ apply（+by_row）
+- eval / query（+local_dict/global_dict）/ sort_index（+ignore_index）/ shift（fill_value）
+- nlargest/nsmallest（n 必需，去默认 5）/ info（+buf/max_cols）
+
+**行为修正（逐项对照 pandas 3.1.1 实证）**：
+- fillna method/downcast：Series/DF 两级彻底移除，传入抛 TypeError（同 pandas 3.1.1）
+- inplace 返回面：fillna/ffill/bfill/clip 返回 Self，dropna/drop_duplicates/sort_values/set_index 返回 None
+- Series.explode：展开行重复原索引，ignore_index 生效；DF.explode：还原被字符串化的 list 列 + 索引重复（probe 132/133 → 133/133）
+- DF.eval：重写为逐行表达式计算（返回 Series name=None，None→nan），赋值表达式 `c = a + b`（inplace=True 原地修改返回 None，否则返回新 DF）
+- DF.query：Python 回退 None→nan 归一，对齐 pandas NaN 比较语义
+- DF.info：排版全面对齐 pandas 3.1.1（gross 列宽 = max(表头, 表体)、双空格分隔、`{n:3.1f} bytes` 内存行、
+  Index/RangeIndex 摘要行含 "first to last"），max_cols 实现 pandas non-verbose 视图切换语义（是阈值而非截断）
+- DF.memory_usage：Index 项前置（pandas 顺序）；默认 RangeIndex 内存恒 132，显式索引 8*n
+- 排查修复：旧 Series.memory_usage property 注释残留，@property 悬空挂到新方法导致 `s.memory_usage` 返回 int
+- 签名 diff 从 ~80 降至 37（剩余为哨兵默认 `<no_default>` 或行为等价的故意宽松）
+
+**已知架构性差异（记录不修）**：
+- 列标签统一 str（Rust 层列名仅 str）：transpose/pivot 列标签 pandas 为 int、我方为 str；int 列名经 getitem str(key) 匹配
+- 空 list 列推断 object dtype，pandas 推断 float64（构造器推断语义）
+- sort_index(key=) 按单标签调用 key，pandas 传完整 Index（测试用双语义兼容 key）
+- query(local_dict=) 支持额外变量（故意扩展，pandas 不识别 local_dict 内变量）
+
+**回归**：parity 839 passed + 10 skipped（EWM 已知偏差角落）/ 基线 93 passed / probe 133/133 全绿（DF.explode 缺口关闭）
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -868,8 +913,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~8       | ~2       | 80%     |
-| pandas 3.1.1 对齐        | ~159     | ~9       | 95%     |
-| **总计**                 | **~361** | **~29**  | **93%** |
+| pandas 3.1.1 对齐        | ~180     | ~7       | 96%     |
+| **总计**                 | **~386** | **~27**  | **94%** |
 
 ---
 

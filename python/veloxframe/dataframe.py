@@ -5311,7 +5311,10 @@ class DataFrame:
         """
         nrows = self._nrows
         ncols = len(self._columns)
-        cols = self._columns if max_cols is None else self._columns[:max_cols]
+        # pandas max_cols 语义：ncols > max_cols 切换 non-verbose 视图（无逐列表格）
+        if max_cols is None:
+            max_cols = 100  # pandas display.max_info_columns 默认
+        verbose_mode = ncols <= max_cols
 
         def _p(s=""):
             if buf is None:
@@ -5333,30 +5336,51 @@ class DataFrame:
 
         _p("<class 'veloxframe.DataFrame'>")
         if getattr(self, "_index_explicit", True):
-            _p(f"Index: {nrows} entries")
+            # 对齐 pandas Index._summary：n>=2 带 "first to last"，n==1 单值
+            if nrows == 0:
+                _p("Index: 0 entries")
+            elif nrows == 1:
+                _p(f"Index: 1 entry, {self._index[0]}")
+            else:
+                _p(f"Index: {nrows} entries, {self._index[0]} to {self._index[-1]}")
         else:
-            _p(f"RangeIndex: {nrows} entries, 0 to {nrows - 1}")
-        _p(f"Data columns (total {ncols} columns):")
-        headers = [" # ", "Column", "Non-Null Count", "Dtype"]
-        rows = [
-            (
-                f" {i}",
-                str(c),
-                f"{self._inner.get_column(c).count()} non-null",
-                _col_dtype(c),
-            )
-            for i, c in enumerate(cols)
-        ]
-        # pandas 3.x 排版：列宽 = max(表头, 表体)，双空格分隔
-        widths = [len(h) for h in headers]
-        for row in rows:
-            for i, cell in enumerate(row):
-                widths[i] = max(widths[i], len(cell))
-        spacing = "  "
-        _p(spacing.join(h.ljust(w) for h, w in zip(headers, widths)))
-        _p(spacing.join(("-" * len(h)).ljust(w) for h, w in zip(headers, widths)))
-        for row in rows:
-            _p(spacing.join(cell.ljust(w) for cell, w in zip(row, widths)))
+            if nrows == 0:
+                _p("RangeIndex: 0 entries")
+            else:
+                _p(f"RangeIndex: {nrows} entries, 0 to {nrows - 1}")
+        if verbose_mode:
+            _p(f"Data columns (total {ncols} columns):")
+            headers = [" # ", "Column", "Non-Null Count", "Dtype"]
+            rows = [
+                (
+                    f" {i}",
+                    str(c),
+                    f"{self._inner.get_column(c).count()} non-null",
+                    _col_dtype(c),
+                )
+                for i, c in enumerate(self._columns)
+            ]
+            # pandas 3.x 排版：列宽 = max(表头, 表体)，双空格分隔
+            widths = [len(h) for h in headers]
+            for row in rows:
+                for i, cell in enumerate(row):
+                    widths[i] = max(widths[i], len(cell))
+            spacing = "  "
+            _p(spacing.join(h.ljust(w) for h, w in zip(headers, widths)))
+            _p(spacing.join(("-" * len(h)).ljust(w) for h, w in zip(headers, widths)))
+            for row in rows:
+                _p(spacing.join(cell.ljust(w) for cell, w in zip(row, widths)))
+        else:
+            # non-verbose：columns 摘要一行（pandas ids._summary(name="Columns")）
+            if ncols == 0:
+                _p("Columns: 0 entries")
+            elif ncols == 1:
+                _p(f"Columns: 1 entry, {self._columns[0]}")
+            else:
+                _p(
+                    f"Columns: {ncols} entries, "
+                    f"{self._columns[0]} to {self._columns[-1]}"
+                )
         # 收集 dtype 统计
         from collections import Counter
 
@@ -6737,7 +6761,7 @@ class DataFrame:
                 self._inner.get_column(v).values[i] for v in values
             )
 
-        # 构造结果 DataFrame
+        # 构造结果 DataFrame（列标签统一 str，与构造器约定一致）
         new_data: Dict[str, list] = {}
         for ic in index:
             new_data[ic] = [t[index.index(ic)] for t in new_idx_set]
@@ -7466,8 +7490,9 @@ class DataFrame:
                     return v.strftime("%Y-%m-%d")
                 # 用空格替代 ISO 默认的 'T'，与 主流库 显示一致
                 return v.isoformat().replace("T", " ", 1)
-            # 非 datetime 索引保留原始标签（如 int），与 pandas 一致
-            return v
+            # 非 datetime 索引统一 str（Rust 层列名仅 str，与构造器约定一致；
+            # pandas 保留原始标签类型属架构性差异）
+            return str(v)
 
         new_data: Dict[str, list] = {
             _fmt_idx(self._index[i]): [col_cache[c][i] for c in self._columns]
@@ -9032,9 +9057,28 @@ class DataFrame:
         """
         if isinstance(column, str):
             column = [column]
+
+        def _to_list(v):
+            # 构造器将 list 值字符串化（"[[1, 2]]" 形态），展开前还原
+            if isinstance(v, str):
+                t = v.strip()
+                if t.startswith("[") and t.endswith("]"):
+                    try:
+                        import ast
+
+                        parsed = ast.literal_eval(t)
+                        if isinstance(parsed, list):
+                            return parsed
+                    except (ValueError, SyntaxError):
+                        pass
+            return v
+
         col_vals = {}
         for c in self._columns:
-            col_vals[c] = list(self._inner.get_column(c).values)
+            vals = list(self._inner.get_column(c).values)
+            if c in column:
+                vals = [_to_list(v) for v in vals]
+            col_vals[c] = vals
 
         # 对每个展开列，计算展开后的行数
         new_data = {c: [] for c in self._columns}
@@ -9060,10 +9104,22 @@ class DataFrame:
                     else:
                         new_data[c].append(v)
 
-        df = DataFrame(new_data)
+        # 展开行重复原索引（pandas 语义）；ignore_index 时重置为 RangeIndex
+        base_index = self._index if self._index else list(range(self._nrows))
+        new_index = []
+        for i in range(self._nrows):
+            rep = max(
+                (
+                    len(col_vals[ec][i])
+                    for ec in column
+                    if isinstance(col_vals[ec][i], (list, tuple))
+                ),
+                default=1,
+            )
+            new_index.extend([base_index[i]] * rep)
         if ignore_index:
-            df._index = list(range(len(df)))
-        return df
+            new_index = list(range(len(new_index)))
+        return DataFrame(new_data, index=new_index)
 
     def droplevel(self, level, axis: int = 0) -> "DataFrame":
         """删除索引级别。

@@ -1793,21 +1793,24 @@ class Series:
 
         :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x 签名)
         """
-        from itertools import chain
-
         values = self.values
-        # 使用列表推导式生成每项的展开列表，再用 chain 拼接
-        out = list(
-            chain.from_iterable(
-                (
-                    [None]
-                    if v is None
-                    else list(v) if isinstance(v, (list, tuple)) else [v]
-                )
-                for v in values
-            )
-        )
-        return Series(out, name=self.name)
+        base_index = self._index if self._index else list(range(len(values)))
+        # 展开行重复原索引（pandas 语义）；None 保持单行
+        out = []
+        new_index = []
+        for v, idx in zip(values, base_index):
+            if v is None:
+                out.append(None)
+                new_index.append(idx)
+            elif isinstance(v, (list, tuple)):
+                out.extend(v)
+                new_index.extend([idx] * len(v))
+            else:
+                out.append(v)
+                new_index.append(idx)
+        if ignore_index:
+            new_index = list(range(len(out)))
+        return Series(out, name=self.name, index=new_index)
 
     def repeat(self, repeats, axis=None) -> _PySeries:
         """重复元素 (pandas 3.x: axis 为兼容占位, 传参抛 ValueError)。
@@ -3081,8 +3084,7 @@ class Series:
                 return result
             return Series([result] * len(self), name=self.name, index=self._index)
         raise TypeError("func must be callable, string, or list")
-    
-    @property
+
     def memory_usage(self, index: bool = True, deep: bool = False) -> int:
         """估算内存占用字节数 (pandas 3.x 参数顺序)。"""
         import sys as _sys
