@@ -110,6 +110,39 @@ class _DtypeScalar:
         ov = other._value if isinstance(other, _DtypeScalar) else other
         return self._value / ov
 
+    def __radd__(self, other):
+        return other + self._value
+
+    def __rsub__(self, other):
+        return other - self._value
+
+    def __rmul__(self, other):
+        return other * self._value
+
+    def __rtruediv__(self, other):
+        return other / self._value
+
+    def __floordiv__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value // ov
+
+    def __rfloordiv__(self, other):
+        return other // self._value
+
+    def __mod__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value % ov
+
+    def __rmod__(self, other):
+        return other % self._value
+
+    def __pow__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value ** ov
+
+    def __rpow__(self, other):
+        return other ** self._value
+
     def __neg__(self):
         return -self._value
 

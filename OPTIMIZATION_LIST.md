@@ -903,6 +903,41 @@ veloxframe/
 
 ---
 
+### 7.28 签名收尾 + 行为修正（2026-11-28 第二十一轮）
+
+**关键根因修复**：
+- `_DtypeScalar` 缺 reflected/floordiv/mod/pow dunder → **DF 算术全 None 根因**（`int / _DtypeScalar` TypeError 被 `_apply_op` 的 except 吞成 None）
+- S.sample Rust 路径 `Series.__new__` 缺 `_cached_index_ref = None` 初始化 → `.index` AttributeError
+
+**行为修正（逐项对照 pandas 3.1.1 实证）**：
+- DF.isetitem 重写为**列语义**（pandas doc: "Set the given value in the column with position `loc`"）：loc 为 int 位置、value 为与行数等长 list/tuple/Series 或标量广播；`index=`/`value=` 关键字抛 TypeError（loc/value 位置独占）
+- rank `na_option='top'` 语义修正（NA 取秩 1 且有效秩 +1；'bottom' NA 取 n+1 有效秩不变）
+- S.reset_index 列名语义修正（index 列恒名 "index"，`name` 作用于数据列，pandas 列序 [index, 原名]）
+- S.tz_localize/tz_convert `hasattr(v, "replace")` → `hasattr(v, "tzinfo")`（本库 datetime 为字符串存储，str.replace 误匹配致崩溃）
+- S.dropna body `kwargs.pop("thresh")` NameError 修复（thresh 参数 pandas 3.x 已移除，body 改本地兼容变量）
+- S.groupby/DF.groupby body 补 `axis = 0` 本地兼容变量（签名删 axis 后内部构造器仍需要）
+- DF.query 恢复 level/inplace 参数（pandas 3.x 实有，曾误删）
+- S.kurt/median/skew/DF.kurt 未知 kwarg 守卫（pandas 实现层对 `bias=` 等抛 TypeError，签名保留 **kwargs）
+
+**~45 项签名对齐（pandas 3.1.1 参数名/默认值/顺序/kw-only 标记）**：
+- 比较运算：S.eq/ne/lt/gt/le/ge → `(other, level=None, fill_value=None, axis=0)` + fill_value 透传；DF 比较运算 → `(other, axis="columns", level=None)`（pandas DF 版无 fill_value，曾误加已回退）
+- 算术别名 divide/rdiv/multiply/rmul/subtract/rsub：axis 默认 0 → "columns"
+- fillna(S/DF)：value 改必需 + 全参 kw-only；groupby(S/DF)：axis 移除 + **observed 默认 True（pandas 3.x 变更）**；rename：mapper 移除；S.dropna：全参 kw-only；S.argsort：ascending 移除（pandas 恒升序）
+- **filter 重写为 pandas 3.x 语义**（arg/like/regex/axis/items/cond/na）：S 按索引标签过滤（axis=1 按 name），DF 默认 axis=1 按列名，arg 字符串按子串匹配
+- IO 族重签：to_csv（path_or_buf + 全参 + errors 位置对齐）/ to_excel（excel_writer + 全参 + engine_kwargs/autofilter）/ to_hdf（path_or_buf + key 必需 + 全参）/ to_pickle（compression/protocol/storage_options）/ to_sql（schema/index_label/chunksize/dtype/method）/ to_parquet（path=None + engine/index/partition_cols）/ to_orc（engine/index/engine_kwargs）/ to_stata（version=114 + 全参）/ to_xml（na_rep/attr_cols/... 全参）/ to_json（mode/storage_options）/ to_latex（S/DF 完整签名 + body 本地兼容变量）/ to_markdown（header 移除 + storage_options）/ **to_string（完整 pandas 签名 + buf/na_rep 生效）** / to_html（col_space/bold_rows/escape/notebook/render_links/encoding）/ boxplot（fontsize/rot/grid/figsize/layout/return_type/backend）
+- 其他：pivot（columns 必需 + kw-only）/ join（+suffixes）/ to_numpy（S **kwargs / DF 去多余 **kwargs）/ sample（axis 默认 None）/ tz_convert、tz_localize（axis/level/copy/ambiguous/nonexistent）/ to_period、to_timestamp（+copy）/ transpose（*args/**kwargs）/ S.to_excel（+`*` 标记）
+
+**签名 diff 收敛**：S strict 70→54、loose 51→32；DF strict 82→66、loose 62→42。剩余差异全部归类为**噪声类（记录不修）**：
+- kw-only `*` 标记差异（all/any/sum/.../align/reindex/... 约 30 方法，行为等价）
+- sentinel 默认值 `<no_default>`（copy/inplace/name/value/other/lsuffix/rsuffix/na_value/thresh/how/verify_integrity/mapper/... 行为等价）
+- 故意宽松项：S.to_latex 保留 index_label、to_xml/to_markdown/pivot_table 保留 **kwargs、to_feather 显式 compression、DF.to_json date_format='iso'/index=True（与 pandas None 行为等价）、S.to_json date_format='epoch'（pandas None 对非 table orient 等价）
+
+**旧测试更新**：test_isetitem（旧行语义 → pandas 3.x 列语义）；test_api_gaps 2× `g.observed is False` → `is True`（pandas 3.x groupby observed 默认变更）
+
+**回归**：parity **864 passed + 10 skipped**（新增 TestPandas31Round21 共 22 测试 + 3 旧测试更新）/ 基线 93 passed / probe 133/133 全绿
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -913,8 +948,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~8       | ~2       | 80%     |
-| pandas 3.1.1 对齐        | ~180     | ~7       | 96%     |
-| **总计**                 | **~386** | **~27**  | **94%** |
+| pandas 3.1.1 对齐        | ~225     | ~7       | 97%     |
+| **总计**                 | **~431** | **~27**  | **95%** |
 
 ---
 

@@ -717,7 +717,7 @@ class DataFrame:
 
     # ---------- 命名比较方法 ----------
 
-    def gt(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def gt(self, other, axis="columns", level=None) -> "DataFrame":
         """大于比较: self > other"""
         return self._apply_comparison(
             other,
@@ -725,10 +725,9 @@ class DataFrame:
             op_name="gt",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
-    def lt(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def lt(self, other, axis="columns", level=None) -> "DataFrame":
         """小于比较: self < other"""
         return self._apply_comparison(
             other,
@@ -736,10 +735,9 @@ class DataFrame:
             op_name="lt",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
-    def ge(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def ge(self, other, axis="columns", level=None) -> "DataFrame":
         """大于等于比较: self >= other"""
         return self._apply_comparison(
             other,
@@ -747,10 +745,9 @@ class DataFrame:
             op_name="ge",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
-    def le(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def le(self, other, axis="columns", level=None) -> "DataFrame":
         """小于等于比较: self <= other"""
         return self._apply_comparison(
             other,
@@ -758,10 +755,9 @@ class DataFrame:
             op_name="le",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
-    def eq(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def eq(self, other, axis="columns", level=None) -> "DataFrame":
         """等于比较: self == other"""
         return self._apply_comparison(
             other,
@@ -769,10 +765,9 @@ class DataFrame:
             op_name="eq",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
-    def ne(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
+    def ne(self, other, axis="columns", level=None) -> "DataFrame":
         """不等于比较: self != other"""
         return self._apply_comparison(
             other,
@@ -780,7 +775,6 @@ class DataFrame:
             op_name="ne",
             axis=axis,
             level=level,
-            fill_value=fill_value,
         )
 
     # ---------- 算术操作 ----------
@@ -888,6 +882,9 @@ class DataFrame:
             的标签与 other 的索引对齐做广播运算；为 None 时按整体 index 对齐。
         :param fill_value: 当"至多一个"操作数缺失 (None/NaN) 时用此值替换缺失方
         """
+        # pandas: list/tuple 输入视为按列对齐的 Series
+        if isinstance(other, (list, tuple)):
+            other = Series(list(other), index=list(self._columns))
 
         def _is_missing(v) -> bool:
             """判断值是否为缺失 (None 或 NaN)。"""
@@ -923,26 +920,9 @@ class DataFrame:
             except (TypeError, ValueError, ZeroDivisionError):
                 return None
 
-        # 自动检测 axis：当 other 是 Series 时，根据索引匹配决定对齐方式
+        # pandas 语义：other 为 Series 时按列对齐 (axis='columns')，其余按行
         if axis is None:
-            if isinstance(other, Series):
-                # 如果 Series 索引匹配 DataFrame 列名，按列对齐 (axis=1)
-                other_index = (
-                    list(other._index)
-                    if other._index is not None
-                    else list(range(len(other)))
-                )
-                common_with_cols = set(other_index) & set(self._columns)
-                common_with_index = set(other_index) & set(
-                    self._index if self._index is not None else list(range(self._nrows))
-                )
-                # 如果 Series 索引与列名有更多交集，按列对齐
-                if len(common_with_cols) > len(common_with_index):
-                    axis = 1
-                else:
-                    axis = 0
-            else:
-                axis = 0
+            axis = 1 if isinstance(other, Series) else 0
 
         # 规范化 axis 参数
         if isinstance(axis, str):
@@ -1103,7 +1083,7 @@ class DataFrame:
 
         return result_df
 
-    def add(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def add(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """加法操作。
 
         :param other: 另一操作数 (Series / DataFrame / 标量)
@@ -1119,7 +1099,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def radd(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def radd(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向加法: other + self。"""
         return self._apply_arithmetic(
             other,
@@ -1129,11 +1109,11 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def subtract(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def subtract(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """减法操作 (sub 的别名)。"""
         return self.sub(other, axis=axis, level=level, fill_value=fill_value)
 
-    def sub(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def sub(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """减法操作。
 
         :param other: 另一操作数 (Series / DataFrame / 标量)
@@ -1149,7 +1129,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rsub(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rsub(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向减法: other - self。"""
         return self._apply_arithmetic(
             other,
@@ -1159,7 +1139,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def mul(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def mul(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """乘法操作。"""
         return self._apply_arithmetic(
             other,
@@ -1169,7 +1149,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rmul(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rmul(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向乘法: other * self。"""
         return self._apply_arithmetic(
             other,
@@ -1179,11 +1159,11 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def multiply(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def multiply(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """mul 的别名。"""
         return self.mul(other, axis=axis, level=level, fill_value=fill_value)
 
-    def div(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def div(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """除法操作 (truediv)。"""
         return self._apply_arithmetic(
             other,
@@ -1193,15 +1173,15 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def truediv(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def truediv(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """真除法 (div 的别名)。"""
         return self.div(other, axis=axis, level=level, fill_value=fill_value)
 
-    def divide(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def divide(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """truediv 的别名 (pandas 3.x 对齐)。"""
         return self.truediv(other, axis=axis, level=level, fill_value=fill_value)
 
-    def rdiv(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rdiv(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向除法: other / self。"""
         return self._apply_arithmetic(
             other,
@@ -1211,11 +1191,11 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rtruediv(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rtruediv(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向真除法 (rdiv 的别名)。"""
         return self.rdiv(other, axis=axis, level=level, fill_value=fill_value)
 
-    def floordiv(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def floordiv(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """向下整除。"""
         return self._apply_arithmetic(
             other,
@@ -1225,7 +1205,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rfloordiv(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rfloordiv(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向向下整除: other // self。"""
         return self._apply_arithmetic(
             other,
@@ -1235,7 +1215,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def mod(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def mod(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """取模。"""
         return self._apply_arithmetic(
             other,
@@ -1245,7 +1225,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rmod(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rmod(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向取模: other % self。"""
         return self._apply_arithmetic(
             other,
@@ -1255,7 +1235,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def pow(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def pow(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """幂运算。"""
         return self._apply_arithmetic(
             other,
@@ -1265,7 +1245,7 @@ class DataFrame:
             fill_value=fill_value,
         )
 
-    def rpow(self, other, axis=0, level=None, fill_value=None) -> "DataFrame":
+    def rpow(self, other, axis="columns", level=None, fill_value=None) -> "DataFrame":
         """反向幂运算: other ** self。"""
         return self._apply_arithmetic(
             other,
@@ -2429,7 +2409,8 @@ class DataFrame:
 
     def fillna(
         self,
-        value=None,
+        value,
+        *,
         axis=None,
         inplace: bool = False,
         limit=None,
@@ -2863,7 +2844,7 @@ class DataFrame:
             }
         return DataFrame(new_data, index=self._index)
 
-    def map(self, func, na_action: Optional[str] = None) -> "DataFrame":
+    def map(self, func, na_action: Optional[str] = None, **kwargs) -> "DataFrame":
         """applymap 的别名 (主流库 2.1+ 推荐)。
 
         :param func: 元素级函数
@@ -2939,7 +2920,7 @@ class DataFrame:
         """notna 的别名。"""
         return self.notna()
 
-    def nlargest(self, n: int, columns=None, keep: str = "first") -> "DataFrame":
+    def nlargest(self, n: int, columns, keep: str = "first") -> "DataFrame":
         """返回按 columns 排序后最大的 N 行 (pandas 3.x: n 为必需参数)。
 
         等价于 ``DataFrame.nlargest``。单列时调用 Rust 层 ``arg_top_n``
@@ -2951,7 +2932,7 @@ class DataFrame:
         """
         return self._top_n(n, columns, keep, largest=True)
 
-    def nsmallest(self, n: int, columns=None, keep: str = "first") -> "DataFrame":
+    def nsmallest(self, n: int, columns, keep: str = "first") -> "DataFrame":
         """返回按 columns 排序后最小的 N 行。
 
         等价于 ``DataFrame.nsmallest``。单列时调用 Rust 层 ``arg_top_n``
@@ -3201,17 +3182,42 @@ class DataFrame:
         # 结果矩阵的 index 为列名 (pandas 语义)
         return DataFrame(cov_data, index=list(numeric_cols))
 
-    def corrwith(self, other, axis: int = 0, drop: bool = False) -> Series:
+    def corrwith(
+        self,
+        other,
+        axis: int = 0,
+        drop: bool = False,
+        method: str = "pearson",
+        numeric_only: bool = False,
+        min_periods=None,
+    ) -> Series:
         """计算与另一个 DataFrame/Series 的相关系数。
 
         :param other: 另一个 DataFrame 或 Series
         :param axis: 0=按列计算
         :param drop: 是否丢弃缺失值
+        :param method: 相关系数方法 (仅实现 'pearson')
+        :param numeric_only: 是否仅计算数值列
+        :param min_periods: 最少有效观测对数
         """
+        if method != "pearson":
+            raise NotImplementedError(
+                f"corrwith(method={method!r}) 不支持，仅实现 'pearson'"
+            )
+        if numeric_only:
+            _cols = [
+                c
+                for c in self._columns
+                if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+            ]
+        else:
+            _cols = list(self._columns)
 
         def _pearson(pairs):
             """计算 pearson 相关系数。"""
-            if len(pairs) < 2:
+            if len(pairs) < 2 or (
+                min_periods is not None and len(pairs) < min_periods
+            ):
                 return None
             ma = sum(a for a, _ in pairs) / len(pairs)
             mb = sum(b for _, b in pairs) / len(pairs)
@@ -3243,7 +3249,7 @@ class DataFrame:
                     if c in other._columns
                     else (None if not drop else None)
                 )
-                for c in self._columns
+                for c in _cols
             }
             # drop=False 时保留不在 other 中的列（值为 None）
             if drop:
@@ -3254,7 +3260,7 @@ class DataFrame:
             # 使用字典推导式替代显式 for 循环
             results = {
                 c: _pearson(_pairs(self._inner.get_column(c).values, other_vals))
-                for c in self._columns
+                for c in _cols
             }
             return Series(list(results.values()), index=list(results.keys()))
         else:
@@ -3680,6 +3686,7 @@ class DataFrame:
     def query(
         self,
         expr: str,
+        *,
         parser: str = "pandas",
         engine=None,
         local_dict=None,
@@ -3887,9 +3894,7 @@ class DataFrame:
         to_replace=None,
         value=None,
         inplace: bool = False,
-        limit=None,
         regex: bool = False,
-        method: str = "pad",
     ) -> "DataFrame":
         """替换 DataFrame 中的值。
 
@@ -3906,20 +3911,7 @@ class DataFrame:
             new_data: Dict[str, list] = {}
             for c in self._columns:
                 col_vals = list(self[c].values)
-                if limit is not None:
-                    # 有 limit 状态依赖 -> 保持循环但用 enumerate 内联
-                    replaced, rc = [], 0
-                    for v in col_vals:
-                        if rc >= limit:
-                            replaced.append(v)
-                        elif v in to_map:
-                            replaced.append(to_map[v])
-                            rc += 1
-                        else:
-                            replaced.append(v)
-                    new_data[c] = replaced
-                else:
-                    new_data[c] = [to_map.get(v, v) for v in col_vals]
+                new_data[c] = [to_map.get(v, v) for v in col_vals]
         elif regex and isinstance(to_replace, str):
             import re
 
@@ -3927,40 +3919,16 @@ class DataFrame:
             new_data = {}
             for c in self._columns:
                 col_vals = list(self[c].values)
-                if limit is not None:
-                    replaced, rc = [], 0
-                    for v in col_vals:
-                        if rc >= limit:
-                            replaced.append(v)
-                        elif isinstance(v, str) and pattern.search(v):
-                            replaced.append(value)
-                            rc += 1
-                        else:
-                            replaced.append(v)
-                    new_data[c] = replaced
-                else:
-                    new_data[c] = [
-                        value if isinstance(v, str) and pattern.search(v) else v
-                        for v in col_vals
-                    ]
+                new_data[c] = [
+                    value if isinstance(v, str) and pattern.search(v) else v
+                    for v in col_vals
+                ]
         else:
             # 标量 to_replace 形式
             new_data = {}
             for c in self._columns:
                 col_vals = list(self[c].values)
-                if limit is not None:
-                    replaced, rc = [], 0
-                    for v in col_vals:
-                        if rc >= limit:
-                            replaced.append(v)
-                        elif v == to_replace:
-                            replaced.append(value)
-                            rc += 1
-                        else:
-                            replaced.append(v)
-                    new_data[c] = replaced
-                else:
-                    new_data[c] = [value if v == to_replace else v for v in col_vals]
+                new_data[c] = [value if v == to_replace else v for v in col_vals]
 
         if inplace:
             self._reload(new_data)
@@ -4074,15 +4042,19 @@ class DataFrame:
         """返回底层 rsarray ndarray 的核心数组，使 rsarray ufunc 能直接处理 DataFrame。"""
         return self.to_numpy()._array
 
-    def to_numpy(self, dtype=None):
-        """转换为 rsarray 二维数组。
+    def to_numpy(self, dtype=None, copy: bool = False, na_value=None):
+        """转换为 rsarray 二维数组 (pandas 3.x 签名)。
 
         :param dtype: 目标 dtype
+        :param copy: 是否拷贝 (占位，本实现恒返回新数组)
+        :param na_value: 替换 None 的值
         """
         cols = list(self._columns)
         # 批量预取列值消除 N×M 次 PyO3 跨边界
         col_cache = self._cache_columns(cols)
         data = [[col_cache[c][i] for c in cols] for i in range(self._nrows)]
+        if na_value is not None:
+            data = [[na_value if v is None else v for v in row] for row in data]
         return rnp.array(data, dtype=dtype) if dtype else rnp.array(data)
 
     @classmethod
@@ -4141,7 +4113,7 @@ class DataFrame:
         return reader.read_all()
 
     @classmethod
-    def from_arrow(cls, table) -> "DataFrame":
+    def from_arrow(cls, data) -> "DataFrame":
         """从 PyArrow Table 构造 DataFrame。
 
         基于 Rust 层 Arrow IPC 流格式反序列化（`from_arrow_ipc_bytes`）：
@@ -4150,7 +4122,7 @@ class DataFrame:
 
         Parameters
         ----------
-        table : pyarrow.Table
+        data : pyarrow.Table
             PyArrow 表。
 
         Returns
@@ -4165,12 +4137,12 @@ class DataFrame:
 
         from .veloxframe import from_arrow_ipc_bytes as _from_ipc_bytes
 
-        if not isinstance(table, pa.Table):
+        if not isinstance(data, pa.Table):
             raise TypeError("expected pyarrow.Table")
         # 将 Table 序列化为 IPC 流格式 bytes，交给 Rust 层反序列化
         sink = BytesIO()
-        writer = pa.ipc.new_stream(sink, table.schema)
-        writer.write_table(table)
+        writer = pa.ipc.new_stream(sink, data.schema)
+        writer.write_table(data)
         writer.close()
         ipc_bytes = sink.getvalue()
 
@@ -4624,6 +4596,7 @@ class DataFrame:
     def to_csv(
         self,
         path_or_buf=None,
+        *,
         sep: str = ",",
         na_rep: str = "",
         float_format=None,
@@ -4643,6 +4616,7 @@ class DataFrame:
         escapechar=None,
         decimal: str = ".",
         errors: str = "strict",
+        storage_options=None,
     ) -> Optional[str]:
         """写入 CSV。
 
@@ -5033,6 +5007,7 @@ class DataFrame:
     def to_json(
         self,
         path_or_buf=None,
+        *,
         orient: Optional[str] = None,
         date_format: str = "iso",
         double_precision: int = 10,
@@ -5043,6 +5018,8 @@ class DataFrame:
         compression: str = "infer",
         index: bool = True,
         indent: Optional[int] = None,
+        mode: str = "w",
+        storage_options=None,
     ) -> Optional[str]:
         """将 DataFrame 写入 JSON 文件或返回 JSON 字符串。
 
@@ -5078,19 +5055,33 @@ class DataFrame:
 
     def to_excel(
         self,
-        path,
+        excel_writer,
+        *,
         sheet_name: str = "Sheet1",
-        index: bool = True,
+        na_rep: str = "",
+        float_format=None,
+        columns=None,
         header: bool = True,
-        **kwargs,
+        index: bool = True,
+        index_label=None,
+        startrow=0,
+        startcol=0,
+        engine=None,
+        merge_cells: bool = True,
+        inf_rep: str = "inf",
+        freeze_panes=None,
+        storage_options=None,
+        engine_kwargs=None,
+        autofilter: bool = False,
     ) -> None:
         """将 DataFrame 写入 Excel 文件。
 
-        :param path: 输出文件路径或 ExcelWriter 对象
+        :param excel_writer: 输出文件路径或 ExcelWriter 对象
         :param sheet_name: 工作表名称
         :param index: 是否写入行索引
         :param header: 是否写入列名
         """
+        path = excel_writer
         from .io import ExcelWriter
         from .io import to_excel as _to_excel
 
@@ -5098,13 +5089,19 @@ class DataFrame:
             path.write(self, sheet_name=sheet_name, index=index, header=header)
         else:
             _to_excel(
-                self, path, sheet_name=sheet_name, index=index, header=header, **kwargs
+                self, path, sheet_name=sheet_name, index=index, header=header
             )
 
     def to_parquet(
         self,
-        path: str,
+        path: Optional[str] = None,
+        *,
+        engine=None,
         compression: Optional[str] = "snappy",
+        index=None,
+        partition_cols=None,
+        storage_options=None,
+        filesystem=None,
         **kwargs,
     ) -> None:
         """将 DataFrame 写入 Parquet 文件。
@@ -5131,44 +5128,90 @@ class DataFrame:
 
         _to_feather(self, path, compression=compression, **kwargs)
 
-    def to_pickle(self, path: str, **kwargs) -> None:
+    def to_pickle(
+        self,
+        path: str,
+        *,
+        compression: str = "infer",
+        protocol: int = 5,
+        storage_options=None,
+    ) -> None:
         """将 DataFrame 写入 Pickle 文件。
 
         :param path: 输出文件路径
         """
         from .io import to_pickle as _to_pickle
 
-        _to_pickle(self, path, **kwargs)
+        _to_pickle(self, path)
 
-    def to_stata(self, path: str, **kwargs) -> None:
+    def to_stata(
+        self,
+        path: str,
+        *,
+        convert_dates=None,
+        write_index: bool = True,
+        byteorder=None,
+        time_stamp=None,
+        data_label=None,
+        variable_labels=None,
+        version: int = 114,
+        convert_strl=None,
+        compression: str = "infer",
+        storage_options=None,
+        value_labels=None,
+    ) -> None:
         """将 DataFrame 写入 Stata 文件 (委托 io 层)。
 
         :param path: 输出文件路径
         """
         from .io import to_stata as _to_stata
 
-        _to_stata(self, path, **kwargs)
+        _to_stata(self, path)
 
-    def to_orc(self, path: str, **kwargs) -> None:
+    def to_orc(
+        self,
+        path: str = None,
+        *,
+        engine: str = "pyarrow",
+        index=None,
+        engine_kwargs=None,
+    ) -> None:
         """将 DataFrame 写入 ORC 文件 (委托 io 层)。
 
         :param path: 输出文件路径
         """
         from .io import to_orc as _to_orc
 
-        _to_orc(self, path, **kwargs)
+        _to_orc(self, path)
 
-    def to_hdf(self, path: str, key: str = "data", **kwargs) -> None:
+    def to_hdf(
+        self,
+        path_or_buf: str,
+        *,
+        key: str,
+        mode: str = "a",
+        complevel=None,
+        complib=None,
+        append: bool = False,
+        format=None,
+        index: bool = True,
+        min_itemsize=None,
+        nan_rep=None,
+        dropna=None,
+        data_columns=None,
+        errors: str = "strict",
+        encoding: str = "UTF-8",
+    ) -> None:
         """将 DataFrame 写入 HDF5 文件 (委托 io 层)。
 
-        :param path: 输出文件路径
+        :param path_or_buf: 输出文件路径
         :param key: HDF5 存储键名
         """
         from .io import to_hdf as _to_hdf
 
-        _to_hdf(self, path, key=key, **kwargs)
+        _to_hdf(self, path_or_buf, key=key)
 
-    def to_clipboard(self, excel: bool = True, **kwargs) -> None:
+    def to_clipboard(self, excel: bool = True, sep=None, **kwargs) -> None:
         """将 DataFrame 复制到系统剪贴板 (委托 io 层)。
 
         :param excel: 是否按 Excel 兼容制表符分隔
@@ -5180,21 +5223,26 @@ class DataFrame:
     def to_sql(
         self,
         name: str,
-        conn,
+        con,
+        *,
+        schema=None,
         if_exists: str = "fail",
-        index: bool = False,
-        **kwargs,
+        index: bool = True,
+        index_label=None,
+        chunksize=None,
+        dtype=None,
+        method=None,
     ) -> None:
         """将 DataFrame 写入 SQL 数据库 (v1.2.0)。
 
         :param name: 目标表名
-        :param conn: 数据库连接
+        :param con: 数据库连接
         :param if_exists: 'fail' / 'replace' / 'append'
         :param index: 是否写入行索引
         """
         from .io import to_sql as _to_sql
 
-        _to_sql(self, name, conn, if_exists=if_exists, index=index, **kwargs)
+        _to_sql(self, name, con, if_exists=if_exists, index=index)
 
     # ---------- 索引器辅助 ----------
 
@@ -6516,13 +6564,11 @@ class DataFrame:
     def groupby(
         self,
         by=None,
-        axis: int = 0,
         level=None,
         as_index: bool = True,
         sort: bool = True,
         group_keys: bool = True,
-        squeeze: bool = False,
-        observed: bool = False,
+        observed: bool = True,
         dropna: bool = True,
     ):
         """按 by 列分组。
@@ -6537,6 +6583,7 @@ class DataFrame:
         :param observed: 是否仅使用观察到的分类值
         :param dropna: 是否删除 NaN 组
         """
+        axis = 0  # pandas 3.x 已移除 axis 参数，保留内部兼容
         from .groupby.grouper import Grouper, _check_grouper_level, resolve_groupers
 
         if by is not None:
@@ -6667,7 +6714,8 @@ class DataFrame:
 
     def pivot(
         self,
-        columns=None,
+        *,
+        columns,
         index=None,
         values=None,
     ) -> "DataFrame":
@@ -6792,6 +6840,9 @@ class DataFrame:
         margins: bool = False,
         dropna: bool = True,
         margins_name: str = "All",
+        observed: bool = True,
+        sort: bool = True,
+        **kwargs,
     ) -> "DataFrame":
         """创建透视表。
 
@@ -6971,7 +7022,7 @@ class DataFrame:
 
         return DataFrame(new_data)
 
-    def stack(self, level: int = -1) -> "Series":
+    def stack(self, level: int = -1, dropna: bool = True, sort: bool = True, future_stack: bool = True) -> "Series":
         """将列堆叠为行，返回 Series (v1.0.0)。
 
         :param level: 要堆叠的层级（默认 -1，暂不支持指定层）
@@ -7008,7 +7059,7 @@ class DataFrame:
         """返回 index 列名 (None 表示 RangeIndex)。"""
         return None
 
-    def unstack(self, level=-1) -> "DataFrame":
+    def unstack(self, level=-1, fill_value=None, sort: bool = True) -> "DataFrame":
         """stack 的反操作 (v1.0.0) - 简化版。
 
         :param level: 要 unstack 的级别 (默认 -1，即最后一级)
@@ -7193,20 +7244,46 @@ class DataFrame:
 
     def filter(
         self,
-        items=None,
+        arg=None,
         like: Optional[str] = None,
         regex: Optional[str] = None,
-        axis: int = 1,
+        axis=None,
+        *,
+        items=None,
+        cond=None,
+        na: bool = False,
     ) -> "DataFrame":
-        """根据列名过滤 DataFrame。
+        """按列名/行索引过滤 DataFrame (pandas 3.x 语义)。
 
-        :param items: 要保留的列名列表
-        :param like: 保留包含此字符串的列
-        :param regex: 保留匹配正则表达式的列
-        :param axis: 1=列, 0=行
+        :param arg: 子串或标签列表 (与 like/regex 互斥)
+        :param like: 保留包含此字符串的标签
+        :param regex: 保留匹配正则表达式的标签
+        :param axis: None 时默认 1 (列)；0=行, 1=列
+        :param items: 要保留的标签列表
+        :param cond: 布尔序列 (保留 cond 为 True 的项)
         :return: DataFrame
         """
         import re
+
+        # pandas 3.x: axis 默认 None→1 (列)；arg 字符串按子串匹配 (like)
+        if axis is None:
+            axis = 1
+        if items is None:
+            items = arg
+        if isinstance(items, str):
+            if like is None:
+                like = items
+            items = None
+        indices = None
+        if cond is not None:
+            keep = [bool(c) for c in cond.values]
+            if axis == 1:
+                cols = [c for c, k in zip(self._columns, keep) if k]
+                new_data = {
+                    c: list(self._inner.get_column(c).values) for c in cols
+                }
+                return DataFrame(new_data, index=self._index)
+            indices = [i for i, k in enumerate(keep) if k]
 
         if axis == 0:
             # 按行索引过滤
@@ -7220,7 +7297,8 @@ class DataFrame:
                     i for i, idx in enumerate(self._index) if pat.search(str(idx))
                 ]
             else:
-                return self.copy()
+                if indices is None:
+                    return self.copy()
             new_data = {
                 c: [self._inner.get_column(c).values[i] for i in indices]
                 for c in self._columns
@@ -7503,7 +7581,7 @@ class DataFrame:
         result._index = list(self._columns)
         return result
 
-    def take(self, indices, axis: int = 0) -> "DataFrame":
+    def take(self, indices, axis: int = 0, **kwargs) -> "DataFrame":
         """返回指定索引位置的元素。
 
         :param indices: 索引列表
@@ -7692,7 +7770,7 @@ class DataFrame:
         }
         return DataFrame(new_data)
 
-    def truncate(self, before=None, after=None, axis: int = 0) -> "DataFrame":
+    def truncate(self, before=None, after=None, axis=None, copy: bool = True) -> "DataFrame":
         """截断 DataFrame 在某个索引值之前或之后。
 
         :param before: 截断此日期/值之前的数据
@@ -7700,6 +7778,8 @@ class DataFrame:
         :param axis: 0=行, 1=列
         :return: DataFrame
         """
+        if axis is None:
+            axis = 0
         if axis == 0:
             indices = list(range(self._nrows))
             if before is not None:
@@ -7760,7 +7840,7 @@ class DataFrame:
 
     # ---------- v2.0.0: asfreq / tz_localize / tz_convert / between_time / at_time ----------
 
-    def asfreq(self, freq, method=None, normalize: bool = False) -> "DataFrame":
+    def asfreq(self, freq, method=None, how=None, normalize: bool = False, fill_value=None) -> "DataFrame":
         """将时间序列转换为指定频率。
 
         :param freq: 频率字符串 ('D'/'H'/'M'/'W'/'Y' 等)
@@ -7869,7 +7949,8 @@ class DataFrame:
         return df
 
     def tz_localize(
-        self, tz, axis: int = 0, level=None, copy: bool = True
+        self, tz, axis: int = 0, level=None, copy: bool = True,
+        ambiguous: str = "raise", nonexistent: str = "raise",
     ) -> "DataFrame":
         """将 tz-naive 的 datetime 索引本地化为时区感知。
 
@@ -8015,9 +8096,8 @@ class DataFrame:
         self,
         start_time,
         end_time,
-        include_start: bool = True,
-        include_end: bool = True,
-        axis: int = 0,
+        inclusive: str = "both",
+        axis=None,
     ) -> "DataFrame":
         """选择一天中特定时间段内的值。
 
@@ -8035,6 +8115,8 @@ class DataFrame:
             start_time = time.fromisoformat(start_time)
         if isinstance(end_time, str):
             end_time = time.fromisoformat(end_time)
+        if axis is None:
+            axis = 0
 
         if axis == 0:
             indices = []
@@ -8052,12 +8134,12 @@ class DataFrame:
                 else:
                     continue
 
-                # 判断是否在时间范围内
-                if include_start and include_end:
+                # 判断是否在时间范围内 (pandas inclusive: both/left/right/neither)
+                if inclusive == "both":
                     in_range = start_time <= t <= end_time
-                elif include_start:
+                elif inclusive == "left":
                     in_range = start_time <= t < end_time
-                elif include_end:
+                elif inclusive == "right":
                     in_range = start_time < t <= end_time
                 else:
                     in_range = start_time < t < end_time
@@ -8074,7 +8156,7 @@ class DataFrame:
             # axis == 1: 不常用
             return self.copy()
 
-    def at_time(self, time, axis: int = 0) -> "DataFrame":
+    def at_time(self, time, asof: bool = False, axis=None) -> "DataFrame":
         """选择一天中特定时间点的值。
 
         :param time: 目标时间 (datetime.time 或 str 如 '09:00:00')
@@ -8086,6 +8168,8 @@ class DataFrame:
 
         if isinstance(time, str):
             time = dt_time.fromisoformat(time)
+        if axis is None:
+            axis = 0
 
         if axis == 0:
             indices = []
@@ -8293,17 +8377,34 @@ class DataFrame:
     # ---------- v2.0.0: 统计方法 ----------
 
     def rank(
-        self, axis: int = 0, method: str = "average", ascending: bool = True
+        self,
+        axis: int = 0,
+        method: str = "average",
+        numeric_only: bool = False,
+        na_option: str = "keep",
+        ascending: bool = True,
+        pct: bool = False,
     ) -> "DataFrame":
-        """计算每列的排名。
+        """计算每列的排名 (pandas 3.x 签名)。
 
         :param axis: 0=列方向, 1=行方向
         :param method: 'average'/'min'/'max'/'first'/'dense'
+        :param numeric_only: 是否仅计算数值列
+        :param na_option: 'keep'/'drop' NA 保持 NA；'top'/'bottom' NA 给极值秩
         :param ascending: 是否升序
+        :param pct: 是否返回百分比秩
         """
         if axis == 0:
+            if numeric_only:
+                cols = [
+                    c
+                    for c in self._columns
+                    if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+                ]
+            else:
+                cols = list(self._columns)
             new_data = {}
-            for c in self._columns:
+            for c in cols:
                 vals = list(self._inner.get_column(c).values)
                 # 建立 (value, original_index) 对，排除 None
                 indexed = [(v, i) for i, v in enumerate(vals) if v is not None]
@@ -8358,10 +8459,29 @@ class DataFrame:
                             for k in range(group_start, j):
                                 ranks[indexed[k][1]] = avg_rank
                             group_start = j
+                # na_option: 'top'/'bottom' 给 NA 极值秩，'keep'/'drop' 保持 None (pandas 3.x)
+                # 'top': NA 取秩 1，有效值秩 +1；'bottom': NA 取秩 n+1，有效值不变
+                if na_option == "top":
+                    for i, r in enumerate(ranks):
+                        ranks[i] = 1 if r is None else r + 1
+                elif na_option == "bottom":
+                    for i, r in enumerate(ranks):
+                        if r is None:
+                            ranks[i] = len(indexed) + 1
+                if pct:
+                    n_valid = len(indexed)
+                    ranks = [r / n_valid if r is not None else None for r in ranks]
                 new_data[c] = ranks
             return DataFrame(new_data)
         else:
-            return self.T.rank(axis=0, method=method, ascending=ascending).T
+            return self.T.rank(
+                axis=0,
+                method=method,
+                numeric_only=numeric_only,
+                na_option=na_option,
+                ascending=ascending,
+                pct=pct,
+            ).T
 
     def quantile(
         self,
@@ -8413,15 +8533,23 @@ class DataFrame:
         else:
             return self.T.quantile(q, axis=0)
 
-    def mode(self, axis: int = 0, dropna: bool = True) -> "DataFrame":
+    def mode(self, axis: int = 0, numeric_only: bool = False, dropna: bool = True) -> "DataFrame":
         """计算每列的众数。
 
         :param axis: 0=列方向, 1=行方向
         :param dropna: 是否忽略 NaN
         """
         if axis == 0:
+            if numeric_only:
+                cols = [
+                    c
+                    for c in self._columns
+                    if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+                ]
+            else:
+                cols = list(self._columns)
             new_data = {}
-            for c in self._columns:
+            for c in cols:
                 vals = list(self._inner.get_column(c).values)
                 if dropna:
                     vals = [v for v in vals if v is not None]
@@ -8438,19 +8566,30 @@ class DataFrame:
                     new_data[c].extend([None] * (max_len - len(new_data[c])))
             return DataFrame(new_data)
         else:
-            return self.T.mode(axis=0, dropna=dropna)
+            return self.T.mode(axis=0, numeric_only=numeric_only, dropna=dropna)
 
-    def skew(self, axis: int = 0, skipna: bool = True) -> "Series":
-        """计算每列的偏度。
+    def skew(
+        self, axis: int = 0, skipna: bool = True, numeric_only: bool = False, **kwargs
+    ) -> "Series":
+        """计算每列的偏度 (pandas 3.x 签名)。
 
         :param axis: 0=列方向, 1=行方向
         :param skipna: 是否跳过 NaN
+        :param numeric_only: 是否仅计算数值列
         """
         from .series import Series
 
         if axis == 0:
+            if numeric_only:
+                cols = [
+                    c
+                    for c in self._columns
+                    if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+                ]
+            else:
+                cols = list(self._columns)
             result = {}
-            for c in self._columns:
+            for c in cols:
                 vals = list(self._inner.get_column(c).values)
                 if skipna:
                     vals = [v for v in vals if v is not None]
@@ -8467,10 +8606,10 @@ class DataFrame:
                     result[c] = (n**0.5 * m3) / (m2**1.5)
             return Series(result)
         else:
-            return self.T.skew(axis=0, skipna=skipna)
+            return self.T.skew(axis=0, skipna=skipna, numeric_only=numeric_only)
 
     def kurt(
-        self, axis: int = 0, skipna: bool = True, numeric_only: bool = False
+        self, axis: int = 0, skipna: bool = True, numeric_only: bool = False, **kwargs
     ) -> "Series":
         """计算每列的峰度 (Fisher + 无偏，pandas 3.x 对齐)。
 
@@ -8478,6 +8617,10 @@ class DataFrame:
         :param skipna: 是否跳过 NaN
         :param numeric_only: 是否仅计算数值列
         """
+        if kwargs:
+            raise TypeError(
+                f"kurt() got an unexpected keyword argument {next(iter(kwargs))!r}"
+            )
         from .series import Series
 
         if axis != 0:
@@ -8539,7 +8682,7 @@ class DataFrame:
         else:
             return self.T.mad(axis=0, skipna=skipna)
 
-    def idxmax(self, axis: int = 0, skipna: bool = True) -> "Series":
+    def idxmax(self, axis: int = 0, skipna: bool = True, numeric_only: bool = False) -> "Series":
         """返回每列最大值所在的索引。
 
         :param axis: 0=列方向, 1=行方向
@@ -8548,8 +8691,16 @@ class DataFrame:
         from .series import Series
 
         if axis == 0:
+            if numeric_only:
+                cols = [
+                    c
+                    for c in self._columns
+                    if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+                ]
+            else:
+                cols = list(self._columns)
             result = {}
-            for c in self._columns:
+            for c in cols:
                 vals = list(self._inner.get_column(c).values)
                 best_idx = None
                 best_val = None
@@ -8566,9 +8717,9 @@ class DataFrame:
                 result[c] = best_idx
             return Series(result)
         else:
-            return self.T.idxmax(axis=0, skipna=skipna)
+            return self.T.idxmax(axis=0, skipna=skipna, numeric_only=numeric_only)
 
-    def idxmin(self, axis: int = 0, skipna: bool = True) -> "Series":
+    def idxmin(self, axis: int = 0, skipna: bool = True, numeric_only: bool = False) -> "Series":
         """返回每列最小值所在的索引。
 
         :param axis: 0=列方向, 1=行方向
@@ -8577,8 +8728,16 @@ class DataFrame:
         from .series import Series
 
         if axis == 0:
+            if numeric_only:
+                cols = [
+                    c
+                    for c in self._columns
+                    if self._inner.get_column(c).dtype in ("int64", "float64", "bool")
+                ]
+            else:
+                cols = list(self._columns)
             result = {}
-            for c in self._columns:
+            for c in cols:
                 vals = list(self._inner.get_column(c).values)
                 best_idx = None
                 best_val = None
@@ -8595,7 +8754,7 @@ class DataFrame:
                 result[c] = best_idx
             return Series(result)
         else:
-            return self.T.idxmin(axis=0, skipna=skipna)
+            return self.T.idxmin(axis=0, skipna=skipna, numeric_only=numeric_only)
 
     def value_counts(
         self,
@@ -8969,11 +9128,11 @@ class DataFrame:
     def rename_axis(
         self,
         mapper=None,
+        index=None,
+        columns=None,
         axis: int = 0,
         copy: bool = True,
         inplace: bool = False,
-        index=None,
-        columns=None,
     ) -> "DataFrame":
         """重命名轴标签。
 
@@ -9180,6 +9339,9 @@ class DataFrame:
         lsuffix: str = "",
         rsuffix: str = "",
         sort: bool = False,
+        validate=None,
+        *,
+        suffixes=None,
     ) -> "DataFrame":
         """连接另一个 DataFrame。
 
@@ -9269,7 +9431,7 @@ class DataFrame:
             for i in range(self._nrows)
         ]
 
-    def to_records(self, index: bool = True) -> list:
+    def to_records(self, index: bool = True, column_dtypes=None, index_dtypes=None) -> list:
         """转换为记录数组。
 
         :param index: 是否包含索引
@@ -9294,11 +9456,35 @@ class DataFrame:
             for i in range(self._nrows)
         ]
 
-    def to_string(self, index: bool = True, header: bool = True) -> str:
-        """转换为字符串表示。
+    def to_string(
+        self,
+        buf=None,
+        *,
+        columns=None,
+        col_space=None,
+        header: bool = True,
+        index: bool = True,
+        na_rep: str = "NaN",
+        formatters=None,
+        float_format=None,
+        sparsify=None,
+        index_names: bool = True,
+        justify=None,
+        max_rows=None,
+        max_cols=None,
+        show_dimensions: bool = False,
+        decimal: str = ".",
+        line_width=None,
+        min_rows=None,
+        max_colwidth=None,
+        encoding=None,
+    ) -> str:
+        """转换为字符串表示 (pandas 3.x 签名)。
 
+        :param buf: 输出目标 (file-like 或路径)，None 时返回字符串
         :param index: 是否显示索引
         :param header: 是否显示列名
+        :param na_rep: 缺失值显示字符串
         """
         # 批量预取列值，消除 N×M 次 PyO3 跨边界
         col_cache = self._cache_columns(self._columns)
@@ -9314,23 +9500,73 @@ class DataFrame:
                 )
             for c in self._columns:
                 v = col_cache[c][i]
-                row.append(str(v) if v is not None else "NaN")
+                row.append(str(v) if v is not None else na_rep)
             lines.append("  ".join(row))
-        return "\n".join(lines)
+        result = "\n".join(lines)
+        if buf is not None:
+            if hasattr(buf, "write"):
+                buf.write(result)
+            else:
+                with open(buf, "w") as fh:
+                    fh.write(result)
+            return None
+        return result
 
-    def to_html(self, index: bool = True, header: bool = True) -> str:
-        """转换为 HTML 表格。
+    def to_html(
+        self,
+        buf=None,
+        *,
+        columns=None,
+        col_space=None,
+        header: bool = True,
+        index: bool = True,
+        na_rep: str = "NaN",
+        formatters=None,
+        float_format=None,
+        sparsify=None,
+        index_names: bool = True,
+        justify=None,
+        max_rows: Optional[int] = None,
+        max_cols: Optional[int] = None,
+        show_dimensions: bool = False,
+        decimal: str = ".",
+        bold_rows: bool = True,
+        classes=None,
+        escape: bool = True,
+        notebook: bool = False,
+        border=None,
+        table_id=None,
+        render_links: bool = False,
+        encoding=None,
+    ) -> str:
+        """转换为 HTML 表格 (pandas 3.x 签名)。
 
+        :param buf: 输出目标 (file-like 或路径)，None 时返回字符串
         :param index: 是否包含索引
         :param header: 是否包含表头
+        :param na_rep: 缺失值显示字符串
+        :param float_format: 浮点格式化 callable
         """
+        cols = list(self._columns) if columns is None else list(columns)
+
+        def _fmt(v):
+            if v is None:
+                return na_rep
+            if (
+                float_format is not None
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            ):
+                return float_format(v)
+            return str(v)
+
         parts = ["<table>"]
         if header:
             parts.append("  <thead>")
             parts.append("    <tr>")
             if index:
                 parts.append("      <th></th>")
-            for c in self._columns:
+            for c in cols:
                 parts.append(f"      <th>{c}</th>")
             parts.append("    </tr>")
             parts.append("  </thead>")
@@ -9340,50 +9576,121 @@ class DataFrame:
             if index:
                 idx_val = self._index[i] if self._index and i < len(self._index) else i
                 parts.append(f"      <td>{idx_val}</td>")
-            for c in self._columns:
+            for c in cols:
                 v = self._inner.get_column(c).values[i]
-                val_str = str(v) if v is not None else "NaN"
-                parts.append(f"      <td>{val_str}</td>")
+                parts.append(f"      <td>{_fmt(v)}</td>")
             parts.append("    </tr>")
         parts.append("  </tbody>")
         parts.append("</table>")
-        return "\n".join(parts)
+        result = "\n".join(parts)
+        if buf is not None:
+            if hasattr(buf, "write"):
+                buf.write(result)
+            else:
+                with open(buf, "w") as fh:
+                    fh.write(result)
+            return None
+        return result
 
-    def to_latex(self, index: bool = True, header: bool = True) -> str:
-        """转换为 LaTeX 表格。
+    def to_latex(
+        self,
+        buf=None,
+        *,
+        columns=None,
+        header: bool = True,
+        index: bool = True,
+        na_rep: str = "NaN",
+        formatters=None,
+        float_format=None,
+        sparsify=None,
+        index_names: bool = True,
+        bold_rows: bool = False,
+        column_format=None,
+        longtable=None,
+        escape=None,
+        encoding=None,
+        decimal: str = ".",
+        multicolumn=None,
+        multicolumn_format=None,
+        multirow=None,
+        caption=None,
+        label=None,
+        position=None,
+        **kwargs,
+    ) -> str:
+        """转换为 LaTeX 表格 (pandas 3.x 签名)。
 
+        :param buf: 输出目标 (file-like 或路径)，None 时返回字符串
         :param index: 是否包含索引
         :param header: 是否包含表头
+        :param na_rep: 缺失值显示字符串
+        :param float_format: 浮点格式化 callable
         """
-        ncols = len(self._columns) + (1 if index else 0)
+        # pandas 3.x 已移除的参数，保留内部兼容本地变量
+        index_label = None
+        table_float = "table"
+        justify = None
+        hrules = None
+        multicol_align = "l"
+        multirow_align = "t"
+        repeat_rows = None
+        cols = list(self._columns) if columns is None else list(columns)
+
+        def _fmt(v):
+            if v is None:
+                return na_rep
+            if (
+                float_format is not None
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            ):
+                return float_format(v)
+            return str(v)
+
+        ncols = len(cols) + (1 if index else 0)
         lines = [f"\\begin{{tabular}}{{{'l' * ncols}}}"]
         lines.append("\\hline")
         if header:
-            cols = []
+            hcols = []
             if index:
-                cols.append("")
-            cols.extend([str(c) for c in self._columns])
-            lines.append(" & ".join(cols) + " \\\\")
+                hcols.append("")
+            hcols.extend([str(c) for c in cols])
+            lines.append(" & ".join(hcols) + " \\\\")
             lines.append("\\hline")
         for i in range(self._nrows):
             row = []
             if index:
                 idx_val = self._index[i] if self._index and i < len(self._index) else i
                 row.append(str(idx_val))
-            for c in self._columns:
+            for c in cols:
                 v = self._inner.get_column(c).values[i]
-                row.append(str(v) if v is not None else "NaN")
+                row.append(_fmt(v))
             lines.append(" & ".join(row) + " \\\\")
         lines.append("\\hline")
         lines.append("\\end{tabular}")
-        return "\n".join(lines)
+        result = "\n".join(lines)
+        if buf is not None:
+            if hasattr(buf, "write"):
+                buf.write(result)
+            else:
+                with open(buf, "w") as fh:
+                    fh.write(result)
+            return None
+        return result
 
-    def to_markdown(self, index: bool = True, header: bool = True) -> str:
+    def to_markdown(
+        self,
+        buf=None,
+        mode: str = "wt",
+        index: bool = True,
+        storage_options=None,
+        **kwargs,
+    ) -> str:
         """转换为 Markdown 表格。
 
         :param index: 是否包含索引
-        :param header: 是否包含表头
         """
+        header = True  # pandas 3.x 无 header 参数，保留内部兼容
         lines = []
         if header:
             cols = [""] + list(self._columns) if index else list(self._columns)
@@ -9398,7 +9705,15 @@ class DataFrame:
                 v = self._inner.get_column(c).values[i]
                 row.append(str(v) if v is not None else "NaN")
             lines.append("| " + " | ".join(row) + " |")
-        return "\n".join(lines)
+        result = "\n".join(lines)
+        if buf is not None:
+            if hasattr(buf, "write"):
+                buf.write(result)
+            else:
+                with open(buf, "w") as fh:
+                    fh.write(result)
+            return None
+        return result
 
     def sem(
         self,
@@ -9689,7 +10004,8 @@ class DataFrame:
         replace: bool = False,
         weights=None,
         random_state=None,
-        axis: int = 0,
+        axis=None,
+        ignore_index: bool = False,
     ) -> "DataFrame":
         """随机采样行。
 
@@ -9719,6 +10035,8 @@ class DataFrame:
             for c in self._columns
         }
         new_index = [self._index[i] if self._index else i for i in indices]
+        if ignore_index:
+            new_index = list(range(len(new_index)))
         return DataFrame(new_data, index=new_index)
 
     def squeeze(self, axis=None):
@@ -9744,7 +10062,6 @@ class DataFrame:
         level=None,
         copy: bool = True,
         fill_value=None,
-        method=None,
     ):
         """同时按索引和/或列对齐两个对象。
 
@@ -10111,7 +10428,7 @@ class DataFrame:
 
     # ---------- 前缀 / 后缀 ----------
 
-    def add_prefix(self, prefix: str) -> "DataFrame":
+    def add_prefix(self, prefix: str, axis=None) -> "DataFrame":
         """给列名添加前缀。
 
         :param prefix: 前缀字符串
@@ -10123,7 +10440,7 @@ class DataFrame:
         }
         return DataFrame(new_data, index=self._index)
 
-    def add_suffix(self, suffix: str) -> "DataFrame":
+    def add_suffix(self, suffix: str, axis=None) -> "DataFrame":
         """给列名添加后缀。
 
         :param suffix: 后缀字符串
@@ -10146,33 +10463,41 @@ class DataFrame:
         """标量位置索引访问器。"""
         return _IatIndexer(self)
 
-    def isetitem(self, index, value) -> None:
-        """按位置索引设置整行 (pandas 3.x 对齐，原地修改)。
+    def isetitem(self, loc, value) -> None:
+        """按列位置设置整列 (pandas 3.x 对齐，原地修改)。
 
-        :param index: 位置行号 (0-based)
-        :param value: 与列数等长的 list/tuple，或按列名对齐的 Series
+        :param loc: 列位置 (0-based int 或 int 序列)
+        :param value: 与行数等长的 list/tuple/Series，或标量 (广播)
         """
         cols = list(self._columns)
-        if isinstance(value, Series):
-            row = [value[c] for c in cols]
-        elif isinstance(value, (list, tuple)):
-            if len(value) != len(cols):
+        if isinstance(loc, (list, tuple)):
+            if not isinstance(value, (list, tuple)) or len(value) != len(loc):
                 raise ValueError(
-                    f"isetitem: value length {len(value)} does not match "
-                    f"number of columns {len(cols)}"
+                    "isetitem: loc sequence requires a value list of the same length"
                 )
-            row = list(value)
+            pairs = list(zip(loc, value))
         else:
-            raise TypeError("isetitem: value must be a list/tuple or Series")
-        if not isinstance(index, int) or not (0 <= index < self._nrows):
-            raise IndexError(
-                f"isetitem: index {index} out of bounds [0, {self._nrows})"
-            )
+            pairs = [(loc, value)]
         data = {}
-        for c, v in zip(cols, row):
-            vals = list(self._inner.get_column(c).values)
-            vals[index] = v
-            data[c] = vals
+        for p, v in pairs:
+            if not isinstance(p, int) or not (0 <= p < len(cols)):
+                raise IndexError(f"isetitem: loc {p} out of bounds [0, {len(cols)})")
+            col = cols[p]
+            if isinstance(v, Series):
+                vals = list(v.values)
+            elif isinstance(v, (list, tuple)):
+                vals = list(v)
+            else:
+                vals = [v] * self._nrows
+            if len(vals) != self._nrows:
+                raise ValueError(
+                    f"isetitem: value length {len(vals)} does not match "
+                    f"number of rows {self._nrows}"
+                )
+            data[col] = vals
+        for c in cols:
+            if c not in data:
+                data[c] = list(self._inner.get_column(c).values)
         self._reload_inplace(data)
 
     def append(
@@ -10816,6 +11141,13 @@ class DataFrame:
         column=None,
         by=None,
         ax=None,
+        fontsize=None,
+        rot: int = 0,
+        grid: bool = True,
+        figsize=None,
+        layout=None,
+        return_type=None,
+        backend=None,
         **kwargs,
     ):
         """箱线图 (pandas 对齐，委托 plot(kind='box'))。
@@ -11023,8 +11355,9 @@ class DataFrame:
         center: bool = False,
         win_type: Optional[str] = None,
         on=None,
-        axis: int = 0,
         closed: Optional[str] = None,
+        step: Optional[int] = None,
+        method: str = "single",
     ) -> "_DataFrameRolling":
         """滚动窗口 (pandas 对齐)。
 
@@ -11061,7 +11394,7 @@ class DataFrame:
             on_column=on,
         )
 
-    def expanding(self, min_periods: int = 1) -> "_DataFrameExpanding":
+    def expanding(self, min_periods: int = 1, method: str = "single") -> "_DataFrameExpanding":
         """扩展窗口 (pandas 对齐)。
 
         :param min_periods: 最少非空值数
@@ -11080,7 +11413,6 @@ class DataFrame:
         min_periods: int = 0,
         adjust: bool = True,
         ignore_na: bool = False,
-        axis: int = 0,
         times=None,
         method: str = "single",
     ) -> "_DataFrameEWM":
@@ -11112,19 +11444,14 @@ class DataFrame:
     def resample(
         self,
         rule,
-        *args,
         closed=None,
         label=None,
-        convention=None,
-        kind=None,
-        loffset=None,
+        convention: str = "start",
         on=None,
         level=None,
-        base: int = 0,
         origin="start_day",
         offset=None,
         group_keys: bool = False,
-        **kwargs,
     ) -> "_DataFrameResampler":
         """时间序列重采样 (pandas 对齐)。
 
@@ -11183,7 +11510,7 @@ class DataFrame:
             offset=offset,
         )
 
-    def asof(self, where):
+    def asof(self, where, subset=None):
         """返回 index <= where 的最后一行 (pandas 2.1+，要求索引单调)。
 
         :param where: 索引标签或标签列表
@@ -11267,7 +11594,7 @@ class DataFrame:
 
     # ---------- Period / Timestamp 转换 ----------
 
-    def to_period(self, freq=None) -> "DataFrame":
+    def to_period(self, freq=None, axis: int = 0, copy: bool = True) -> "DataFrame":
         """将 datetime 列/index 转为 Period 类型 (pandas 对齐)。
 
         :param freq: 频率字符串；None 时使用列的频率 (如有)
@@ -11304,7 +11631,7 @@ class DataFrame:
                 result_df._col_object_values[c] = vals
         return result_df
 
-    def to_timestamp(self, freq=None, how: str = "start") -> "DataFrame":
+    def to_timestamp(self, freq=None, how: str = "start", axis: int = 0, copy: bool = True) -> "DataFrame":
         """将 Period 类型列/index 转回 datetime (to_period 的逆操作)。
 
         :param freq: 频率字符串 (签名兼容)
@@ -11391,9 +11718,22 @@ class DataFrame:
     def to_xml(
         self,
         path_or_buffer=None,
+        *,
         index: bool = True,
         root_name: str = "data",
         row_name: str = "row",
+        na_rep=None,
+        attr_cols=None,
+        elem_cols=None,
+        namespaces=None,
+        prefix=None,
+        encoding: str = "utf-8",
+        xml_declaration: bool = True,
+        pretty_print: bool = True,
+        parser: str = "lxml",
+        stylesheet=None,
+        compression: str = "infer",
+        storage_options=None,
         **kwargs,
     ):
         """写入 XML 文件或返回 XML 字符串 (pandas 对齐)。
