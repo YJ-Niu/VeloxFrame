@@ -5,12 +5,10 @@
 
 from __future__ import annotations
 
-import calendar
 import re
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Optional, Union
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
 
-from ..series import Series
 
 # ---------------------------------------------------------------------------
 # 频率 -> timedelta 映射

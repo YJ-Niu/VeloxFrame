@@ -287,6 +287,7 @@ class DataFrame:
             self._index = list(index)
         else:
             self._index = list(range(n))
+        self._index_explicit = index is not None
         # MultiIndex 元数据缓存（供 sub(level=...) 等使用）
         self._index_names: Optional[list] = (
             getattr(index, "names", None) if index is not None else None
@@ -2381,6 +2382,8 @@ class DataFrame:
                 for c in self._columns
             }
             new_index = [self._index[i] for i in range(n) if keep_mask[i]]
+            if ignore_index:
+                new_index = list(range(len(new_index)))
 
             if inplace:
                 self._reload(new_data)
@@ -2414,7 +2417,11 @@ class DataFrame:
             if inplace:
                 self._reload(new_data)
                 self._columns = keep_cols
+                if ignore_index:
+                    self._index = list(range(self._nrows))
                 return None
+            if ignore_index:
+                return DataFrame(new_data, index=list(range(self._nrows)))
             return DataFrame(new_data, index=self._index)
 
         else:
@@ -2426,27 +2433,14 @@ class DataFrame:
         axis=None,
         inplace: bool = False,
         limit=None,
-        method=None,
-        downcast=None,
     ) -> "DataFrame":
-        """填充整个 DataFrame 中所有列的缺失值 (pandas 3.x 顺序, method/downcast 为尾部扩展)。
+        """填充整个 DataFrame 中所有列的缺失值 (pandas 3.x 签名: method/downcast 已移除, 传入抛 TypeError)。
 
         :param value: 标量 -> 应用到所有列; dict -> 按列名填充不同值
         :param axis: 轴方向（暂不支持）
         :param inplace: 是否原地修改
         :param limit: 最大填充数量
-        :param method: 填充方法 ('ffill'/'bfill'/None，扩展参数)
-        :param downcast: 向下转型（扩展参数，暂不支持）
         """
-        if method is not None:
-            # 使用 ffill/bfill
-            if method == "ffill":
-                return self.ffill(limit=limit)
-            elif method == "bfill":
-                return self.bfill(limit=limit)
-            else:
-                raise ValueError(f"Unsupported method: {method}")
-
         if isinstance(value, dict):
             # 按列填充 - 批量预取列值，消除 M 次 PyO3 跨边界
             col_cache = self._cache_columns(self._columns)
@@ -2670,8 +2664,8 @@ class DataFrame:
         def _unwrap(v):
             return v._value if isinstance(v, _DtypeScalar) else v
 
-        def _unl(l):
-            return [_unwrap(x) for x in l]
+        def _unl(l_like):
+            return [_unwrap(x) for x in l_like]
 
         # 获取列数据
         def _get_col_data(c):
@@ -3646,22 +3640,42 @@ class DataFrame:
         :param inplace: 是否原地修改（仅对赋值表达式有效）
         :param kwargs: 兼容参数 (占位)
         """
-        local_vars = {c: self._inner.get_column(c).values for c in self._columns}
-        result = eval(expr, {}, local_vars)
+        import re
 
-        # 如果是赋值表达式，更新列
-        if inplace and "=" in expr:
-            # 简化实现：解析简单赋值如 "new_col = col1 + col2"
-            parts = expr.split("=")
-            if len(parts) == 2:
-                new_col = parts[0].strip()
-                if isinstance(result, Series):
-                    self[new_col] = result
-                else:
-                    self[new_col] = [result] * self._nrows
-                return self
+        local_dict = kwargs.get("local_dict") or {}
+        global_dict = kwargs.get("global_dict") or {}
+        assign = re.match(r"^\s*(\w+)\s*=(?!=)\s*(.+)$", expr, re.S)
+        code = assign.group(2) if assign else expr
 
-        return result
+        # 批量预取列值消除 N×M 次 PyO3 跨边界；
+        # None 归一为 nan，使比较/算术语义与 pandas (NaN) 一致
+        col_cache = self._cache_columns(self._columns)
+        nan = float("nan")
+        row_vals = [
+            eval(
+                code,
+                dict(global_dict),
+                {
+                    **{
+                        c: (nan if col_cache[c][i] is None else col_cache[c][i])
+                        for c in self._columns
+                    },
+                    **dict(local_dict),
+                },
+            )
+            for i in range(self._nrows)
+        ]
+        # 赋值表达式（如 "c = a + b"）：pandas 语义 inplace=True 返回 None，
+        # 否则返回带新列的新 DataFrame
+        if assign:
+            new_col = assign.group(1)
+            if inplace:
+                self[new_col] = row_vals
+                return None
+            out = self.copy()
+            out[new_col] = row_vals
+            return out
+        return Series(row_vals, index=self._index)
 
     def query(
         self,
@@ -3713,15 +3727,23 @@ class DataFrame:
             pass
 
         # 回退到 Python 实现：批量预取列值消除 N×M 次 PyO3 跨边界
+        # None 归一为 nan，使比较表达式与 pandas (NaN 语义) 一致：nan > 1 -> False
         col_cache = self._cache_columns(self._columns)
         extra_local = dict(local_dict) if local_dict else {}
         eval_globals = dict(global_dict) if global_dict else {}
+        nan = float("nan")
         mask = [
             bool(
                 eval(
                     expr,
                     eval_globals,
-                    {**{c: col_cache[c][i] for c in self._columns}, **extra_local},
+                    {
+                        **{
+                            c: (nan if col_cache[c][i] is None else col_cache[c][i])
+                            for c in self._columns
+                        },
+                        **extra_local,
+                    },
                 )
             )
             for i in range(self._nrows)
@@ -5300,57 +5322,65 @@ class DataFrame:
                 with open(str(buf), "a") as f:
                     f.write(s + "\n")
 
-        _p("<class 'veloxframe.DataFrame'>")
-        _p(f"RangeIndex: {nrows} entries, 0 to {nrows - 1}")
-        _p(f"Data columns (total {ncols} columns):")
-        col_width = 15
-        non_null_width = 20
-        dt_width = 10
-        _p(
-            f" #{'':>1}  {'Column':<{col_width}} {'Non-Null Count':>{non_null_width}} {'Dtype':<{dt_width}}"
-        )
-        _p(
-            f" ---  {'------':<{col_width}} {'--------------':>{non_null_width}} {'-----':<{dt_width}}"
-        )
-        for i, c in enumerate(cols):
-            ser = self._inner.get_column(c)
-            dt = ser.dtype
-            # 映射 object 到 str（如果所有值都是字符串）
+        def _col_dtype(c):
+            dt = self._inner.get_column(c).dtype
+            # 映射 object 到 str（如果所有值都是字符串，pandas 3.x str dtype）
             if dt == "object":
-                vals = list(ser.values)
-                non_null = [v for v in vals if v is not None]
-                if non_null and all(isinstance(v, str) for v in non_null):
+                vals = [v for v in self._inner.get_column(c).values if v is not None]
+                if vals and all(isinstance(v, str) for v in vals):
                     dt = "str"
-            non_null = ser.count()
-            non_null_str = f"{non_null} non-null"
-            _p(
-                f" {i:>2}  {c:<{col_width}} {non_null_str:>{non_null_width}} {dt:<{dt_width}}"
+            return dt
+
+        _p("<class 'veloxframe.DataFrame'>")
+        if getattr(self, "_index_explicit", True):
+            _p(f"Index: {nrows} entries")
+        else:
+            _p(f"RangeIndex: {nrows} entries, 0 to {nrows - 1}")
+        _p(f"Data columns (total {ncols} columns):")
+        headers = [" # ", "Column", "Non-Null Count", "Dtype"]
+        rows = [
+            (
+                f" {i}",
+                str(c),
+                f"{self._inner.get_column(c).count()} non-null",
+                _col_dtype(c),
             )
+            for i, c in enumerate(cols)
+        ]
+        # pandas 3.x 排版：列宽 = max(表头, 表体)，双空格分隔
+        widths = [len(h) for h in headers]
+        for row in rows:
+            for i, cell in enumerate(row):
+                widths[i] = max(widths[i], len(cell))
+        spacing = "  "
+        _p(spacing.join(h.ljust(w) for h, w in zip(headers, widths)))
+        _p(spacing.join(("-" * len(h)).ljust(w) for h, w in zip(headers, widths)))
+        for row in rows:
+            _p(spacing.join(cell.ljust(w) for cell, w in zip(row, widths)))
         # 收集 dtype 统计
         from collections import Counter
 
-        dtype_counts: Dict[str, int] = Counter()
-        for c in self._columns:
-            ser = self._inner.get_column(c)
-            dt = ser.dtype
-            if dt == "object":
-                vals = list(ser.values)
-                non_null = [v for v in vals if v is not None]
-                if non_null and all(isinstance(v, str) for v in non_null):
-                    dt = "str"
-            dtype_counts[dt] += 1
+        dtype_counts = Counter(_col_dtype(c) for c in self._columns)
         dtypes_str = ", ".join(
             f"{dt}({cnt})" for dt, cnt in sorted(dtype_counts.items())
         )
         _p(f"dtypes: {dtypes_str}")
-        # 估算内存使用
-        total_bytes = sum(self._inner.get_column(c).nbytes for c in self._columns)
+        # 内存使用：索引内存（默认 RangeIndex 恒 132）+ 各列 8*n；
+        # 格式化对齐 pandas _sizeof_fmt：f"{n:3.1f} {unit}"
+        idx_mem = (
+            len(self._index) * 8
+            if getattr(self, "_index_explicit", True)
+            else 132
+        )
+        total_bytes = idx_mem + sum(8 * nrows for _ in self._columns)
         if total_bytes < 1024:
-            _p(f"memory usage: {total_bytes} bytes")
-        elif total_bytes < 1024 * 1024:
-            _p(f"memory usage: {total_bytes / 1024:.1f} KB")
+            _p(f"memory usage: {total_bytes:3.1f} bytes")
         else:
-            _p(f"memory usage: {total_bytes / (1024 * 1024):.1f} MB")
+            for unit in ("KB", "MB", "GB", "TB", "PB"):
+                total_bytes = total_bytes / 1024.0
+                if total_bytes < 1024.0:
+                    _p(f"memory usage: {total_bytes:3.1f} {unit}")
+                    break
 
     def describe(self, percentiles=None, include=None, exclude=None) -> "DataFrame":
         """对列做统计摘要。
@@ -7436,7 +7466,8 @@ class DataFrame:
                     return v.strftime("%Y-%m-%d")
                 # 用空格替代 ISO 默认的 'T'，与 主流库 显示一致
                 return v.isoformat().replace("T", " ", 1)
-            return str(v)
+            # 非 datetime 索引保留原始标签（如 int），与 pandas 一致
+            return v
 
         new_data: Dict[str, list] = {
             _fmt_idx(self._index[i]): [col_cache[c][i] for c in self._columns]
@@ -8652,7 +8683,7 @@ class DataFrame:
             result = self.T.clip(lower, upper, axis=0).T
         if inplace:
             self.__dict__.update(result.__dict__)
-            return None
+            return self
         return result
 
     def where(
@@ -8867,16 +8898,27 @@ class DataFrame:
 
         import sys
 
-        # 使用字典推导式 + sum() 替代嵌套显式 for 循环
-        result = {
-            c: sum(
-                sys.getsizeof(v) if deep and isinstance(v, str) else 8
-                for v in self._inner.get_column(c).values
-            )
-            for c in self._columns
-        }
+        # pandas 顺序：Index 项在前，随后各列
+        result: Dict[str, int] = {}
         if index:
-            result["Index"] = len(self._index) * 8 if self._index else 0
+            cached = getattr(self, "_cached_index_ref", None)
+            if getattr(self, "_index_explicit", True):
+                if cached is not None and hasattr(cached, "memory_usage"):
+                    result["Index"] = cached.memory_usage(deep=deep)
+                else:
+                    result["Index"] = len(self._index) * 8
+            else:
+                # 默认 RangeIndex：pandas RangeIndex 内存恒为 132
+                result["Index"] = 132
+        result.update(
+            {
+                c: sum(
+                    sys.getsizeof(v) if deep and isinstance(v, str) else 8
+                    for v in self._inner.get_column(c).values
+                )
+                for c in self._columns
+            }
+        )
         return Series(result)
 
     # ---------- v2.0.0: 数据访问 ----------
@@ -9351,7 +9393,7 @@ class DataFrame:
             out = DataFrame(new_data, index=self._index)
         if inplace:
             self.__dict__.update(out.__dict__)
-            return None
+            return self
         return out
 
     def bfill(
@@ -9375,7 +9417,7 @@ class DataFrame:
             out = DataFrame(new_data, index=self._index)
         if inplace:
             self.__dict__.update(out.__dict__)
-            return None
+            return self
         return out
 
     def pad(
@@ -11395,7 +11437,6 @@ class DataFrame:
             import xarray as xr
         except ImportError:
             raise ImportError("xarray is required for to_xarray()")
-        index = list(self._index) if self._index is not None else list(range(self._nrows))
         dim = self._index_name or "index"
         data_vars = {
             str(c): (dim, list(self._inner.get_column(c).values)) for c in self._columns

@@ -6,7 +6,6 @@ IntervalIndex/CategoricalIndex/DatetimeIndex/TimedeltaIndex/PeriodIndex。
 
 from __future__ import annotations
 
-from ..veloxframe import _DataFrame as veloxframe_DataFrame  # type: ignore
 from ..series import Series
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Union
@@ -706,10 +705,9 @@ class Index:
                 pos[v] = i
         return [pos.get(t, -1) for t in list(target)]
 
-
-    # ---------- pandas 对齐扩展方法 ----------
-
-    def argsort(self, ascending: bool = True, kind=None, na_position: str = "last") -> list:
+    def argsort(
+        self, ascending: bool = True, kind=None, na_position: str = "last"
+    ) -> list:
         """返回使 Index 有序的索引序列 (pandas argsort 语义)。
 
         :param ascending: 升序 (默认 True)
@@ -809,7 +807,6 @@ class Index:
                             break
                     if j is not None:
                         indexer[i] = j
-        out_data = None  # 新 Index 直接由目标标签构成
         return Index(list(target), name=self._name), indexer
 
     def groupby(self, keys) -> Dict:
@@ -863,15 +860,16 @@ class Index:
         values = list(self)
         is_mi = isinstance(self, MultiIndex)
         if is_mi and level is not None:
+
             def _key(i):
                 v = values[i]
                 parts = [_mark(v[level])]
                 if sort_remaining:
-                    parts.extend(
-                        _mark(v[j]) for j in range(len(v)) if j != level
-                    )
+                    parts.extend(_mark(v[j]) for j in range(len(v)) if j != level)
                 return tuple(parts)
+
         else:
+
             def _key(i):
                 v = values[i]
                 if is_mi:
@@ -897,10 +895,7 @@ class Index:
         cond = list(cond)
         if len(cond) != len(self._data):
             raise ValueError("cond 长度必须与 Index 相同")
-        out = [
-            value if (c and c is not None) else v
-            for v, c in zip(self._data, cond)
-        ]
+        out = [value if (c and c is not None) else v for v, c in zip(self._data, cond)]
         return Index(out, name=self._name)
 
     def view(self, dtype=None) -> "Index":
@@ -1111,6 +1106,22 @@ class _IndexStringAccessor:
             return self._wrap(attr(*args, **kwargs))
 
         return wrapper
+
+    def contains(self, pat, case: bool = True, na=None):
+        """覆写 contains：Index 为 object dtype 语义，缺失位置传播 na（默认 None）。
+
+        与 pandas 一致——Index.str.contains 的 na 默认值与 Series（StringDtype 推断）
+        不同：object dtype 的 Index 缺失值返回 NaN 而非 False。
+        """
+        needle = pat if case else pat.lower()
+
+        def _one(v):
+            if v is None:
+                return na
+            target = str(v) if case else str(v).lower()
+            return needle in target
+
+        return Index([_one(v) for v in self._index._data], name=self._index.name)
 
 
 class RangeIndex(Index):
@@ -2326,13 +2337,23 @@ class DatetimeIndex(Index):
                     if is_ye:
                         out.append(_add_months(ye, 12 * periods))
                     else:
-                        out.append(_add_months(_add_months(ye, -12), 12 * (periods + 1)))
+                        out.append(
+                            _add_months(_add_months(ye, -12), 12 * (periods + 1))
+                        )
                 else:
                     out.append(dt)
             elif unit in ("W", "w") or unit.startswith(("W-", "w-")):
                 dow = 6
                 if "-" in unit:
-                    _DOW = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
+                    _DOW = {
+                        "MON": 0,
+                        "TUE": 1,
+                        "WED": 2,
+                        "THU": 3,
+                        "FRI": 4,
+                        "SAT": 5,
+                        "SUN": 6,
+                    }
                     dow = _DOW[unit[2:].upper()]
                 is_end = dt.weekday() == dow
                 if periods > 0:
@@ -2346,7 +2367,9 @@ class DatetimeIndex(Index):
                         out.append(dt - timedelta(days=7 * num * (-periods)))
                     else:
                         delta = (dt.weekday() - dow) % 7 or 7
-                        out.append(dt - timedelta(days=delta + 7 * num * (-periods - 1)))
+                        out.append(
+                            dt - timedelta(days=delta + 7 * num * (-periods - 1))
+                        )
                 else:
                     out.append(dt)
             else:

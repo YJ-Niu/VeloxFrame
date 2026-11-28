@@ -5,12 +5,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
-from typing import Any, Optional, Union
+
+    _PySeries = Series
+
+
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
 
 
 class Expanding:
@@ -321,12 +328,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
-
-
 class _LazyProxy:
     """延迟导入代理，支持 __call__（构造）和 __getattr__（属性访问）。"""
 
@@ -355,4 +356,4 @@ class _LazyProxy:
 if "Series" not in globals() or not callable(globals().get("Series", None)):
     Series = _LazyProxy("veloxframe.series", "Series")
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa 811

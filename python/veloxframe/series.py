@@ -26,7 +26,7 @@ import rsarray as rnp
 from .veloxframe import _DataFrame as _PyDataFrame
 from .veloxframe import _Series as _PySeries  # type: ignore
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     # 仅用于类型注解，运行时通过函数内 import 避免循环引用
@@ -462,10 +462,10 @@ class Series:
         except ImportError:
             raise NotImplementedError("plot accessor requires rsplotlib")
 
-    @property
-    def memory_usage(self) -> int:
-        """返回 Series 内存使用量 (字节)。"""
-        return self.nbytes
+    # @property
+    # def memory_usage(self) -> int:
+    #     """返回 Series 内存使用量 (字节)。"""
+    #     return self.nbytes
 
     # ---------- dunder ----------
 
@@ -1810,11 +1810,15 @@ class Series:
         return Series(out, name=self.name)
 
     def repeat(self, repeats, axis=None) -> _PySeries:
-        """重复元素。
+        """重复元素 (pandas 3.x: axis 为兼容占位, 传参抛 ValueError)。
 
         :param repeats: 重复次数 (int 或 list[int])
-        :param axis: 轴 (占位, Series 仅 0)
+        :param axis: 兼容占位 (pandas 运行时恒抛 ValueError)
         """
+        if axis is not None:
+            raise ValueError(
+                "the 'axis' parameter is not supported in the pandas implementation of repeat()"
+            )
         values = self.values
         # 使用列表推导式 + itertools.chain 替代显式 for 循环
         from itertools import chain
@@ -2469,7 +2473,6 @@ class Series:
         :param kwargs: 兼容旧调用 (thresh/subset 占位)
         """
         thresh = kwargs.pop("thresh", None)
-        subset = kwargs.pop("subset", None)
         if how is None:
             how = "any"
         values = self.values
@@ -2498,11 +2501,13 @@ class Series:
 
         new_values = [v for v, m in zip(values, mask) if m]
         new_index = [i for i, m in zip(index, mask) if m]
+        if ignore_index:
+            new_index = list(range(len(new_values)))
 
         if inplace:
             self._inner = _PySeries(new_values, self.name)
             self._index = new_index
-            return self
+            return None
         return Series(
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
         )
@@ -3076,7 +3081,8 @@ class Series:
                 return result
             return Series([result] * len(self), name=self.name, index=self._index)
         raise TypeError("func must be callable, string, or list")
-
+    
+    @property
     def memory_usage(self, index: bool = True, deep: bool = False) -> int:
         """估算内存占用字节数 (pandas 3.x 参数顺序)。"""
         import sys as _sys
@@ -3866,39 +3872,17 @@ class Series:
         axis=None,
         inplace: bool = False,
         limit=None,
-        method=None,
-        downcast=None,
     ) -> _PySeries:
-        """填充缺失值。
+        """填充缺失值 (pandas 3.x 签名: method/downcast 已移除, 传入抛 TypeError)。
 
         :param value: 用于填充的值 (标量、字典或 Series)
-        :param method: 填充方法 ('backfill'/'bfill'/'pad'/'ffill'/None)
         :param axis: 轴 (未使用，保持兼容性)
         :param inplace: 是否原地修改 (默认 False)
         :param limit: 填充的最大连续数量 (未实现)
-        :param downcast: 类型降级 (未实现)
         """
-        if method is not None and value is not None:
-            raise ValueError("Cannot specify both 'value' and 'method'")
-
-        if method is not None:
-            # method 路径：直接调用已走 Rust 加速的 ffill/bfill
-            if method in ("pad", "ffill"):
-                filled = self.ffill(limit=limit)
-            elif method in ("backfill", "bfill"):
-                filled = self.bfill(limit=limit)
-            else:
-                raise ValueError(f"Invalid fill method: {method}")
-
-            if inplace:
-                self._inner = filled._inner
-                self._dtype_str = filled._dtype_str
-                return self
-            return filled
-
         # 标准值填充
         if value is None:
-            raise ValueError("Must specify a fill 'value' or 'method'")
+            raise ValueError("Must specify a fill 'value'")
 
         # 优先尝试 Rust 层 fillna（try/except 包一下，失败回退 Python 实现）
         try:
@@ -4045,7 +4029,7 @@ class Series:
         if (
             method in ("average", "min", "max", "first", "dense")
             and na_option in ("keep", "top", "bottom")
-            and numeric_only is None
+            and not numeric_only
         ):
             ranks = self._inner.rank(method, ascending, na_option)
             if pct:
@@ -4056,7 +4040,8 @@ class Series:
                     ranks = [(r / max_rank) if r is not None else None for r in ranks]
             return Series(ranks, name=self.name, index=self._index)
 
-        # 未知 method 才回退到 Python
+        if numeric_only:
+            raise NotImplementedError("rank: numeric_only=True is not supported")
         raise ValueError(f"Unsupported rank method: {method}")
 
     def quantile(self, q=0.5, interpolation: str = "linear") -> float:
@@ -4318,9 +4303,8 @@ class Series:
         except ImportError:
             raise ImportError("matplotlib is required for hist()")
         if ax is None:
-            fig, ax = plt.subplots(figsize=figsize)
-        else:
-            fig = ax.figure
+            _, ax = plt.subplots(figsize=figsize)
+
         vals = [
             v
             for v in self.values

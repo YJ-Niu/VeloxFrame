@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 import rsarray as rnp
 
-from ..veloxframe import _Series as _PySeries  # type: ignore
+from ..veloxframe import _Series as _PySeries
 
 
 def _is_ndarray(data: Any) -> bool:

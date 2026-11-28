@@ -6,12 +6,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
+
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
-from typing import Any, Optional, Union
 
 
 class EWM:
@@ -393,12 +397,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
-
-
 class _LazyProxy:
     """延迟导入代理，支持 __call__（构造）和 __getattr__（属性访问）。"""
 
@@ -425,6 +423,6 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811

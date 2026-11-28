@@ -4,8 +4,12 @@
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING, Dict
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
@@ -23,12 +27,6 @@ def __getattr__(name: str):
 
         return _S
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
 
 
 class _LazyProxy:
@@ -57,9 +55,9 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
 
 
 class DataFrameGroupBy:
@@ -209,13 +207,15 @@ class DataFrameGroupBy:
                                     single_agg in ("sum", "min", "max") and src_int
                                 )
                                 new_data[c] = [
-                                    int(v)
-                                    if (
-                                        keep_int
-                                        and isinstance(col_vals[i], float)
-                                        and col_vals[i] == int(col_vals[i])
+                                    (
+                                        int(col_vals[i])
+                                        if (
+                                            keep_int
+                                            and isinstance(col_vals[i], float)
+                                            and col_vals[i] == int(col_vals[i])
+                                        )
+                                        else col_vals[i]
                                     )
-                                    else col_vals[i]
                                     for i in ordered_indices
                                 ]
                             out = DataFrame(new_data)
@@ -294,7 +294,9 @@ class DataFrameGroupBy:
                     col_vals[i]
                     for i in idxs
                     if col_vals[i] is not None
-                    and not (isinstance(col_vals[i], float) and col_vals[i] != col_vals[i])
+                    and not (
+                        isinstance(col_vals[i], float) and col_vals[i] != col_vals[i]
+                    )
                 ]
                 if not vals:
                     result[c].append(how == "all")
@@ -317,7 +319,9 @@ class DataFrameGroupBy:
             result = {}
             for key, idxs in self._groups.items():
                 k = key[0] if isinstance(key, tuple) and len(key) == 1 else key
-                sub = DataFrame({c: [self._df[c].values[i] for i in idxs] for c in cols})
+                sub = DataFrame(
+                    {c: [self._df[c].values[i] for i in idxs] for c in cols}
+                )
                 result[k] = sub.boxplot(column=column, ax=ax, **kwargs)
             return result
         all_idxs = [i for idxs in self._groups.values() for i in idxs]
@@ -338,7 +342,9 @@ class DataFrameGroupBy:
                 data[f"{c}_{level}"] = []
                 for key in group_keys:
                     vals = [
-                        col_vals[i] for i in self._groups[key] if col_vals[i] is not None
+                        col_vals[i]
+                        for i in self._groups[key]
+                        if col_vals[i] is not None
                     ]
                     if not vals:
                         data[f"{c}_{level}"].append(None)

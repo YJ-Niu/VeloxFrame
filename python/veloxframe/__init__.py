@@ -2,6 +2,11 @@
 
 A drop-in DataFrame-like API where the heavy lifting is done in Rust.
 """
+# ============================================================================
+# 顶层缺失函数补全（续）：merge_ordered / merge_wide_to_long / interval_range
+# ============================================================================
+
+from collections import namedtuple as _namedtuple
 
 # ============================================================================
 # 类型常量
@@ -1274,12 +1279,6 @@ def lreshape(
     return DataFrame(result_rows)
 
 
-# ============================================================================
-# 顶层缺失函数补全（续）：merge_ordered / merge_wide_to_long / interval_range
-# ============================================================================
-
-from collections import namedtuple as _namedtuple
-
 NamedAgg = _namedtuple("NamedAgg", ["column", "aggfunc"])
 
 
@@ -1430,7 +1429,7 @@ def merge_wide_to_long(
             prefix = f"{stub}{sep}"
             for c in cols:
                 if c.startswith(prefix):
-                    sfx.add(c[len(prefix) :])
+                    sfx.add(c[len(prefix):])
         if not sfx:
             raise ValueError(f"no columns matching stubs {stubs!r}")
         suffix = sorted(sfx)

@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any
+
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
-from typing import Any, Optional, Union
+
+    _PySeries = Series
 
 
 def _bucket_range(first, last, unit, num=1):
@@ -119,12 +125,12 @@ class Resampler:
         "T": "Invalid frequency: T. Did you mean min?",
         "S": "Invalid frequency: S. Did you mean s?",
         "M": (
-            'Invalid frequency: M. Failed to parse with error message: '
+            "Invalid frequency: M. Failed to parse with error message: "
             "ValueError(\"'M' is no longer supported for offsets. "
             "Please use 'ME' instead.\")"
         ),
         "Y": (
-            'Invalid frequency: Y. Failed to parse with error message: '
+            "Invalid frequency: Y. Failed to parse with error message: "
             "ValueError(\"'Y' is no longer supported for offsets. "
             "Please use 'YE' instead.\")"
         ),
@@ -156,7 +162,13 @@ class Resampler:
             raise ValueError(self._REMOVED_ALIASES[self._freq_unit])
         # W-DOW：桶结尾星期（0=周一..6=周日）；W/W-SUN 默认周日
         _WEEK_DOW = {
-            "MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6,
+            "MON": 0,
+            "TUE": 1,
+            "WED": 2,
+            "THU": 3,
+            "FRI": 4,
+            "SAT": 5,
+            "SUN": 6,
         }
         self._week_end = None
         if self._freq_unit.startswith(("W-", "w-")):
@@ -166,9 +178,9 @@ class Resampler:
             self._week_end = _WEEK_DOW[dow]
         if self._freq_unit not in self._FREQ_MAP:
             raise ValueError(f"unsupported freq: {freq!r}")
-        self._is_wallclock = (
-            self._freq_unit in ("D", "ME", "YE") or self._freq_unit[:1] in ("W", "w")
-        )
+        self._is_wallclock = self._freq_unit in ("D", "ME", "YE") or self._freq_unit[
+            :1
+        ] in ("W", "w")
         self._is_tick = self._freq_unit in ("H", "h", "T", "min", "Min", "m", "S", "s")
         # origin 参数（对齐 pandas 3.x）：对 D 与子天 Tick 生效；
         # W/ME/YE 不生效（pandas 发同类 RuntimeWarning）
@@ -194,10 +206,14 @@ class Resampler:
         # closed / label（对齐 pandas 3.x）：区间闭合侧 / 标签边。
         # 默认：D 与子天 Tick 在 origin 为 end 侧时为 'right'，否则 'left'；
         # W/ME/YE 恒为 'right'
-        _default_side = "right" if (
-            origin in ("end", "end_day")
-            or (self._is_wallclock and self._freq_unit != "D")
-        ) else "left"
+        _default_side = (
+            "right"
+            if (
+                origin in ("end", "end_day")
+                or (self._is_wallclock and self._freq_unit != "D")
+            )
+            else "left"
+        )
         self._closed = self._normalize_side(closed, "closed", _default_side)
         self._label = self._normalize_side(label, "label", _default_side)
         self._right_closed = self._closed == "right"
@@ -231,7 +247,10 @@ class Resampler:
 
                 self._anchor = t0.replace(
                     day=calendar.monthrange(t0.year, t0.month)[1],
-                    hour=0, minute=0, second=0, microsecond=0,
+                    hour=0,
+                    minute=0,
+                    second=0,
+                    microsecond=0,
                 )
             elif self._freq_unit == "YE":
                 self._anchor = t0.replace(
@@ -310,9 +329,7 @@ class Resampler:
             if self._closed == "left":
                 left = anchor + timedelta(days=math.floor(diff) * self._freq_num)
             else:
-                left = anchor + timedelta(
-                    days=(math.ceil(diff) - 1) * self._freq_num
-                )
+                left = anchor + timedelta(days=(math.ceil(diff) - 1) * self._freq_num)
             if self._label == "right":
                 left = left + timedelta(days=self._freq_num)
             return left
@@ -346,14 +363,10 @@ class Resampler:
             import calendar
 
             last_day = calendar.monthrange(dt.year, dt.month)[1]
-            base = dt.replace(
-                day=last_day, hour=0, minute=0, second=0, microsecond=0
-            )
+            base = dt.replace(day=last_day, hour=0, minute=0, second=0, microsecond=0)
             if self._closed == "left" and dt == base:
                 nxt = base + timedelta(days=1)
-                base = nxt.replace(
-                    day=calendar.monthrange(nxt.year, nxt.month)[1]
-                )
+                base = nxt.replace(day=calendar.monthrange(nxt.year, nxt.month)[1])
             if self._freq_num == 1:
                 right = base
             else:
@@ -375,7 +388,9 @@ class Resampler:
             return right
         if self._freq_unit == "YE":
             # pandas 3.x 'YE'：年末 00:00；closed/label 规则同 ME
-            base = dt.replace(month=12, day=31, hour=0, minute=0, second=0, microsecond=0)
+            base = dt.replace(
+                month=12, day=31, hour=0, minute=0, second=0, microsecond=0
+            )
             if self._closed == "left" and dt == base:
                 base = base.replace(year=base.year + 1)
             if self._freq_num == 1:
@@ -394,9 +409,7 @@ class Resampler:
             if anchor is not None:
                 diff = (dt - anchor).total_seconds() / 3600.0 / self._freq_num
                 if self._closed == "left":
-                    left = anchor + timedelta(
-                        hours=math.floor(diff) * self._freq_num
-                    )
+                    left = anchor + timedelta(hours=math.floor(diff) * self._freq_num)
                 else:
                     left = anchor + timedelta(
                         hours=(math.ceil(diff) - 1) * self._freq_num
@@ -412,9 +425,7 @@ class Resampler:
             if anchor is not None:
                 diff = (dt - anchor).total_seconds() / 60.0 / self._freq_num
                 if self._closed == "left":
-                    left = anchor + timedelta(
-                        minutes=math.floor(diff) * self._freq_num
-                    )
+                    left = anchor + timedelta(minutes=math.floor(diff) * self._freq_num)
                 else:
                     left = anchor + timedelta(
                         minutes=(math.ceil(diff) - 1) * self._freq_num
@@ -430,9 +441,7 @@ class Resampler:
             if anchor is not None:
                 diff = (dt - anchor).total_seconds() / self._freq_num
                 if self._closed == "left":
-                    left = anchor + timedelta(
-                        seconds=math.floor(diff) * self._freq_num
-                    )
+                    left = anchor + timedelta(seconds=math.floor(diff) * self._freq_num)
                 else:
                     left = anchor + timedelta(
                         seconds=(math.ceil(diff) - 1) * self._freq_num
@@ -469,9 +478,7 @@ class Resampler:
             # 取锚点相对坐标的相反数让 Rust floor，等价 ceil
             ref = datetime(1970, 1, 1)
             anchor = self._tick_anchor
-            anchor_secs = (
-                (anchor - ref).total_seconds() if anchor is not None else 0.0
-            )
+            anchor_secs = (anchor - ref).total_seconds() if anchor is not None else 0.0
             timestamps = []
             for dt in self._index:
                 if isinstance(dt, datetime):
@@ -575,9 +582,7 @@ class Resampler:
                 if len(nums) < 2:
                     return None
                 m = sum(nums) / len(nums)
-                return (
-                    sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
-                ) ** 0.5
+                return (sum((x - m) ** 2 for x in nums) / (len(nums) - 1)) ** 0.5
             if aggfunc == "first":
                 return nums[0]
             if aggfunc == "last":
@@ -742,7 +747,9 @@ class Resampler:
             [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
         )
         result._freq = (
-            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+            f"{self._freq_num}{self._freq_unit}"
+            if self._freq_num > 1
+            else self._freq_unit
         )
         return result
 
@@ -769,15 +776,15 @@ class Resampler:
             raise ValueError("没有非空桶")
         if self._is_wallclock or self._is_tick:
             agg_map = dict(pairs)
-            filled = _bucket_range(
-                order[0], order[-1], self._freq_unit, self._freq_num
-            )
+            filled = _bucket_range(order[0], order[-1], self._freq_unit, self._freq_num)
             pairs = [(k, agg_map.get(k)) for k in filled]
         result = Series(
             [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
         )
         result._freq = (
-            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+            f"{self._freq_num}{self._freq_unit}"
+            if self._freq_num > 1
+            else self._freq_unit
         )
         return result
 
@@ -807,7 +814,9 @@ class Resampler:
             [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
         )
         result._freq = (
-            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+            f"{self._freq_num}{self._freq_unit}"
+            if self._freq_num > 1
+            else self._freq_unit
         )
         return result
 
@@ -824,7 +833,9 @@ class Resampler:
             [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
         )
         result._freq = (
-            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+            f"{self._freq_num}{self._freq_unit}"
+            if self._freq_num > 1
+            else self._freq_unit
         )
         return result
 
@@ -975,9 +986,9 @@ class Resampler:
             left = max((j for j in valid if j < i), default=None)
             right = min((j for j in valid if j > i), default=None)
             if left is not None and right is not None:
-                svals[i] = svals[left] + (
-                    svals[right] - svals[left]
-                ) * (i - left) / (right - left)
+                svals[i] = svals[left] + (svals[right] - svals[left]) * (i - left) / (
+                    right - left
+                )
             elif left is not None:
                 svals[i] = svals[left]
             # left 为 None → 首端缺失, 不填 (limit_direction="forward")
@@ -1025,9 +1036,7 @@ class Resampler:
                 target = _dt.fromisoformat(name)
             except ValueError:
                 pass
-        idxs = [
-            i for i, dt in enumerate(self._index) if self._bucket_key(dt) == target
-        ]
+        idxs = [i for i, dt in enumerate(self._index) if self._bucket_key(dt) == target]
         if not idxs:
             raise KeyError(name)
         return self._s.iloc[idxs]
@@ -1118,7 +1127,9 @@ class Resampler:
         if self._left_closed:
             nxt = _step_bucket(full[-1], self._freq_unit, self._freq_num)
             return full + ([nxt] if nxt is not None else [])
-        first_left = _step_bucket(full[0], self._freq_unit, self._freq_num, backward=True)
+        first_left = _step_bucket(
+            full[0], self._freq_unit, self._freq_num, backward=True
+        )
         if first_left is None:
             return full
         return [first_left] + full
@@ -1163,12 +1174,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
-
-
 class _LazyProxy:
     """延迟导入代理，支持 __call__（构造）和 __getattr__（属性访问）。"""
 
@@ -1197,4 +1202,4 @@ class _LazyProxy:
 if "Series" not in globals() or not callable(globals().get("Series", None)):
     Series = _LazyProxy("veloxframe.series", "Series")
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa 811

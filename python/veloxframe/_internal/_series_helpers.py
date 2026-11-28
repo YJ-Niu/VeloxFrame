@@ -6,10 +6,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any
 
-from ..veloxframe import _DataFrame as _PyDataFrame  # type: ignore
-from ..veloxframe import _Series as _PySeries  # type: ignore
+from ..veloxframe import _Series as _PySeries
 
 if TYPE_CHECKING:
     from ..series import Series  # noqa: F401  # 类型注解使用

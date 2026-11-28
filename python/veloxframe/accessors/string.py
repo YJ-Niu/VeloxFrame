@@ -5,7 +5,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING
+
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
@@ -21,10 +26,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
+_PySeries = "Series"
 
 
 class _LazyProxy:
@@ -53,9 +55,9 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
 
 
 class StringAccessor:
@@ -181,7 +183,7 @@ class StringAccessor:
         return self._wrap([len(v) if v is not None else None for v in self._s.values])
 
     def contains(self, pat, case: bool = True, na=None) -> _PySeries:
-        # NA 位置默认 False (pandas 3.x)，na 参数显式指定时覆盖
+        # NA 位置默认 False（对齐 pandas 3.x StringDtype 行为），na 参数显式指定时覆盖
         def _na():
             return False if na is None else na
 
@@ -191,7 +193,8 @@ class StringAccessor:
                 mask = self._s._inner.str_contains(pat)
                 # Rust 层 None 视为 false，Python 层 None 返回 na
                 out = [
-                    _na() if v is None else mask[i] for i, v in enumerate(self._s.values)
+                    _na() if v is None else mask[i]
+                    for i, v in enumerate(self._s.values)
                 ]
                 return self._wrap(out)
             except Exception:
@@ -243,6 +246,7 @@ class StringAccessor:
                 if zero:
                     return v
                 return re.sub(pat, repl, str(v), count=count, flags=f)
+
         elif case is False:
             # 字面量 + 大小写不敏感 → 转义后走 regex
             f = re.IGNORECASE | (flags or 0)
@@ -253,6 +257,7 @@ class StringAccessor:
                 if zero:
                     return v
                 return re.sub(re.escape(pat), repl, str(v), count=count, flags=f)
+
         else:
 
             def _rep(v):
@@ -371,7 +376,6 @@ class StringAccessor:
         import re
 
         from ..dataframe import DataFrame
-        from ..series import Series
 
         rx = re.compile(pat, flags)
         ngroups = rx.groups
@@ -679,7 +683,10 @@ class StringAccessor:
         from ..series import Series
 
         return Series(
-            [re.findall(pat, str(v)) if v is not None else None for v in self._s.values],
+            [
+                re.findall(pat, str(v)) if v is not None else None
+                for v in self._s.values
+            ],
             name=self._s.name,
             index=self._s._index,
         )
@@ -700,13 +707,19 @@ class StringAccessor:
     def removeprefix(self, prefix: str) -> _PySeries:
         """移除开头前缀 (不匹配则原样返回)。"""
         return self._wrap(
-            [str(v).removeprefix(prefix) if v is not None else None for v in self._s.values]
+            [
+                str(v).removeprefix(prefix) if v is not None else None
+                for v in self._s.values
+            ]
         )
 
     def removesuffix(self, suffix: str) -> _PySeries:
         """移除结尾后缀 (不匹配则原样返回)。"""
         return self._wrap(
-            [str(v).removesuffix(suffix) if v is not None else None for v in self._s.values]
+            [
+                str(v).removesuffix(suffix) if v is not None else None
+                for v in self._s.values
+            ]
         )
 
     def repeat(self, repeats) -> _PySeries:
@@ -750,7 +763,9 @@ class StringAccessor:
             s = str(v)
             return bool(s) and all(c in _HEX for c in s)
 
-        return self._wrap([_check(v) if v is not None else None for v in self._s.values])
+        return self._wrap(
+            [_check(v) if v is not None else None for v in self._s.values]
+        )
 
     def isascii(self) -> _PySeries:
         return self._wrap(
@@ -758,7 +773,7 @@ class StringAccessor:
         )
 
 
-def __getattr__(name: str):
+def __getattr__(name: str):  # noqa: F811
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""
     if name == "DataFrame":
         from ..dataframe import DataFrame as _DF

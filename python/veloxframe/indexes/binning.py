@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from ..veloxframe import _DataFrame as veloxframe_DataFrame  # type: ignore
 from ..series import Series
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Union
 
 # ============================================================================
 # 工具函数: get_dummies / cut / qcut / crosstab

@@ -5,11 +5,6 @@
 
 from __future__ import annotations
 
-import math
-from datetime import datetime, timedelta
-
-from ._datetime import DatetimeSeries, to_datetime, to_timedelta
-
 
 class Timestamp:
     """时间戳（简化版，包装 datetime.datetime）。"""
