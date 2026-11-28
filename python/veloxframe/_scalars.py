@@ -141,10 +141,29 @@ class Period:
         self._freq = freq
 
     def __repr__(self) -> str:
-        return f"Period('{self._value}', freq='{self._freq}')"
+        return f"Period('{self._value}', '{self._freq}')"
 
     def __str__(self) -> str:
-        return str(self._value)
+        from datetime import date as _date
+        from datetime import datetime as _dt
+
+        v, f = self._value, self._freq
+        if isinstance(v, _dt):
+            if f in ("D", "d") or f[:1] in ("W", "w"):
+                return v.strftime("%Y-%m-%d")
+            if f in ("H", "h"):
+                return v.strftime("%Y-%m-%d %H:00")
+            if f in ("T", "min", "Min", "m"):
+                return v.strftime("%Y-%m-%d %H:%M")
+            if f in ("S", "s"):
+                return v.strftime("%Y-%m-%d %H:%M:%S")
+            if f in ("M", "ME"):
+                return v.strftime("%Y-%m")
+            if f in ("Y", "YE"):
+                return str(v.year)
+        if isinstance(v, _date) and f in ("M", "ME"):
+            return v.strftime("%Y-%m")
+        return str(v)
 
     @property
     def freq(self):

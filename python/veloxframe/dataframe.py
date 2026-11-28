@@ -1278,16 +1278,22 @@ class DataFrame:
         # str -> 单列
         if isinstance(key, str):
             return self._get_column_as_series(key)
-        # list 列名 -> 多列（保留索引; str 或已存在的其他类型列名如 int）
+        # list 列名 -> 多列（保留索引; str 或已存在的其他类型列名如 int, 列名内部按 str 存储）
         if isinstance(key, list) and (
             all(isinstance(x, str) for x in key)
-            or all(x in self._columns for x in key)
+            or all(x in self._columns or str(x) in self._columns for x in key)
         ):
-            new_data = {c: list(self._inner.get_column(c).values) for c in key}
+            col_key = {c: c if c in self._columns else str(c) for c in key}
+            new_data = {
+                c: list(self._inner.get_column(col_key[c]).values) for c in key
+            }
             new_df = DataFrame(new_data, index=self._index)
-            new_df._col_dtypes = {k: v for k, v in self._col_dtypes.items() if k in key}
+            stored = set(col_key.values())
+            new_df._col_dtypes = {
+                k: v for k, v in self._col_dtypes.items() if k in stored
+            }
             new_df._col_categories = {
-                k: v for k, v in self._col_categories.items() if k in key
+                k: v for k, v in self._col_categories.items() if k in stored
             }
             return new_df
         # DataFrame -> 布尔掩码过滤 (df[bool_df] 形式)
@@ -1298,9 +1304,13 @@ class DataFrame:
             return self._filter_with_mask(list(key.values))
         if isinstance(key, list) and all(isinstance(x, bool) for x in key):
             return self._filter_with_mask(key)
-        # int 列名 -> 单列 (pandas 标签语义); 否则按行位置
-        if isinstance(key, int) and key in self._columns:
-            return self._get_column_as_series(key)
+        # int 列名 -> 单列 (pandas 标签语义; 列名内部按 str 存储); 否则按行位置
+        if isinstance(key, int) and (
+            key in self._columns or str(key) in self._columns
+        ):
+            return self._get_column_as_series(
+                key if key in self._columns else str(key)
+            )
         # int -> 单行 dict
         if isinstance(key, int):
             if key < 0:
@@ -11318,7 +11328,60 @@ class _DataFrameResampler:
     def last(self) -> DataFrame:
         return self._collect("last")
 
+    def var(self) -> DataFrame:
+        return self._collect("var")
+
+    def sem(self) -> DataFrame:
+        return self._collect("sem")
+
+    def nunique(self) -> DataFrame:
+        return self._collect("nunique")
+
+    def quantile(self, q=0.5) -> DataFrame:
+        return self._collect("quantile", q)
+
+    def size(self) -> "Series":
+        """每个桶的观测数 (含缺失值), 返回 Series (对齐 pandas)。"""
+        s = Series([1] * len(self._index), index=list(self._index))
+        r = s.resample(
+            self._rule,
+            origin=self._origin,
+            closed=self._closed,
+            label=self._label,
+            offset=self._offset,
+        )
+        return r.count()
+
     def agg(self, func) -> DataFrame:
+        if isinstance(func, dict):
+            # 每列指定聚合函数, 输出列 = dict 键 (按原列序)
+            out: Dict[str, list] = {}
+            result_index: Optional[list] = None
+            for c in self._df._columns:
+                if c == self._on_column or c not in func:
+                    continue
+                s = (
+                    Series(
+                        self._df._get_column_as_series(c).to_list(),
+                        index=self._index,
+                    )
+                    if self._on_column is not None
+                    else self._df._get_column_as_series(c)
+                )
+                r = s.resample(
+                    self._rule,
+                    origin=self._origin,
+                    closed=self._closed,
+                    label=self._label,
+                    offset=self._offset,
+                )
+                result = getattr(r, str(func[c]))()
+                out[c] = result.to_list()
+                if result_index is None and result._index is not None:
+                    result_index = list(result._index)
+            if result_index is None:
+                result_index = list(self._index)
+            return DataFrame(out, index=result_index)
         return self._collect("agg", func)
 
     def __getitem__(self, key):

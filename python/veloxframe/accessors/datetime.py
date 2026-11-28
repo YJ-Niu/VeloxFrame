@@ -95,14 +95,12 @@ class DatetimeAccessor:
         """返回时间部分。"""
         return self._apply_dt(lambda x: x.time())
 
-    @property
     def day_name(self) -> Series:
-        """返回星期名称。"""
+        """返回星期名称 (pandas 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%A"))
 
-    @property
     def month_name(self) -> Series:
-        """返回月份名称。"""
+        """返回月份名称 (pandas 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%B"))
 
     def strftime(self, fmt: str) -> Series:
@@ -210,14 +208,25 @@ class DatetimeAccessor:
         return self._apply_dt(lambda x: self._ceil_one(x, freq))
 
     def round(self, freq: Optional[str] = None) -> Series:
-        """四舍五入到 freq 边界 (freq 缺省用序列单位)。"""
+        """四舍五入到 freq 边界 (freq 缺省用序列单位；平局银行家舍入，对齐 pandas)。"""
         if freq is None:
             freq = self._infer_unit(self._get_dt_values())
+
+        from datetime import datetime as _dt, timedelta as _td
+
+        delta = self._freq_delta(freq)
+        epoch = _dt(1970, 1, 1)
 
         def f(x):
             fl = self._floor_one(x, freq)
             cl = self._ceil_one(x, freq)
-            return fl if (x - fl) <= (cl - x) else cl
+            if cl == fl:
+                return fl
+            # 恰在中间点 → 银行家舍入：floor 周期序号偶 → floor，奇 → ceil
+            if (x - fl).total_seconds() * 2 == (cl - fl).total_seconds():
+                n = int((fl - epoch).total_seconds() // delta.total_seconds())
+                return fl if n % 2 == 0 else cl
+            return fl if (x - fl) < (cl - x) else cl
 
         return self._apply_dt(f)
 
@@ -388,11 +397,54 @@ class DatetimeAccessor:
             index=self._s._index,
         )
 
+    @staticmethod
+    def _truncate_to_period(x, freq):
+        """截断到 freq 周期起点 (to_period / as_unit 共用)。"""
+        from datetime import timedelta
+
+        if freq in ("D", "d"):
+            return x.replace(hour=0, minute=0, second=0, microsecond=0)
+        if freq in ("H", "h"):
+            return x.replace(minute=0, second=0, microsecond=0)
+        if freq in ("T", "min", "Min", "m"):
+            return x.replace(second=0, microsecond=0)
+        if freq in ("S", "s"):
+            return x.replace(microsecond=0)
+        if freq in ("ms",):
+            return x.replace(microsecond=(x.microsecond // 1000) * 1000)
+        if freq[:1] in ("W", "w"):
+            days_since_sunday = (x.weekday() + 1) % 7
+            return (x - timedelta(days=days_since_sunday)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+        if freq in ("M", "ME"):
+            return x.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if freq in ("Y", "YE"):
+            return x.replace(
+                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+        # us/ns 及以下精度无需截断
+        return x
+
     def to_period(self, freq: str = "D") -> Series:
-        """转换为 Period 对象 Series。"""
+        """转换为 Period 对象 Series (截断到周期起点, 对齐 pandas)。"""
         from .._scalars import Period
 
-        return self._apply_dt(lambda x: Period(x, freq))
+        return self._apply_dt(
+            lambda x: Period(self._truncate_to_period(x, freq), freq)
+        )
+
+    def as_unit(self, unit: str) -> Series:
+        """转换到指定精度的 datetime Series (pandas 3.x 语义, 截断到单位)。"""
+        unit_map = {"s": "s", "ms": "ms", "us": "us", "ns": "ns"}
+        if unit not in unit_map:
+            raise ValueError("Supported units are 's', 'ms', 'us', 'ns'")
+        return self._apply_dt(lambda x: self._truncate_to_period(x, unit_map[unit]))
+
+    @property
+    def timetz(self) -> Series:
+        """返回时间部分 (pandas 3.x: 带时区值附 tzinfo; 我方 naive 语义等价 time)。"""
+        return self.time
 
     def to_pydatetime(self) -> list:
         """转换为 Python datetime 对象列表 (对齐 pandas 返回对象数组)。"""

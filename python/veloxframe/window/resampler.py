@@ -431,7 +431,7 @@ class Resampler:
                 "m": 60.0,
                 "s": 1.0,
             }
-            if self._freq_unit not in freq_map:
+            if aggfunc == "std" or self._freq_unit not in freq_map:
                 raise ValueError(f"unsupported freq for Rust: {self._freq_unit}")
             freq_seconds = freq_map[self._freq_unit] * self._freq_num
             # 子天 Tick：锚点网格（pandas 默认 origin="start_day" 为首日午夜），
@@ -545,7 +545,9 @@ class Resampler:
                 if len(nums) < 2:
                     return None
                 m = sum(nums) / len(nums)
-                return (sum((x - m) ** 2 for x in nums) / len(nums)) ** 0.5
+                return (
+                    sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
+                ) ** 0.5
             if aggfunc == "first":
                 return nums[0]
             if aggfunc == "last":
@@ -606,7 +608,26 @@ class Resampler:
     def last(self) -> _PySeries:
         return self._aggregate("last")
 
-    def agg(self, func: str) -> _PySeries:
+    def agg(self, func) -> _PySeries:
+        from ..dataframe import DataFrame as _DF
+
+        if isinstance(func, (list, tuple)):
+            # pandas 语义: list 结果 → 每函数一列的 DataFrame
+            data = {}
+            idx = None
+            for f in func:
+                if callable(f):
+                    name = getattr(f, "__name__", "lambda")
+                    r = self.apply(f)
+                else:
+                    name = str(f)
+                    r = self._aggregate(f)
+                data[name] = list(r.values)
+                if idx is None:
+                    idx = list(r.index)
+            return _DF(data, index=idx)
+        if callable(func):
+            return self.apply(func)
         return self._aggregate(func)
 
     def ohlc(self) -> "DataFrame":
@@ -661,22 +682,32 @@ class Resampler:
             buckets[key].append(self._values[i])
         return buckets, bucket_order
 
-    def _apply_bucket(self, fn) -> _PySeries:
-        """对每个桶的非空值列表应用函数, 返回 Series (空结果桶剔除)。"""
+    def _apply_bucket(self, fn, empty_default=None) -> _PySeries:
+        """对每个桶的非空值列表应用函数, 返回 Series。
+
+        pandas 语义：结果为 None 的桶保留 (NaN)，空桶填 empty_default，
+        墙钟/tick 频率补齐完整桶区间。
+        """
         buckets, bucket_order = self._bucketed()
         pairs = []
         for k in bucket_order:
             vals = [v for v in buckets[k] if v is not None]
             if not vals:
+                pairs.append((k, empty_default))
                 continue
             try:
                 r = fn(vals)
             except Exception:
                 r = None
-            if r is not None:
-                pairs.append((k, r))
+            pairs.append((k, r))
         if not pairs:
             raise ValueError("没有非空桶")
+        if self._is_wallclock or self._is_tick:
+            agg_map = dict(pairs)
+            filled = _bucket_range(
+                bucket_order[0], bucket_order[-1], self._freq_unit, self._freq_num
+            )
+            pairs = [(k, agg_map.get(k, empty_default)) for k in filled]
         result = Series(
             [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
         )
@@ -686,8 +717,39 @@ class Resampler:
         return result
 
     def apply(self, func) -> _PySeries:
-        """对每个桶的非空值列表应用函数。"""
-        return self._apply_bucket(func)
+        """对每个桶应用函数 (pandas 语义: 传入桶内完整组 Series, 含缺失值)。"""
+        buckets: dict = {}
+        order: list = []
+        for i, dt in enumerate(self._index):
+            k = self._bucket_key(dt)
+            if k not in buckets:
+                buckets[k] = []
+                order.append(k)
+            buckets[k].append(i)
+        pairs = []
+        for k in order:
+            idxs = buckets[k]
+            group = Series(
+                [self._values[i] for i in idxs],
+                index=[self._index[i] for i in idxs],
+                name=self._s.name,
+            )
+            pairs.append((k, func(group)))
+        if not pairs:
+            raise ValueError("没有非空桶")
+        if self._is_wallclock or self._is_tick:
+            agg_map = dict(pairs)
+            filled = _bucket_range(
+                order[0], order[-1], self._freq_unit, self._freq_num
+            )
+            pairs = [(k, agg_map.get(k)) for k in filled]
+        result = Series(
+            [p[1] for p in pairs], name=self._s.name, index=[p[0] for p in pairs]
+        )
+        result._freq = (
+            f"{self._freq_num}{self._freq_unit}" if self._freq_num > 1 else self._freq_unit
+        )
+        return result
 
     def prod(self) -> _PySeries:
         def f(nums):
@@ -699,7 +761,7 @@ class Resampler:
         return self._apply_bucket(f)
 
     def nunique(self) -> _PySeries:
-        return self._apply_bucket(lambda nums: len(set(nums)))
+        return self._apply_bucket(lambda nums: len(set(nums)), empty_default=0)
 
     def size(self) -> _PySeries:
         """每个桶的观测数 (含缺失值, 与 pandas 一致)。"""
@@ -734,7 +796,7 @@ class Resampler:
             if len(nums) < 2:
                 return None
             m = sum(nums) / len(nums)
-            return sum((x - m) ** 2 for x in nums) / len(nums)
+            return sum((x - m) ** 2 for x in nums) / (len(nums) - 1)
 
         return self._apply_bucket(f)
 
@@ -873,10 +935,13 @@ class Resampler:
                 buckets[k].append(i)
             bucket_val = {}
             for k in order:
-                vals = [
-                    self._values[i] for i in buckets[k] if self._values[i] is not None
-                ]
-                bucket_val[k] = func(vals, *args, **kwargs)
+                idxs = buckets[k]
+                group = Series(
+                    [self._values[i] for i in idxs],
+                    index=[self._index[i] for i in idxs],
+                    name=self._s.name,
+                )
+                bucket_val[k] = func(group, *args, **kwargs)
         else:
             agg = self._aggregate(func)
             bucket_val = {idx: v for idx, v in zip(agg.index, agg.values)}

@@ -73,6 +73,12 @@ class StringAccessor:
             v is None or isinstance(v, bool) for v in values
         ):
             return Series(values, name=name or self._s.name, index=self._s._index)
+        # 整数结果 (count/find 等) 保持 int 类型 (pandas: int64/float64)
+        if values and all(
+            v is None or (isinstance(v, int) and not isinstance(v, bool))
+            for v in values
+        ):
+            return Series(values, name=name or self._s.name, index=self._s._index)
         return Series(
             values, name=name or self._s.name, index=self._s._index, dtype="str"
         )
@@ -175,13 +181,17 @@ class StringAccessor:
         return self._wrap([len(v) if v is not None else None for v in self._s.values])
 
     def contains(self, pat, case: bool = True, na=None) -> _PySeries:
+        # NA 位置默认 False (pandas 3.x)，na 参数显式指定时覆盖
+        def _na():
+            return False if na is None else na
+
         # case=True 时尝试调用 Rust 层加速
         if case:
             try:
                 mask = self._s._inner.str_contains(pat)
                 # Rust 层 None 视为 false，Python 层 None 返回 na
                 out = [
-                    na if v is None else mask[i] for i, v in enumerate(self._s.values)
+                    _na() if v is None else mask[i] for i, v in enumerate(self._s.values)
                 ]
                 return self._wrap(out)
             except Exception:
@@ -191,7 +201,7 @@ class StringAccessor:
 
         def _contains_one(v):
             if v is None:
-                return na
+                return _na()
             target = str(v) if case else str(v).lower()
             return needle in target
 
@@ -200,28 +210,61 @@ class StringAccessor:
 
     def startswith(self, pat) -> _PySeries:
         return self._wrap(
-            [str(v).startswith(pat) if v is not None else None for v in self._s.values]
+            [str(v).startswith(pat) if v is not None else False for v in self._s.values]
         )
 
     def endswith(self, pat) -> _PySeries:
         return self._wrap(
-            [str(v).endswith(pat) if v is not None else None for v in self._s.values]
+            [str(v).endswith(pat) if v is not None else False for v in self._s.values]
         )
 
-    def replace(self, pat, repl) -> _PySeries:
+    def replace(self, pat, repl, n=-1, case=None, flags=0, regex=False) -> _PySeries:
+        import re
+
         from ..series import Series
 
-        try:
-            new_inner = self._s._inner.str_replace(pat, repl)
-            return Series(new_inner, name=self._s.name, index=self._s._index)
-        except Exception:
-            pass
-        return self._wrap(
-            [
-                str(v).replace(pat, repl) if v is not None else None
-                for v in self._s.values
-            ]
-        )
+        # Rust 快路径：仅字面量、全量、大小写敏感
+        if not regex and case is None and n == -1 and not flags:
+            try:
+                new_inner = self._s._inner.str_replace(pat, repl)
+                return Series(new_inner, name=self._s.name, index=self._s._index)
+            except Exception:
+                pass
+
+        zero = n is not None and n == 0
+        count = 0 if (n is None or n < 0) else n
+        if regex:
+            # pandas 语义: regex 路径默认大小写不敏感
+            f = re.IGNORECASE | (flags or 0)
+
+            def _rep(v):
+                if v is None:
+                    return None
+                if zero:
+                    return v
+                return re.sub(pat, repl, str(v), count=count, flags=f)
+        elif case is False:
+            # 字面量 + 大小写不敏感 → 转义后走 regex
+            f = re.IGNORECASE | (flags or 0)
+
+            def _rep(v):
+                if v is None:
+                    return None
+                if zero:
+                    return v
+                return re.sub(re.escape(pat), repl, str(v), count=count, flags=f)
+        else:
+
+            def _rep(v):
+                if v is None:
+                    return None
+                if zero:
+                    return v
+                if count:
+                    return str(v).replace(pat, repl, count)
+                return str(v).replace(pat, repl)
+
+        return self._wrap([_rep(v) for v in self._s.values])
 
     def split(self, pat: str = None, n: int = -1, expand: bool = False):
         """字符串分割。
@@ -246,8 +289,15 @@ class StringAccessor:
             [str(v)[s] if v is not None else None for v in self._s.values]
         )
 
-    def cat(self, sep: str = "") -> str:
-        return sep.join(str(v) for v in self._s.values if v is not None)
+    def cat(self, sep: str = "", na_rep=None) -> str:
+        parts = []
+        for v in self._s.values:
+            if v is None:
+                if na_rep is not None:
+                    parts.append(str(na_rep))
+            else:
+                parts.append(str(v))
+        return sep.join(parts)
 
     def find(self, sub, start=0, end=None) -> _PySeries:
         # 使用列表推导式替代显式 for 循环
@@ -320,20 +370,26 @@ class StringAccessor:
     def extract(self, pat, flags=0, expand=True):
         import re
 
-        def _extract_one(v):
-            if v is None:
-                return None
-            m = re.search(pat, str(v), flags)
-            if not m:
-                return None
-            if expand and m.groups():
-                groups = list(m.groups())
-                return groups[0] if len(groups) == 1 else groups
-            return m.group(0)
+        from ..dataframe import DataFrame
+        from ..series import Series
 
-        # 使用列表推导式替代显式 for 循环
-        results = [_extract_one(v) for v in self._s.values]
-        return results
+        rx = re.compile(pat, flags)
+        ngroups = rx.groups
+        if ngroups == 0:
+            raise ValueError("pattern contains no capture groups")
+        # 列名: 命名单组用组名, 否则 0 起序号
+        names = rx.groupindex
+        cols = []
+        for i in range(1, ngroups + 1):
+            name = next((k for k, v in names.items() if v == i), None)
+            cols.append(name if name is not None else i - 1)
+        rows = []
+        for v in self._s.values:
+            m = rx.search(str(v)) if v is not None else None
+            rows.append(list(m.groups()) if m else [None] * ngroups)
+        # pandas 3.1.1: expand 参数不再改变返回形态, 恒为 DataFrame
+        data = {c: [rows[i][j] for i in range(len(rows))] for j, c in enumerate(cols)}
+        return DataFrame(data, index=self._s._index)
 
     def extractall(self, pat, flags=0):
         import re
@@ -373,22 +429,22 @@ class StringAccessor:
 
     def isalnum(self) -> _PySeries:
         return self._wrap(
-            [str(v).isalnum() if v is not None else None for v in self._s.values]
+            [str(v).isalnum() if v is not None else False for v in self._s.values]
         )
 
     def isalpha(self) -> _PySeries:
         return self._wrap(
-            [str(v).isalpha() if v is not None else None for v in self._s.values]
+            [str(v).isalpha() if v is not None else False for v in self._s.values]
         )
 
     def isdigit(self) -> _PySeries:
         return self._wrap(
-            [str(v).isdigit() if v is not None else None for v in self._s.values]
+            [str(v).isdigit() if v is not None else False for v in self._s.values]
         )
 
     def isspace(self) -> _PySeries:
         return self._wrap(
-            [str(v).isspace() if v is not None else None for v in self._s.values]
+            [str(v).isspace() if v is not None else False for v in self._s.values]
         )
 
     def islower(self) -> _PySeries:
@@ -552,9 +608,13 @@ class StringAccessor:
         """返回 one-hot 编码的 DataFrame。"""
         from ..dataframe import DataFrame
 
-        # 收集所有唯一值（使用集合推导式替代嵌套 for 循环）
+        # 收集所有唯一值（使用集合推导式替代嵌套 for 循环；空串不成列，对齐 pandas）
         all_values = {
-            part for v in self._s.values if v is not None for part in str(v).split(sep)
+            part
+            for v in self._s.values
+            if v is not None
+            for part in str(v).split(sep)
+            if part
         }
         cols = sorted(all_values)
 

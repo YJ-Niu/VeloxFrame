@@ -800,6 +800,41 @@ veloxframe/
 
 回归：722 项对齐测试（含 17 项新增 apply/dt/str 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
 
+### 7.24 Resampler 统计/apply/agg 补齐 + dt.round 平局 + str 计数与 NA 语义（2026-11-28 第十七轮）
+
+| 任务                              | 状态 | 说明                                                                 |
+| --------------------------------- | ---- | -------------------------------------------------------------------- |
+| resample std/var 样本 ddof        | ✓    | `_agg_bucket.std` 与 `var` 由总体（ddof=0）改样本（ddof=1）对齐 pandas；`std` 强制走 Python 回退（Rust resample 无 std 分支，tick 频率下原恒 None） |
+| _apply_bucket 保留 None 桶        | ✓    | 结果为 None 的桶不再剔除（pandas 保留为 NaN：sem 单值桶 → NaN）；空桶填 `empty_default`（nunique → 0）；墙钟/tick 频率补齐完整桶区间 |
+| resample.apply Series 传参        | ✓    | pandas 语义：func 收到桶内**完整组 Series**（含缺失行 + 原始时间索引），原实现传去 NA 裸 list 导致 `x.sum()` 类调用全崩（`没有非空桶`） |
+| resample.transform callable       | ✓    | 同上：callable 路径改传完整组 Series（字符串名走 _aggregate 不变） |
+| resample.agg list/callable        | ✓    | `agg(["sum","min"])` → 每函数一列 DataFrame；`agg(callable)` → apply 语义 Series（原 list/dict 报 `unsupported aggfunc`） |
+| _DataFrameResampler 补齐          | ✓    | 新增 `size`（每桶行数含缺失，返回 Series）/ `nunique` / `var` / `sem` / `quantile(q)`；`agg(dict)` 每列指定聚合函数（输出列=键，按原列序） |
+| dt.round 平局银行家舍入           | ✓    | 恰在 freq 中点时按 floor 周期序号舍入（偶 → floor，奇 → ceil），与 pandas D/h/min 三组平局实测一致；原实现平局恒取 floor |
+| day_name/month_name 方法化        | ✓    | pandas 3.1.1 中为**方法**（`s.dt.day_name()`）；由属性改方法，同步更新库内唯一测试引用 |
+| to_period 截断 + Period 表示      | ✓    | to_period 按 freq 截断到周期起点（D→午夜/h→整点/M→月初/Y→年初/W→周日起）；`Period.__repr__` 对齐 `Period('value', 'freq')` 格式；`__str__` 按 freq 格式化（D→`YYYY-MM-DD`、M→`YYYY-MM`、Y→年份等） |
+| str.count/find 整数 dtype         | ✓    | `_wrap` 新增全 int 路径不再强制 `dtype="str"`（原实现把 `2`/`-1` 字符串化为 `'2'`/`'-1'`） |
+| str 布尔方法 NA → False           | ✓    | startswith/endswith/contains/isdigit/isalpha/isalnum/isspace 对缺失元素返回 False（pandas 3.x 语义，原为 None）；contains 保留 `na` 参数显式覆盖 |
+| str.cat na_rep                    | ✓    | 新增 `na_rep` 参数（None → 跳过缺失，指定时以该值代替，对齐 pandas） |
+| 已知偏差：dt 方法返回 str         | ☐    | floor/ceil/round/normalize/date 的 Series 元素被构造器字符串化（如 `'2026-01-01'`，pandas 为 datetime64）——值正确、类型受限（Rust 核心 dtype 体系无 datetime 存储，端到端需 Rust 层改动） |
+| 已知偏差：quantile(list)          | ☐    | pandas 返回 (bucket, q) MultiIndex Series，我方 quantile 仅支持标量 q（list 路径结果不正确） |
+
+回归：744 项对齐测试（含 22 项新增 Resampler/dt/str 类）+ 93 项基线测试全部通过（test_resampler_stats 的 apply 长度断言由 5 改 6，对齐 pandas 完整组语义，已实证）；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
+### 7.25 str.replace/extract/get_dummies + dt.as_unit/timetz + int 列名 getitem（2026-11-28 第十八轮）
+
+| 任务                              | 状态 | 说明                                                                 |
+| --------------------------------- | ---- | -------------------------------------------------------------------- |
+| str.replace 完整参数              | ✓    | 补 `n`/`case`/`flags`/`regex` 参数（原签名仅 pat/repl，传参即 TypeError）：`n=0` → 零替换、`n<0`/None → 全量；regex 路径默认大小写不敏感（pandas 语义）；`case=False` 字面量走转义 regex；Rust 快路径仅保留字面量+全量+敏感场景 |
+| str.extract DataFrame 形态        | ✓    | 原返回裸 list；改恒返回 DataFrame（pandas 3.1.1 中 `expand` 参数不再改变形态，恒 DataFrame）；列名=命名单组用组名/否则 0 起序号；无捕获组报 `ValueError: pattern contains no capture groups`（文案对齐） |
+| str.get_dummies 空串/NA           | ✓    | 空串 part 不成列（`"  pad  ".split(" ")` 产生 `''` 被过滤）；NA 行全 0 且不产生列（对齐 pandas） |
+| dt.as_unit                        | ✓    | pandas 3.x 新增：仅支持 `s/ms/us/ns`（其他单位报 `ValueError: Supported units are 's', 'ms', 'us', 'ns'`，连大写 'S' 都拒绝）；按单位截断（ms 补微秒截断分支）；存储为 str（值对齐、dtype 受限，见 7.24 已知偏差） |
+| dt.timetz                         | ✓    | pandas 3.x 新增：naive 序列等价 `.time`（tz-aware 附 tzinfo 的形态受存储限制，naive 语义已对齐） |
+| DataFrame int 列名 getitem        | ✓    | 列名内部按 str 存储而 `.columns` 显示 int：`df[0]`/`df[[0,1]]` 补 `str(key)` 匹配 → 命中列名走列路径（单列 Series / 多列 DataFrame），未命中保持行 dict 惯用法（既有测试不受影响） |
+| 已知偏差：as_unit/floor repr      | ☐    | str 存储下午夜时间字符串化为 `'2026-01-01'`（丢零时间部分），pandas 为 `datetime64` 显示 `'2026-01-01T00:00:00'`——值语义一致，仅 repr/类型差异（同 7.24 架构限制） |
+
+回归：758 项对齐测试（含 14 项新增 str/dt/getitem 类）+ 93 项基线测试全部通过；behavior_probe 维持 132/133（DF.explode 为既有失败，与本批无关）。
+
 ---
 
 ## 统计汇总
@@ -812,8 +847,8 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~8       | ~2       | 80%     |
-| pandas 3.1.1 对齐        | ~115     | ~8       | 94%     |
-| **总计**                 | **~317** | **~28**  | **92%** |
+| pandas 3.1.1 对齐        | ~134     | ~9       | 94%     |
+| **总计**                 | **~336** | **~29**  | **92%** |
 
 ---
 
