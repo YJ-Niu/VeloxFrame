@@ -47,6 +47,30 @@ def _bucket_range(first, last, unit, num=1):
     return keys
 
 
+def _step_bucket(key, unit, num=1):
+    """将 key 推进一个周期 (binner 尾边界用)。"""
+    import calendar
+
+    if unit == "D":
+        return key + timedelta(days=num)
+    if unit[:1] in ("W", "w"):
+        return key + timedelta(days=7 * num)
+    if unit == "ME":
+        y, m = key.year, key.month + num
+        while m > 12:
+            y, m = y + 1, m - 12
+        return key.replace(year=y, month=m, day=calendar.monthrange(y, m)[1])
+    if unit == "YE":
+        return key.replace(year=key.year + num)
+    if unit in ("H", "h"):
+        return key + timedelta(hours=num)
+    if unit in ("T", "min", "Min", "m"):
+        return key + timedelta(minutes=num)
+    if unit in ("S", "s"):
+        return key + timedelta(seconds=num)
+    return None
+
+
 class Resampler:
     """时间序列重采样 (v1.0.0)。
 
@@ -828,75 +852,146 @@ class Resampler:
         """填充缺失值 (逐位置)。"""
         return self._s.fillna(value)
 
-    def ffill(self):
-        """桶内前向填充。"""
-        buckets, bucket_order = self._bucketed()
-        out = list(self._values)
-        for k in bucket_order:
-            last = None
-            for i, dt in enumerate(self._index):
-                if self._bucket_key(dt) != k:
-                    continue
-                v = out[i]
-                if v is not None:
-                    last = v
-                elif last is not None:
-                    out[i] = last
-        return Series(out, name=self._s.name, index=list(self._index))
+    def ffill(self, limit: int | None = None) -> _PySeries:
+        """网格前向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之前最后一个观测 (pandas 3.x 语义)。"""
+        return self._grid_fill(limit, forward=True)
 
-    def bfill(self):
-        """桶内后向填充。"""
-        buckets, bucket_order = self._bucketed()
-        out = list(self._values)
-        for k in bucket_order:
-            nxt = None
-            for i in reversed([i for i, dt in enumerate(self._index) if self._bucket_key(dt) == k]):
-                v = out[i]
-                if v is not None:
-                    nxt = v
-                elif nxt is not None:
-                    out[i] = nxt
-        return Series(out, name=self._s.name, index=list(self._index))
+    def bfill(self, limit: int | None = None) -> _PySeries:
+        """网格后向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之后第一个观测 (pandas 3.x 语义)。"""
+        return self._grid_fill(limit, forward=False)
 
-    def pad(self):
+    def _grid_fill(self, limit, forward=True) -> _PySeries:
+        import bisect
+
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be greater than 0")
+        if not self._index:
+            return Series([], name=self._s.name)
+        first_key = self._bucket_key(self._index[0])
+        last_key = self._bucket_key(self._index[-1])
+        labels = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+        label_pos = {k: i for i, k in enumerate(labels)}
+        order = sorted(range(len(self._index)), key=lambda i: self._index[i])
+        ts = [self._index[i] for i in order]
+        out = []
+        for gi, lab in enumerate(labels):
+            j = bisect.bisect_left(ts, lab)
+            if j < len(ts) and ts[j] == lab:
+                # 桶起点精确行 (含缺失值)
+                out.append(self._values[order[j]])
+            elif forward:
+                src = j - 1  # 之前最后一个观测
+                if src >= 0:
+                    dist = gi - label_pos[self._bucket_key(ts[src])]
+                    out.append(
+                        self._values[order[src]]
+                        if (limit is None or dist <= limit)
+                        else None
+                    )
+                else:
+                    out.append(None)
+            else:
+                src = j  # 之后第一个观测
+                if src < len(ts):
+                    dist = label_pos[self._bucket_key(ts[src])] - gi
+                    out.append(
+                        self._values[order[src]]
+                        if (limit is None or dist <= limit)
+                        else None
+                    )
+                else:
+                    out.append(None)
+        return Series(out, name=self._s.name, index=labels)
+
+    def pad(self, limit: int | None = None):
         """ffill 别名 (pandas)。"""
-        return self.ffill()
+        return self.ffill(limit)
 
-    def interpolate(self, method: str = "linear", **kwargs):
-        """桶内线性插值。"""
+    def interpolate(self, method: str = "linear", **kwargs) -> _PySeries:
+        """asfreq + 回插非网格原始行 + 按位置线性插值 (尾端外推, 首端不填) + 取回网格行 (pandas 3.x 语义)。"""
         if method != "linear":
             raise ValueError(f"unsupported method: {method}")
-        buckets, bucket_order = self._bucketed()
-        out = list(self._values)
-        for k in bucket_order:
-            idxs = [i for i, dt in enumerate(self._index) if self._bucket_key(dt) == k]
-            for j in range(len(idxs)):
-                i = idxs[j]
-                if out[i] is not None:
-                    continue
-                # 找左右最近已知值
-                left = right = None
-                for j2 in range(j - 1, -1, -1):
-                    if out[idxs[j2]] is not None:
-                        left = (j2, out[idxs[j2]])
-                        break
-                for j2 in range(j + 1, len(idxs)):
-                    if out[idxs[j2]] is not None:
-                        right = (j2, out[idxs[j2]])
-                        break
-                if left is not None and right is not None:
-                    span = right[0] - left[0]
-                    frac = (j - left[0]) / span
-                    out[i] = left[1] + (right[1] - left[1]) * frac
-                elif left is not None:
-                    out[i] = left[1]
-                elif right is not None:
-                    out[i] = right[1]
-        return Series(out, name=self._s.name, index=list(self._index))
+        if not self._index:
+            return Series([], name=self._s.name)
+        import bisect
 
-    def asfreq(self) -> _PySeries:
-        """转换到指定频率 (每桶取首个非空值, 等价 first)。"""
-        return self.first()
+        first_key = self._bucket_key(self._index[0])
+        last_key = self._bucket_key(self._index[-1])
+        labels = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+        # 网格行：每个桶起点的精确行 (含缺失值)
+        order = sorted(range(len(self._index)), key=lambda i: self._index[i])
+        ts = [self._index[i] for i in order]
+        grid_rows = set()
+        entries = []  # (time, is_grid, slot)
+        vals = []
+        for lab in labels:
+            entries.append((lab, True, len(vals)))
+            j = bisect.bisect_left(ts, lab)
+            if j < len(ts) and ts[j] == lab:
+                grid_rows.add(order[j])
+                vals.append(self._values[order[j]])
+            else:
+                vals.append(None)
+        for i in range(len(self._index)):
+            if i in grid_rows:
+                continue  # 桶起点精确行已在网格上
+            entries.append((self._index[i], False, len(vals)))
+            vals.append(self._values[i])
+        entries.sort(key=lambda e: e[0])
+        # 按时间排序后的位置做线性插值 (limit_direction="forward"：首端不填, 尾端外推)
+        svals = [vals[e[2]] for e in entries]
+        valid = [j for j, v in enumerate(svals) if v is not None]
+        if len(valid) >= 2:
+            for i in range(len(svals)):
+                if svals[i] is not None:
+                    continue
+                left = max((j for j in valid if j < i), default=None)
+                right = min((j for j in valid if j > i), default=None)
+                if left is not None and right is not None:
+                    svals[i] = svals[left] + (
+                        svals[right] - svals[left]
+                    ) * (i - left) / (right - left)
+                elif left is not None:
+                    prev = [j for j in valid if j < left]
+                    if prev:
+                        j0 = prev[-1]
+                        svals[i] = svals[left] + (
+                            svals[left] - svals[j0]
+                        ) * (i - left) / (left - j0)
+                    else:
+                        svals[i] = svals[left]
+                # left 为 None → 首端缺失, 不填
+        elif len(valid) == 1:
+            v0 = valid[0]
+            for i in range(len(svals)):
+                if svals[i] is None and i > v0:
+                    svals[i] = svals[v0]
+        return Series(
+            [v for v, e in zip(svals, entries) if e[1]],
+            name=self._s.name,
+            index=labels,
+        )
+
+    def asfreq(self, fill_value=None) -> _PySeries:
+        """转换到指定频率：网格 = 完整桶区间，桶起点取精确行值 (含缺失值)，
+        空桶为 None 或 fill_value (pandas 3.x 语义, 等价 reindex)。"""
+        import bisect
+
+        if not self._index:
+            return Series([], name=self._s.name)
+        first_key = self._bucket_key(self._index[0])
+        last_key = self._bucket_key(self._index[-1])
+        labels = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+        order = sorted(range(len(self._index)), key=lambda i: self._index[i])
+        ts = [self._index[i] for i in order]
+        out = []
+        for lab in labels:
+            j = bisect.bisect_left(ts, lab)
+            if j < len(ts) and ts[j] == lab:
+                out.append(self._values[order[j]])
+            else:
+                out.append(None if fill_value is None else fill_value)
+        return Series(out, name=self._s.name, index=labels)
 
     def pipe(self, func, *args, **kwargs):
         """将 Resampler 对象传递给函数（对齐 pandas）。"""
@@ -971,6 +1066,60 @@ class Resampler:
                     best_d, best_c = d, c
             out.append(self._values[order[best_c]])
         return Series(out, name=self._s.name, index=labels)
+
+    # ---- pandas 3.x Resampler 表面属性 (第 19 轮) ----
+
+    @property
+    def ax(self):
+        """原始时间索引 (pandas Resampler.ax)。"""
+        from ..indexes.base import DatetimeIndex
+
+        return DatetimeIndex(list(self._index))
+
+    @property
+    def ndim(self) -> int:
+        """pandas Resampler.ndim (Series 恒为 1)。"""
+        return 1
+
+    @property
+    def binner(self) -> list:
+        """完整桶区间 (含尾部边界, pandas Resampler.binner)。"""
+        if not self._index:
+            return []
+        first_key = self._bucket_key(self._index[0])
+        last_key = self._bucket_key(self._index[-1])
+        full = _bucket_range(first_key, last_key, self._freq_unit, self._freq_num)
+        if full:
+            nxt = _step_bucket(full[-1], self._freq_unit, self._freq_num)
+            if nxt is not None:
+                full = full + [nxt]
+        return full
+
+    @property
+    def ngroups(self) -> int:
+        """桶数 (pandas Resampler.ngroups = 完整桶区间)。"""
+        return max(len(self.binner) - 1, 0)
+
+    @property
+    def groups(self) -> dict:
+        """{桶: 累计末行位置 (1-based, 空桶前向填充)} (pandas Resampler.groups)。"""
+        full = self.binner[:-1] if len(self.binner) > 1 else []
+        out: dict = {}
+        last = 0
+        for k in full:
+            idxs = [i for i, dt in enumerate(self._index) if self._bucket_key(dt) == k]
+            if idxs:
+                last = max(idxs) + 1
+            out[k] = last
+        return out
+
+    @property
+    def indices(self) -> dict:
+        """{桶: [原始行位置]}, 仅非空桶 (pandas Resampler.indices)。"""
+        out: dict = {}
+        for i, dt in enumerate(self._index):
+            out.setdefault(self._bucket_key(dt), []).append(i)
+        return out
 
 
 def __getattr__(name: str):

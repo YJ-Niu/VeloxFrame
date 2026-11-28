@@ -663,6 +663,53 @@ class SeriesGroupBy:
         """返回 {分组键: [位置索引]} 字典。"""
         return {k: [i for i, _ in v] for k, v in self._groups.items()}
 
+    @property
+    def ngroups(self) -> int:
+        """组数 (pandas 3.x)。"""
+        return len(self._groups)
+
+    @property
+    def ndim(self) -> int:
+        """pandas 3.x: SeriesGroupBy 恒为 1。"""
+        return 1
+
+    @property
+    def dtype(self) -> Series:
+        """每组 dtype (pandas 3.x 返回按组 Series)。"""
+        d = self._s.dtype
+        return Series({k: d for k in self._sorted_keys(list(self._groups))})
+
+    @staticmethod
+    def _monotonic(vals, increasing: bool) -> bool:
+        nums = []
+        for v in vals:
+            if v is None:
+                return False
+            nums.append(v)
+        if increasing:
+            return all(a <= b for a, b in zip(nums, nums[1:]))
+        return all(a >= b for a, b in zip(nums, nums[1:]))
+
+    @property
+    def is_monotonic_increasing(self) -> Series:
+        """每组单调递增 (pandas 3.x 返回按组 bool Series)。"""
+        return Series(
+            {
+                k: self._monotonic([v for _, v in self._groups[k]], True)
+                for k in self._sorted_keys(list(self._groups))
+            }
+        )
+
+    @property
+    def is_monotonic_decreasing(self) -> Series:
+        """每组单调递减 (pandas 3.x 返回按组 bool Series)。"""
+        return Series(
+            {
+                k: self._monotonic([v for _, v in self._groups[k]], False)
+                for k in self._sorted_keys(list(self._groups))
+            }
+        )
+
     def rank(self, method: str = "average", ascending: bool = True) -> Series:
         """分组内排名。
 

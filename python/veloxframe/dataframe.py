@@ -11410,3 +11410,175 @@ class _DataFrameResampler:
         return _DataFrameResampler(
             self._df[cols], self._rule, list(self._index), on_column=self._on_column
         )
+
+    # ---- pandas 3.x Resampler 表面补齐 (第 19 轮) ----
+
+    @property
+    def ndim(self) -> int:
+        """pandas Resampler.ndim (DataFrame 恒为 2)。"""
+        return 2
+
+    def _sres(self, c):
+        """单列 Resampler (索引级属性不依赖列值)。"""
+        s = (
+            Series(
+                self._df._get_column_as_series(c).to_list(),
+                index=list(self._index),
+            )
+            if self._on_column is not None
+            else self._df._get_column_as_series(c)
+        )
+        return s.resample(
+            self._rule,
+            origin=self._origin,
+            closed=self._closed,
+            label=self._label,
+            offset=self._offset,
+        )
+
+    @property
+    def ax(self):
+        """原始时间索引 (pandas Resampler.ax)。"""
+        from .indexes.base import DatetimeIndex
+
+        return DatetimeIndex(list(self._index))
+
+    @property
+    def binner(self):
+        """完整桶区间 (含尾部边界, pandas Resampler.binner)。"""
+        return self._sres(self._df._columns[0]).binner
+
+    @property
+    def ngroups(self) -> int:
+        """桶数 (pandas Resampler.ngroups)。"""
+        return self._sres(self._df._columns[0]).ngroups
+
+    @property
+    def groups(self) -> dict:
+        """{桶: 累计末行位置 (1-based, 空桶前向填充)}。"""
+        return self._sres(self._df._columns[0]).groups
+
+    @property
+    def indices(self) -> dict:
+        """{桶: [原始行位置]}, 仅非空桶。"""
+        return self._sres(self._df._columns[0]).indices
+
+    def prod(self) -> DataFrame:
+        return self._collect("prod")
+
+    def asfreq(self, fill_value=None) -> DataFrame:
+        return self._collect("asfreq", fill_value)
+
+    def ffill(self, limit=None) -> DataFrame:
+        return self._collect("ffill", limit)
+
+    def bfill(self, limit=None) -> DataFrame:
+        return self._collect("bfill", limit)
+
+    def interpolate(self, method="linear", **kwargs) -> DataFrame:
+        return self._collect("interpolate", method)
+
+    def nearest(self, limit=None) -> DataFrame:
+        return self._collect("nearest", method="nearest", limit=limit)
+
+    def apply(self, func, *args, **kwargs):
+        """每桶子 DataFrame (含空桶) 传 func；全标量结果 → Series，否则按列合并 (pandas 3.x 语义)。"""
+        first_r = self._sres(self._df._columns[0])
+        labels = list(first_r.asfreq()._index)
+        bucket_rows: dict = {}
+        for i, dt in enumerate(self._index):
+            bucket_rows.setdefault(first_r._bucket_key(dt), []).append(i)
+        cols = [c for c in self._df._columns if c != self._on_column]
+        results = []
+        for k in labels:
+            rows = bucket_rows.get(k, [])
+            sub = DataFrame(
+                {c: [self._df[c].values[i] for i in rows] for c in cols},
+                index=[self._index[i] for i in rows],
+            )
+            results.append(func(sub, *args, **kwargs))
+        if all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in results
+        ):
+            return Series(results, index=labels)
+        col_order: list = []
+        norm: list = []
+        for res in results:
+            if res is None:
+                items = []
+            elif isinstance(res, DataFrame):
+                items = [
+                    (c, res._get_column_as_series(c).to_list()) for c in res._columns
+                ]
+            elif isinstance(res, Series):
+                idx = (
+                    res._index
+                    if res._index is not None
+                    else list(range(len(res.values)))
+                )
+                items = list(zip(idx, res.values))
+            else:
+                raise TypeError("apply func must return a scalar, Series, or DataFrame")
+            for c, _ in items:
+                if c not in col_order:
+                    col_order.append(c)
+            norm.append(dict(items))
+        out = {c: [d.get(c) if d else None for d in norm] for c in col_order}
+        return DataFrame(out, index=labels)
+
+    def transform(self, func, *args, **kwargs) -> DataFrame:
+        """每桶结果广播到原始行 (pandas 3.x 语义；空桶无行)。"""
+        cols = [c for c in self._df._columns if c != self._on_column]
+        first_r = self._sres(self._df._columns[0])
+        bucket_val: dict = {}
+        if callable(func):
+            bucket_rows: dict = {}
+            for i, dt in enumerate(self._index):
+                bucket_rows.setdefault(first_r._bucket_key(dt), []).append(i)
+            for k, rows in bucket_rows.items():
+                sub = DataFrame(
+                    {c: [self._df[c].values[i] for i in rows] for c in cols},
+                    index=[self._index[i] for i in rows],
+                )
+                res = func(sub, *args, **kwargs)
+                if isinstance(res, (int, float)) and not isinstance(res, bool):
+                    bucket_val[k] = {c: res for c in cols}
+                elif isinstance(res, DataFrame):
+                    bucket_val[k] = {
+                        c: (
+                            res._get_column_as_series(c).to_list()[0]
+                            if c in res._columns
+                            else None
+                        )
+                        for c in cols
+                    }
+                else:
+                    raise TypeError("transform func must return a scalar or DataFrame")
+        else:
+            for c in cols:
+                agg = self._sres(c)._aggregate(func)
+                for idx, v in zip(agg.index, agg.values):
+                    bucket_val.setdefault(idx, {})[c] = v
+        out = {c: [] for c in cols}
+        for i, dt in enumerate(self._index):
+            bv = bucket_val.get(first_r._bucket_key(dt), {})
+            for c in cols:
+                out[c].append(bv.get(c))
+        return DataFrame(out, index=list(self._index))
+
+    def pipe(self, func, *args, **kwargs):
+        """将 Resampler 对象传递给函数 (pandas)。"""
+        return func(self, *args, **kwargs)
+
+    def aggregate(self, func) -> DataFrame:
+        """agg 别名 (pandas)。"""
+        return self.agg(func)
+
+    def __getattr__(self, name):
+        """列属性访问 → 单列 Resampler (pandas 返回 SeriesGroupBy, 此处为等价 SeriesResampler)。"""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        df = self.__dict__.get("_df")
+        if df is None or name not in df._columns:
+            raise AttributeError(name)
+        return self._sres(name)

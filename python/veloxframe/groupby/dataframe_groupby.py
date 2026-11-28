@@ -140,6 +140,25 @@ class DataFrameGroupBy:
         else:
             raise TypeError(f"GroupBy 不支持的 key 类型: {type(key).__name__}")
 
+    @property
+    def ngroups(self) -> int:
+        """组数 (pandas 3.x)。"""
+        return len(self._groups)
+
+    @property
+    def ndim(self) -> int:
+        """pandas 3.x: DataFrameGroupBy 恒为 2。"""
+        return 2
+
+    def __getattr__(self, name):
+        """列属性访问 → SeriesGroupBy (pandas 3.x)。"""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        df = self.__dict__.get("_df")
+        if df is None or name not in df._columns:
+            raise AttributeError(name)
+        return self[name]
+
     def _agg(self, agg_funcs: Dict[str, str]) -> "DataFrame":
         """对每列应用聚合函数。
 
