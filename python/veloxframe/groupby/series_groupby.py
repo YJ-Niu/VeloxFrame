@@ -17,6 +17,20 @@ if TYPE_CHECKING:
     from ..series import Series
 
 
+# pandas 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
+# str name 不在白名单 → ValueError（与 DGB 共享基类 @final _transform）
+_TRANSFORM_KERNEL_ALLOWLIST = frozenset(
+    [
+        "all", "any", "corrwith", "count", "first", "idxmax", "idxmin",
+        "last", "max", "mean", "median", "min", "nunique", "prod",
+        "quantile", "sem", "size", "skew", "kurt", "std", "sum", "var",
+        "bfill", "cumcount", "cummax", "cummin", "cumprod", "cumsum",
+        "diff", "ffill", "ngroup", "pct_change", "rank", "shift",
+    ]
+)
+
+
 class SeriesGroupBy:
     """Series 的 groupby 操作。"""
 
@@ -892,7 +906,7 @@ class SeriesGroupBy:
 
         # 优先调用 Rust 层 groupby_agg_series（仅支持内置聚合名，不支持 callable）
         # 限制：Rust 路径按排序键返回且不过滤 None 键，仅在 sort=True 且键全非 None 时使用
-        if isinstance(func, str) and not args and not kwargs and self._sort:
+        if isinstance(func, str) and func not in ("quantile", "all", "any") and not args and not kwargs and self._sort:
             try:
                 # 构造分组键字符串列表（按原 Series 顺序）
                 values = self._s.values
@@ -934,6 +948,8 @@ class SeriesGroupBy:
         result = {}
         # pandas 3.1.1: ddof/skipna 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
         ddof_kw = kwargs.pop("ddof", 1)
+        # pandas 3.1.1: quantile 默认 q=0.5（组循环前统一读取）
+        q_kw = kwargs.pop("q", 0.5)
         # pandas 3.1.1: skipna=False → 含缺失的组 → 缺失（所有内置 str 聚合）
         skipna_kw = kwargs.pop("skipna", True)
         # pandas 3.1.1: count 无 skipna 参数面（调用级 TypeError）
@@ -942,6 +958,48 @@ class SeriesGroupBy:
                 "GroupBy.count() got an unexpected keyword argument 'skipna'"
             )
         for key, items in self._groups.items():
+            # pandas 3.1.1: size = 组行数（含缺失），不受 skipna/vals 影响
+            if isinstance(func, str) and func == "size":
+                result[key] = len(items)
+                continue
+            # pandas 3.1.1: nunique = 组内唯一非缺失值数（全缺失组返回 0），不受 skipna 影响
+            if isinstance(func, str) and func == "nunique":
+                result[key] = len(set(v for _, v in items if v is not None))
+                continue
+            # pandas 3.1.1: idxmin/idxmax = 组内最小/最大非缺失值的索引标签（并列取首个、全缺失组返回 None），不受 skipna 影响
+            if isinstance(func, str) and func in ("idxmin", "idxmax"):
+                cand = [(pos, v) for pos, v in items if v is not None]
+                if not cand:
+                    result[key] = None
+                else:
+                    target = min(cand, key=lambda pv: pv[1]) if func == "idxmin" else max(cand, key=lambda pv: pv[1])
+                    result[key] = target[0]
+                continue
+            # pandas 3.1.1: quantile = 组内 q 分位数（默认 q=0.5、线性插值、非缺失值、无 skipna 参数）
+            if isinstance(func, str) and func == "quantile":
+                sv = sorted(v for _, v in items if v is not None)
+                if not sv:
+                    result[key] = None
+                else:
+                    n = len(sv)
+                    if n == 1:
+                        result[key] = sv[0]
+                    else:
+                        q = q_kw
+                        pos = q * (n - 1)
+                        lo = int(math.floor(pos))
+                        hi = min(lo + 1, n - 1)
+                        frac = pos - lo
+                        result[key] = sv[lo] + (sv[hi] - sv[lo]) * frac
+                continue
+            # pandas 3.1.1: all/any = 组内非缺失值是否全/任一非零（bool 广播、全缺失组 all→True any→False）
+            if isinstance(func, str) and func in ("all", "any"):
+                bvals = [v for _, v in items if v is not None]
+                if func == "all":
+                    result[key] = all(v != 0 for v in bvals)
+                else:
+                    result[key] = any(v != 0 for v in bvals)
+                continue
             # pandas 3.1.1: first/last(skipna=False) = 首/末原始值（含缺失）
             if not skipna_kw and isinstance(func, str):
                 if func == "first":
@@ -1142,6 +1200,11 @@ class SeriesGroupBy:
             )
         # 字符串形式：映射到 _agg_single 的内置聚合名，取聚合结果做广播
         if isinstance(func, str):
+            # pandas 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            if func not in _TRANSFORM_KERNEL_ALLOWLIST:
+                raise ValueError(
+                    f"'{func}' is not a valid function name for transform(name)"
+                )
             agg_result = self._agg_single(func, *args, **kwargs)
             agg_map = dict(zip(agg_result._index or [], agg_result.values))
             result = [None] * len(self._s)

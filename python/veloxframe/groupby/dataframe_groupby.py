@@ -16,6 +16,20 @@ if TYPE_CHECKING:
     from ..series import Series
 
 
+# pandas 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
+# str name 不在白名单 → ValueError
+_TRANSFORM_KERNEL_ALLOWLIST = frozenset(
+    [
+        "all", "any", "corrwith", "count", "first", "idxmax", "idxmin",
+        "last", "max", "mean", "median", "min", "nunique", "prod",
+        "quantile", "sem", "size", "skew", "kurt", "std", "sum", "var",
+        "bfill", "cumcount", "cummax", "cummin", "cumprod", "cumsum",
+        "diff", "ffill", "ngroup", "pct_change", "rank", "shift",
+    ]
+)
+
+
 def __getattr__(name: str):
     """模块级延迟导入，避免与 dataframe.py / series.py 的循环导入。"""
     if name == "DataFrame":
@@ -1248,6 +1262,12 @@ class DataFrameGroupBy:
         """
         if isinstance(func, (list, tuple)):
             # pandas 3.1.1: list of 函数名 → 逐函数变换，列 MI (var, func)，var 外层
+            # str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            for f in func:
+                if isinstance(f, str) and f not in _TRANSFORM_KERNEL_ALLOWLIST:
+                    raise ValueError(
+                        f"'{f}' is not a valid function name for transform(name)"
+                    )
             other_cols = [c for c in self._df._columns if c not in self._by]
             mi_cols: list = []
             merged: Dict[str, list] = {}
@@ -1283,19 +1303,33 @@ class DataFrameGroupBy:
             out._index = list(self._df._index)
             return out
         if isinstance(func, str):
-            # pandas 3.1.1: 函数名 → 逐列聚合结果广播到组内各行（排除键列）
+            # pandas 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            if func not in _TRANSFORM_KERNEL_ALLOWLIST:
+                raise ValueError(
+                    f"'{func}' is not a valid function name for transform(name)"
+                )
             other_cols = [c for c in self._df._columns if c not in self._by]
             result: Dict[str, list] = {
                 c: [None] * self._df._nrows for c in other_cols
             }
-            for c in other_cols:
-                sr = self[c].agg(func, *args, **kwargs)
-                sr_index = list(sr._index) if sr._index is not None else []
-                key_map = dict(zip(sr_index, list(sr.values)))
-                for key, idxs in self._groups.items():
-                    val = key_map.get(_key_label(key))
-                    for i in idxs:
-                        result[c][i] = val
+            if func in ("cumsum",):
+                # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                for c in other_cols:
+                    for key, idxs in self._groups.items():
+                        sub_s = self._df.iloc[idxs][c]
+                        rvals = sub_s.cumsum().values
+                        for j, idx in enumerate(idxs):
+                            result[c][idx] = rvals[j] if j < len(rvals) else None
+            else:
+                # 函数名 → 逐列聚合结果广播到组内各行（排除键列）
+                for c in other_cols:
+                    sr = self[c].agg(func, *args, **kwargs)
+                    sr_index = list(sr._index) if sr._index is not None else []
+                    key_map = dict(zip(sr_index, list(sr.values)))
+                    for key, idxs in self._groups.items():
+                        val = key_map.get(_key_label(key))
+                        for i in idxs:
+                            result[c][i] = val
             out = DataFrame(result)
             out._index = list(self._df._index)
             return out

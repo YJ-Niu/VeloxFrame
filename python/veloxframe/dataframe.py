@@ -7511,7 +7511,9 @@ class DataFrame:
                         col_data.append(_agg(g[v0]))
                 new_data[key] = col_data
         else:
-            for v in values:
+            # pandas 3.1.1: values list → v 维度字典序（v1 < v10 < v2），
+            # col 维度字典序（col_set 已 sorted），f 维度输入序（aggfunc list 递归）
+            for v in sorted(values):
                 for ct in (col_set or [()]):
                     cname = v if not ct else f"{v}\x1f{ct[0]}"
                     col_data = []
@@ -7570,7 +7572,8 @@ class DataFrame:
                 # + All 行（aggfunc，基于原始数据）；列序 value 外层、All 紧随
                 new_col_keys = []
                 new_col_data: Dict[str, list] = {}
-                for v in values:
+                # pandas 3.1.1: margins values list → v 维度字典序（同单 aggfunc）
+                for v in sorted(values):
                     for ct in col_set:
                         ck = f"{v}\x1f{ct[0]}"
                         new_col_keys.append(ck)
@@ -7609,7 +7612,8 @@ class DataFrame:
                     new_col_data[ck].append(all_row[j])
                 new_data = new_col_data
                 col_pairs = []
-                for v in values:
+                # pandas 3.1.1: col_pairs 与 new_col_keys 同序 → v 维度字典序
+                for v in sorted(values):
                     for ct in col_set:
                         col_pairs.append((v, ct[0]))
                     col_pairs.append((v, margins_name))
