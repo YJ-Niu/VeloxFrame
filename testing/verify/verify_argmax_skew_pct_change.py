@@ -273,17 +273,21 @@ def test_pct_change_correctness():
 def test_argsort_correctness():
     print("\n=== argsort 正确性 ===")
     s = Series([30, 10, 20, 10], name="x", dtype="int64")
-    asc = list(s.argsort(ascending=True).values)
+    asc = list(s.argsort().values)
     assert asc == [1, 3, 2, 0], f"升序应为 [1,3,2,0], got {asc}"
     print(f"  升序: {asc} ✓")
 
-    desc = list(s.argsort(ascending=False).values)
-    assert desc == [0, 2, 1, 3], f"降序应为 [0,2,1,3], got {desc}"
-    print(f"  降序: {desc} ✓")
+    # pandas 3.x: 无降序 argsort，传入 ascending 抛 TypeError
+    try:
+        s.argsort(ascending=False)
+        assert False, "ascending= 应抛 TypeError (pandas 3.x 已移除)"
+    except TypeError:
+        pass
+    print("  ascending= 已移除 (对齐 pandas 3.x) ✓")
 
     # 含 None
     s_n = Series([3, None, 1, 2, None], name="x", dtype="int64")
-    asc_n = list(s_n.argsort(ascending=True).values)
+    asc_n = list(s_n.argsort().values)
     # 1 (idx=2), 2 (idx=3), 3 (idx=0), None(idx=1), None(idx=4)
     assert asc_n == [2, 3, 0, 1, 4], f"含 None 升序应为 [2,3,0,1,4], got {asc_n}"
     print(f"  含 None 升序: {asc_n} ✓")
@@ -355,8 +359,8 @@ def test_argsort_performance():
     print("\n=== argsort 性能 (100k 整数) ===")
     s = _make_int_series(100_000)
     vals = s.values
-    t_rust = _measure(lambda: s.argsort(True), "Rust argsort")
-    t_py = _measure(lambda: _py_argsort(vals, True), "Python argsort", repeats=2)
+    t_rust = _measure(lambda: s.argsort(), "Rust argsort")
+    t_py = _measure(lambda: _py_argsort(vals), "Python argsort", repeats=2)
     print(f"  加速比: {t_py / t_rust:.2f}x")
 
 

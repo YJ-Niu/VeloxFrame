@@ -164,6 +164,57 @@ class Period:
     def freq(self):
         return self._freq
 
+    def to_timestamp(self, how: str = "start"):
+        """转为 datetime（pandas 3.1.1: period 起点/终点/中点，非原值）。"""
+        from datetime import timedelta as _td
+
+        d = self._value
+        f = self._freq
+        if isinstance(d, str):
+            # 对象缓存字符串化的 Period（_value 为日期串）→ 反解析
+            try:
+                from datetime import datetime as _dt
+
+                d = _dt.fromisoformat(d)
+            except ValueError:
+                return d
+        if f in ("M", "ME") and hasattr(d, "year"):
+            start = d.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            import calendar as _cal
+
+            last = _cal.monthrange(d.year, d.month)[1]
+            end = d.replace(day=last, hour=23, minute=59, second=59, microsecond=999999)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("Y", "YE") and hasattr(d, "year"):
+            start = d.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = d.replace(month=12, day=31, hour=23, minute=59, second=59, microsecond=999999)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("H", "h") and hasattr(d, "hour"):
+            start = d.replace(minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = start + _td(hours=1) - _td(microseconds=1)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("T", "min", "Min") and hasattr(d, "hour"):
+            start = d.replace(second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = start + _td(minutes=1) - _td(microseconds=1)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        return d
+
 
 class Interval:
     """区间类型。"""

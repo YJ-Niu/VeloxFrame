@@ -48,6 +48,26 @@ class Index:
         self._name = value
 
     @property
+    def names(self):
+        # pandas 3.1.1: 单级 Index.names = [name]（MultiIndex 子类有自己的 names）
+        return [self._name]
+
+    def tz_localize(self, tz, ambiguous: str = "raise", nonexistent: str = "raise"):
+        """本地化时区 (pandas 3.1.1): 返回带 tz 的 DatetimeIndex。"""
+        from zoneinfo import ZoneInfo
+
+        tz_obj = ZoneInfo(tz) if isinstance(tz, str) else tz
+        vals = []
+        for v in self._data:
+            if v is None:
+                vals.append(None)
+            elif isinstance(v, datetime) and v.tzinfo is None:
+                vals.append(v.replace(tzinfo=tz_obj))
+            else:
+                vals.append(v)
+        return DatetimeIndex(vals, name=self._name, tz=tz_obj)
+
+    @property
     def values(self) -> list:
         return list(self._data)
 
@@ -321,7 +341,13 @@ class Index:
     def difference(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
         other_set = set(other_data)
-        return Index([v for v in self._data if v not in other_set])
+        result = [v for v in self._data if v not in other_set]
+        # pandas 3.1.1: 集合运算结果为排序去重
+        try:
+            result = sorted(result)
+        except TypeError:
+            pass
+        return Index(result, name=self._name)
 
     def intersection(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
@@ -331,9 +357,13 @@ class Index:
 
     def union(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
-        # 合并后利用 dict.fromkeys 保序去重（与 主流库 union 语义一致）
-        merged = list(self._data) + list(other_data)
-        return Index(list(dict.fromkeys(merged)))
+        # 合并后去重再排序（pandas 3.1.1 union 结果排序）
+        merged = list(dict.fromkeys(list(self._data) + list(other_data)))
+        try:
+            merged = sorted(merged)
+        except TypeError:
+            pass
+        return Index(merged, name=self._name)
 
     def unique(self) -> "Index":
         # 使用 dict.fromkeys 保留首次出现顺序并去重
@@ -416,7 +446,8 @@ class Index:
         if callable(mapper):
             new_data = [mapper(v) for v in self._data]
         elif isinstance(mapper, dict):
-            new_data = [mapper.get(v, v) for v in self._data]
+            # pandas 3.1.1: dict 中不存在的值替换为 NaN（与 Series.map 一致）
+            new_data = [mapper.get(v) for v in self._data]
         else:
             raise TypeError("mapper must be a dict or callable")
         return Index(new_data, name=self._name)
@@ -457,9 +488,14 @@ class Index:
 
         :param other: 另一个 Index
         """
-        other_set = set(other._data)
+        other_data = other._data if hasattr(other, "_data") else list(other)
+        other_set = set(other_data)
         self_set = set(self._data)
         result = list(self_set.symmetric_difference(other_set))
+        try:
+            result = sorted(result)
+        except TypeError:
+            pass
         return Index(result)
 
     def any(self) -> bool:
@@ -477,13 +513,17 @@ class Index:
         return rnp.array(self._data)
 
     def to_frame(self, index: bool = True, name: Optional[str] = None):
-        """转换为 DataFrame。"""
+        """转换为 DataFrame。
+
+        pandas 3.1.1: index=True 时以 Index 本身作为 DataFrame 索引，
+        index=False 时使用 RangeIndex。
+        """
         from ..dataframe import DataFrame
 
         col_name = name or self._name or "index"
-        df = DataFrame({col_name: self._data})
-        if not index:
-            df._index = list(range(len(self._data)))
+        df = DataFrame({col_name: list(self._data)})
+        if index:
+            df._index = list(self._data)
         return df
 
     # ---------- v2.1.0: Index 补全方法 ----------

@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Optional, Union
 # ---------------------------------------------------------------------------
 import importlib as _importlib
 
+import rsarray as rnp
+
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
@@ -35,15 +37,20 @@ class Rolling:
         center: bool = False,
         win_type: Optional[str] = None,
         closed: Optional[str] = None,
+        step: Optional[int] = None,
     ):
         if closed is not None and closed not in ("left", "right", "both", "neither"):
             raise ValueError("closed must be 'right', 'left', 'both' or 'neither'")
+        if step is not None and (not isinstance(step, int) or step <= 0):
+            raise ValueError("step must be a positive integer")
         self._s = series
         self._window = window
         self._min_periods = min_periods
         self._center = center
         self._win_type = win_type
         self._closed = closed or "right"
+        # pandas 3.1.1: step 稀疏化输出（位置 0, step, 2*step, ...）
+        self._step = step
         # 偏移量时间窗口 (字符串 window + datetime 索引, pandas 3.1.1)
         self._is_offset = isinstance(window, str)
         self._offset = 0.0
@@ -133,7 +140,7 @@ class Rolling:
             return lo <= t <= hi
         return lo < t < hi  # neither
 
-    def _apply(self, func) -> _PySeries:
+    def _apply(self, func, suppress_errors: bool = True) -> _PySeries:
         """应用窗口函数 func(window_values) -> scalar。"""
         from ..series import Series
 
@@ -186,7 +193,18 @@ class Rolling:
                     else:
                         out.append(func(win))
                 except Exception:
-                    out.append(None)
+                    if suppress_errors:
+                        out.append(None)
+                    else:
+                        raise
+        if self._step is not None:
+            src_idx = list(self._s._index)
+            keep = range(0, n, self._step)
+            return Series(
+                [out[i] for i in keep],
+                name=self._s.name,
+                index=[src_idx[i] for i in keep],
+            )
         return Series(out, name=self._s.name, index=self._s._index)
 
     def sum(self) -> _PySeries:
@@ -194,6 +212,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"
@@ -214,6 +233,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"
@@ -242,6 +262,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"
@@ -263,6 +284,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"
@@ -284,6 +306,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"
@@ -392,9 +415,26 @@ class Rolling:
             out.append(cov)
         return Series(out, name=self._s.name, index=self._s._index)
 
-    def apply(self, func) -> _PySeries:
-        """应用自定义窗口函数。"""
-        return self._apply(func)
+    def apply(
+        self,
+        func,
+        raw: bool = False,
+        engine=None,
+        engine_kwargs=None,
+        *args,
+    ) -> _PySeries:
+        """应用自定义窗口函数 (pandas 3.1.1: raw=False 时 func 接收窗口 Series 切片)。"""
+        from ..series import Series
+
+        def wrapper(win, w=None):
+            if raw:
+                # pandas 3.1.1: raw=True → 数组（支持 .max()/.min()）
+                arr = rnp.array(win)
+                return func(arr, *args) if args else func(arr)
+            s = Series(list(win))
+            return func(s, *args) if args else func(s)
+
+        return self._apply(wrapper, suppress_errors=False)
 
     # ---------- 滚动统计扩展 (v1.4.0) ----------
 
@@ -481,6 +521,7 @@ class Rolling:
         if (
             isinstance(self._window, int)
             and self._window > 0
+            and self._step is None
             and not self._center
             and self._win_type is None
             and self._closed == "right"

@@ -364,9 +364,9 @@ def crosstab(
     else:
         val_vals = [1] * len(idx_vals)
 
-    # 收集所有 index 和 column 值（使用 dict.fromkeys 保序去重）
-    unique_idx = list(dict.fromkeys(idx_vals))
-    unique_col = list(dict.fromkeys(col_vals))
+    # pandas 3.1.1: index/columns 排序顺序
+    unique_idx = sorted(set(idx_vals))
+    unique_col = sorted(set(col_vals))
 
     # 构建交叉表 - 使用 dict.setdefault 简化分组
     groups: Dict[tuple, list] = {}
@@ -410,7 +410,8 @@ def crosstab(
             for cv in unique_col
         ]
         df_data = {
-            c: list(df[c].values) + [col_sums[i]] for i, c in enumerate(df.columns)
+            c: list(df[c].values) + [col_sums[i]]
+            for i, c in enumerate(df._raw_columns)
         }
         df_data["All"] = list(row_sums) + [sum(row_sums)]
         df = _DataFrame(df_data, index=list(unique_idx) + ["All"])
@@ -418,13 +419,14 @@ def crosstab(
     # 归一化
     if normalize is True or normalize == "all":
         total = sum(
-            sum(v for v in df[c].values if v is not None) for c in df.columns
+            sum(v for v in df[c].values if v is not None)
+            for c in df._raw_columns
         )
         if total > 0:
             df = _DataFrame(
                 {
                     c: [v / total if v is not None else v for v in df[c].values]
-                    for c in df.columns
+                    for c in df._raw_columns
                 },
                 index=list(df._index),
             )
@@ -433,7 +435,7 @@ def crosstab(
         row_totals = [
             sum(
                 v
-                for v in (df[c].values[i] for c in df.columns)
+                for v in (df[c].values[i] for c in df._raw_columns)
                 if v is not None
             )
             for i in range(len(df))
@@ -446,14 +448,15 @@ def crosstab(
                     else v
                     for i, v in enumerate(df[c].values)
                 ]
-                for c in df.columns
+                for c in df._raw_columns
             },
             index=list(df._index),
         )
     elif normalize == "columns":
         # 按列归一化：每列总和为 1
         col_totals = {
-            c: sum(v for v in df[c].values if v is not None) for c in df.columns
+            c: sum(v for v in df[c].values if v is not None)
+            for c in df._raw_columns
         }
         df = _DataFrame(
             {
@@ -461,9 +464,11 @@ def crosstab(
                     v / col_totals[c] if v is not None and col_totals[c] > 0 else v
                     for v in df[c].values
                 ]
-                for c in df.columns
+                for c in df._raw_columns
             },
             index=list(df._index),
         )
 
+    # pandas 3.1.1: 列标签保留原始类型（内部以 str 存储，_col_labels_raw 持原标签）
+    df._col_labels_raw = list(unique_col) + (["All"] if margins else [])
     return df

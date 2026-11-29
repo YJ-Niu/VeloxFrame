@@ -193,8 +193,17 @@ h1 = pd.DataFrame({"a": [1.0, None]}).to_html(na_rep="MISS")
 h2 = rpd.DataFrame({"a": [1.0, None]}).to_html(na_rep="MISS")
 chk("DF.to_html na_rep", h2.count("MISS") == h1.count("MISS") > 0)
 
-# S.to_html 存在
-chk("S.to_html 存在", "<table>" in rpd.Series([1.0]).to_html())
+# S.to_html: pandas 3.1.1 已移除，veloxframe 同步对齐（双侧 AttributeError）
+_gone_p = _gone_u = False
+try:
+    pd.Series([1.0]).to_html()
+except AttributeError:
+    _gone_p = True
+try:
+    rpd.Series([1.0]).to_html()
+except AttributeError:
+    _gone_u = True
+chk("S.to_html 已移除 (对齐 pd 3.1.1)", _gone_p and _gone_u)
 
 # between_time inclusive
 ts = ["2024-01-01 09:00", "2024-01-01 09:30", "2024-01-01 10:00"]

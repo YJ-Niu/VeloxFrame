@@ -503,28 +503,92 @@ def concat(
         return _Series(all_values, index=all_index)
 
     if all(isinstance(o, DataFrame) for o in objs):
-        # 收集列名：join="inner" 仅保留所有表共有列（按首表顺序），
-        # 否则取并集（保留首次出现顺序），与主流库默认 join='outer' 一致
-        if join == "inner":
-            all_columns = [
-                c for c in objs[0]._columns if all(c in df._columns for df in objs)
-            ]
-        else:
-            all_columns = list(dict.fromkeys(c for df in objs for c in df._columns))
-        all_data = {
-            col: list(
+        if axis == 0:
+            # 收集列名：join="inner" 仅保留所有表共有列（按首表顺序），
+            # 否则取并集（保留首次出现顺序），与主流库默认 join='outer' 一致
+            if join == "inner":
+                all_columns = [
+                    c for c in objs[0]._columns if all(c in df._columns for df in objs)
+                ]
+            else:
+                all_columns = list(
+                    dict.fromkeys(c for df in objs for c in df._columns)
+                )
+            all_data = {
+                col: list(
+                    chain.from_iterable(
+                        (
+                            list(df._inner.get_column(col).values)
+                            if col in df._columns
+                            else [None] * df._nrows
+                        )
+                        for df in objs
+                    )
+                )
+                for col in all_columns
+            }
+            out = DataFrame(all_data)
+            # pandas 3.1.1: 保留各表原索引（ignore_index 时重置）
+            if ignore_index:
+                return out
+            all_index = list(
                 chain.from_iterable(
                     (
-                        list(df._inner.get_column(col).values)
-                        if col in df._columns
-                        else [None] * df._nrows
+                        list(df._index)
+                        if df._index is not None
+                        else list(range(df._nrows))
+                        for df in objs
                     )
-                    for df in objs
                 )
             )
-            for col in all_columns
-        }
-        return DataFrame(all_data)
+            out._index = all_index
+            return out
+        else:
+            # axis=1: 按索引 outer 对齐横向拼接（列名并集，重复列加 _x/_y 后缀）
+            index_sets = [
+                set(
+                    list(df._index)
+                    if df._index is not None
+                    else list(range(df._nrows))
+                )
+                for df in objs
+            ]
+            if join == "inner":
+                union_idx = sorted(
+                    set.intersection(*index_sets) if index_sets else set()
+                )
+            else:
+                union_idx = sorted(set.union(*index_sets) if index_sets else set())
+            # 列名并集（pandas 3.1.1: axis=1 重复列名原样保留；
+            # 架构约束：构造器 dict 键唯一，重复列名取末次出现，记录不修）
+            col_sources = [
+                (di, c) for di, df in enumerate(objs) for c in df._columns
+            ]
+            last_idx: Dict[str, int] = {}
+            for i, (di, c) in enumerate(col_sources):
+                last_idx[c] = i
+            all_data: Dict[str, list] = {}
+            for i, (di, c) in enumerate(col_sources):
+                if i == last_idx[c] and c not in all_data:
+                    all_data[c] = []
+            for iv in union_idx:
+                for i, (di, c) in enumerate(col_sources):
+                    if i != last_idx[c]:
+                        continue
+                    df = objs[di]
+                    df_idx = (
+                        list(df._index)
+                        if df._index is not None
+                        else list(range(df._nrows))
+                    )
+                    if iv in df_idx:
+                        row_i = df_idx.index(iv)
+                        all_data[c].append(df._inner.get_column(c).values[row_i])
+                    else:
+                        all_data[c].append(None)
+            out = DataFrame(all_data)
+            out._index = list(union_idx)
+            return out
 
     raise TypeError("concat requires all objects of the same type")
 

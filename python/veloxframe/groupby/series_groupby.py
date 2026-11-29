@@ -69,6 +69,12 @@ class SeriesGroupBy:
             return self._by(v)
         elif isinstance(self._by, Series):
             return self._by.values[i] if i < len(self._by.values) else None
+        elif isinstance(self._by, list) and all(
+            isinstance(x, Series) for x in self._by
+        ):
+            # by=[Series, ...]: 按各 Series 逐行取值分组
+            row_keys = tuple(x.values[i] if i < len(x.values) else None for x in self._by)
+            return row_keys[0] if len(row_keys) == 1 else row_keys
         elif isinstance(self._by, list):
             return self._by[i] if i < len(self._by) else None
         else:
@@ -139,29 +145,73 @@ class SeriesGroupBy:
 
         return self._build_grouped_series(_nth)
 
-    def idxmax(self) -> Series:
-        """分组最大值的位置索引。"""
+    def idxmax(self, skipna: bool = True) -> Series:
+        """分组最大值的位置索引。
+
+        :param skipna: 是否跳过 None/NaN (pandas 3.1.1: 全缺失且 skipna=True 抛 ValueError)
+        """
 
         def _idxmax(key, items):
+            idx = self._s._index
+            if not skipna:
+                for i, v in items:
+                    if v is None or (isinstance(v, float) and v != v):
+                        raise ValueError(
+                            "idxmax with skipna=False encountered an NA value."
+                        )
             vals = [(v, i) for i, v in items if v is not None]
-            return max(vals, key=lambda x: x[0])[1] if vals else None
+            if not vals:
+                raise ValueError(
+                    "idxmax with skipna=True encountered all NA values in a group."
+                )
+            # pandas 3.1.1: 返回最大元素的原始索引 label（非行位置）
+            v, i = max(vals, key=lambda x: x[0])
+            return idx[i] if idx is not None else i
 
         return self._build_grouped_series(_idxmax)
 
-    def idxmin(self) -> Series:
-        """分组最小值的位置索引。"""
+    def idxmin(self, skipna: bool = True) -> Series:
+        """分组最小值的位置索引。
+
+        :param skipna: 是否跳过 None/NaN (pandas 3.1.1: 全缺失且 skipna=True 抛 ValueError)
+        """
 
         def _idxmin(key, items):
+            idx = self._s._index
+            if not skipna:
+                for i, v in items:
+                    if v is None or (isinstance(v, float) and v != v):
+                        raise ValueError(
+                            "idxmin with skipna=False encountered an NA value."
+                        )
             vals = [(v, i) for i, v in items if v is not None]
-            return min(vals, key=lambda x: x[0])[1] if vals else None
+            if not vals:
+                raise ValueError(
+                    "idxmin with skipna=True encountered all NA values in a group."
+                )
+            # pandas 3.1.1: 返回最小元素的原始索引 label（非行位置）
+            v, i = min(vals, key=lambda x: x[0])
+            return idx[i] if idx is not None else i
 
         return self._build_grouped_series(_idxmin)
 
-    def nunique(self) -> Series:
-        """分组唯一值计数。"""
+    def nunique(self, dropna: bool = True) -> Series:
+        """分组唯一值计数。
+
+        :param dropna: 是否排除 None/NaN (pandas 3.1.1: False 时缺失计为一个唯一值)
+        """
+
+        def _missing(v) -> bool:
+            if v is None:
+                return True
+            return isinstance(v, float) and v != v
 
         def _nunique(key, items):
-            return len({v for _, v in items if v is not None})
+            if dropna:
+                vals = {v for _, v in items if not _missing(v)}
+            else:
+                vals = {("__missing__",) if _missing(v) else v for _, v in items}
+            return len(vals)
 
         return self._build_grouped_series(_nunique)
 
@@ -213,8 +263,15 @@ class SeriesGroupBy:
         data: dict = {
             stat: [_compute_stat(vals, stat) for vals in group_vals] for stat in stats
         }
-        data["stat"] = stats
-        return DataFrame(data)
+        # pandas 3.1.1: 宽格式（index=组键, columns=统计量）
+        keys = list(self._groups.keys())
+        out = DataFrame(
+            data,
+            index=[
+                k[0] if isinstance(k, tuple) and len(k) == 1 else k for k in keys
+            ],
+        )
+        return out
 
     def cumsum(self) -> Series:
         """分组累加和。"""
@@ -280,15 +337,17 @@ class SeriesGroupBy:
         """
         result = [None] * len(self._s)
         for items in self._groups.values():
+            m = len(items)
             for j, (i, v) in enumerate(items):
-                if j >= periods:
-                    result[i] = items[j - periods][1]
+                src = j - periods
+                if 0 <= src < m:
+                    result[i] = items[src][1]
                 elif fill_value is not None:
                     result[i] = fill_value
         return Series(result, name=self._s.name, index=self._s._index)
 
-    def fillna(self, value=None, method=None, limit=None) -> Series:
-        """分组填充缺失值。
+    def _fillna_impl(self, value=None, method=None, limit=None) -> Series:
+        """分组填充缺失值（pandas 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
 
         :param value: 填充值
         :param method: 填充方法 ('ffill'/'bfill')
@@ -329,19 +388,13 @@ class SeriesGroupBy:
 
     def ffill(self, limit=None) -> Series:
         """分组前向填充。"""
-        return self.fillna(method="ffill", limit=limit)
+        return self._fillna_impl(method="ffill", limit=limit)
 
     def bfill(self, limit=None) -> Series:
         """分组后向填充。"""
-        return self.fillna(method="bfill", limit=limit)
+        return self._fillna_impl(method="bfill", limit=limit)
 
-    def pad(self, limit=None) -> Series:
-        """前向填充别名 (主流库对齐)。"""
-        return self.ffill(limit=limit)
-
-    def backfill(self, limit=None) -> Series:
-        """后向填充别名 (主流库对齐)。"""
-        return self.bfill(limit=limit)
+    # pandas 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
 
     @property
     def as_index(self) -> bool:
@@ -407,35 +460,6 @@ class SeriesGroupBy:
                         frac = (j - j0) / gap
                         result[i] = v0 + (v1 - v0) * frac
         return Series(result, name=self._s.name, index=self._s._index)
-
-    def corrwith(self, other) -> Series:
-        """与另一 Series 的分组 Pearson 相关系数 (主流库对齐)。
-
-        :param other: 等长 Series
-        """
-        other_vals = list(other.values)
-
-        def _corr(key, items):
-            pairs = [
-                (v, other_vals[i])
-                for i, v in items
-                if v is not None and other_vals[i] is not None
-            ]
-            if len(pairs) < 2:
-                return None
-            xs = [p[0] for p in pairs]
-            ys = [p[1] for p in pairs]
-            n = len(pairs)
-            mx = sum(xs) / n
-            my = sum(ys) / n
-            cov = sum((x - mx) * (y - my) for x, y in pairs)
-            vx = sum((x - mx) ** 2 for x in xs)
-            vy = sum((y - my) ** 2 for y in ys)
-            if vx == 0 or vy == 0:
-                return None
-            return cov / (vx * vy) ** 0.5
-
-        return self._build_grouped_series(_corr)
 
     def value_counts(
         self, normalize: bool = False, sort: bool = True, ascending: bool = False
@@ -530,8 +554,14 @@ class SeriesGroupBy:
 
         :param name: 分组键
         """
-        items = self._groups.get(name, [])
-        return Series([v for _, v in items], name=self._s.name)
+        # pandas 3.1.1: 不存在的分组抛 KeyError
+        if name not in self._groups:
+            raise KeyError(name)
+        items = self._groups[name]
+        # pandas 3.1.1: 保留原索引
+        idx = self._s._index
+        index = [idx[i] for i, _ in items] if idx is not None else [i for i, _ in items]
+        return Series([v for _, v in items], name=self._s.name, index=index)
 
     def pipe(self, func, *args, **kwargs):
         """将分组对象传递给函数（对齐 pandas）。"""
@@ -659,13 +689,21 @@ class SeriesGroupBy:
 
     @property
     def groups(self) -> dict:
-        """返回 {分组键: [(索引, 值)]} 字典。"""
-        return dict(self._groups)
+        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): v for k, v in self._groups.items()}
 
     @property
     def indices(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典。"""
-        return {k: [i for i, _ in v] for k, v in self._groups.items()}
+        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): [i for i, _ in v] for k, v in self._groups.items()}
 
     @property
     def ngroups(self) -> int:
@@ -714,11 +752,12 @@ class SeriesGroupBy:
             }
         )
 
-    def rank(self, method: str = "average", ascending: bool = True) -> Series:
+    def rank(self, method: str = "average", ascending: bool = True, pct: bool = False) -> Series:
         """分组内排名。
 
         :param method: 'average'/'min'/'max'/'first'/'dense'
         :param ascending: 是否升序
+        :param pct: 是否返回百分比 (rank / 组内非 None 数)
         """
         result = [None] * len(self._s)
         for items in self._groups.values():
@@ -758,6 +797,12 @@ class SeriesGroupBy:
                         for i in idxs:
                             result[i] = avg
                         pos += len(idxs)
+            # pandas 3.1.1: pct=True → rank / 组内非 None 数
+            if pct:
+                cnt = len(vals)
+                if cnt:
+                    for v, i in vals:
+                        result[i] = result[i] / cnt
         return Series(result, name=self._s.name, index=self._s._index)
 
     def corr(self, other: Series) -> Series:
@@ -877,11 +922,21 @@ class SeriesGroupBy:
                 pass
 
         result = {}
+        # pandas 3.1.1: ddof 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
+        ddof_kw = kwargs.pop("ddof", 1)
         for key, items in self._groups.items():
             vals = [v for _, v in items if v is not None]
             if vals:
                 if callable(func):
-                    result[key] = func(vals, *args, **kwargs)
+                    # pandas 3.1.1: callable 接收分组 Series（保留组内 None 与原行索引）
+                    from ..series import Series as _Ser
+
+                    sub = _Ser(
+                        [v for _, v in items],
+                        name=self._s.name,
+                        index=[i for i, _ in items],
+                    )
+                    result[key] = func(sub, *args, **kwargs)
                 elif func == "sum":
                     result[key] = sum(vals)
                 elif func == "mean":
@@ -893,7 +948,7 @@ class SeriesGroupBy:
                 elif func == "count":
                     result[key] = len(vals)
                 elif func == "std":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -902,7 +957,7 @@ class SeriesGroupBy:
                     else:
                         result[key] = None
                 elif func == "var":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -911,7 +966,7 @@ class SeriesGroupBy:
                     else:
                         result[key] = None
                 elif func == "sem":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -993,9 +1048,16 @@ class SeriesGroupBy:
         return Series(values_list, index=keys, name=self._s.name)
 
     def ohlc(self) -> "DataFrame":
-        """每组 OHLC (pandas 2.1 语义): 返回 open/high/low/close 四列 DataFrame (index=组键)。"""
-        from ..dataframe import DataFrame
+        """每组 OHLC: 返回 open/high/low/close 四列 DataFrame (index=组键)。
 
+        pandas 3.1.1: 仅数值列；非数值 (datetime/str) 抛 DataError。
+        """
+        from ..dataframe import DataFrame
+        from ..errors import DataError
+
+        sdt = str(self._s.dtype)
+        if sdt not in ("int64", "float64", "bool"):
+            raise DataError("No numeric types to aggregate")
         group_keys = list(self._groups.keys())
         open_v, high_v, low_v, close_v = [], [], [], []
         for key in group_keys:
@@ -1043,6 +1105,13 @@ class SeriesGroupBy:
         :param args: 传递给 func 的额外位置参数
         :param kwargs: 传递给 func 的关键字参数
         """
+        if isinstance(func, (list, tuple)):
+            # pandas 3.1.1: SeriesGroupBy.transform 尚不支持 list
+            raise NotImplementedError(
+                "Passing a list to SeriesGroupBy.transform is not yet supported "
+                "and is intended to be implemented in a future release. "
+                "See https://github.com/pandas-dev/pandas/issues/58318."
+            )
         # 字符串形式：映射到 _agg_single 的内置聚合名，取聚合结果做广播
         if isinstance(func, str):
             agg_result = self._agg_single(func, *args, **kwargs)
@@ -1191,6 +1260,7 @@ class SeriesGroupBy:
         :param axis: 轴 (未使用，保持兼容性)
         """
         from ..dataframe import DataFrame
+        from ..errors import SpecificationError
 
         # 单函数/名单函数调用 -> 保持原始行为，返回 Series
         if (
@@ -1200,14 +1270,8 @@ class SeriesGroupBy:
         ):
             return self._agg_single(func, *args, **kwargs)
         if isinstance(func, dict):
-            # dict: {新列名: 聚合函数名} -> 返回 DataFrame
-            result: Dict[str, list] = {}
-            keys = self._sorted_keys(self._groups.keys())
-            for col_name, f in func.items():
-                result[col_name] = self._agg_values(f, keys, *args, **kwargs)
-            df = DataFrame(result)
-            df._index = list(keys)
-            return df
+            # pandas 3.1.1: SeriesGroupBy 不支持 dict 聚合 (nested renamer)
+            raise SpecificationError("nested renamer is not supported")
         if isinstance(func, (list, tuple)):
             # list: [函数名1, 函数名2] -> 返回 MultiIndex 风格 DataFrame
             result: Dict[str, list] = {}
@@ -1247,6 +1311,8 @@ class _SeriesGroupbyWindow:
         self._window_factory = window_factory
 
     def _collect(self, op: str, *args) -> Series:
+        from ..indexes import MultiIndex
+
         result = [None] * len(self._gb._s)
         for items in self._gb._groups.values():
             sub = Series([v for _, v in items], name=self._gb._s.name)
@@ -1254,7 +1320,30 @@ class _SeriesGroupbyWindow:
             res = list(getattr(w, op)(*args).values)
             for (i, _), r in zip(items, res):
                 result[i] = r
-        return Series(result, name=self._gb._s.name, index=self._gb._s._index)
+        # pandas 3.1.1: 结果索引 = (组键各级, 原索引标签)，组按排序序
+        s_idx = self._gb._s._index
+        mi_tuples: list = []
+        out_vals: list = []
+        for key in self._gb._sorted_keys(list(self._gb._groups.keys())):
+            k = key[0] if isinstance(key, tuple) and len(key) == 1 else key
+            k_parts = list(k) if isinstance(k, tuple) else [k]
+            for i, _ in self._gb._groups[key]:
+                lab = s_idx[i] if s_idx is not None else i
+                mi_tuples.append(tuple(k_parts + [lab]))
+                out_vals.append(result[i])
+        if not mi_tuples:
+            return Series(out_vals, name=self._gb._s.name, index=self._gb._s._index)
+        if isinstance(self._gb._by, str):
+            names = [self._gb._by]
+        elif isinstance(self._gb._by, (list, tuple)):
+            names = list(self._gb._by)
+        else:
+            names = [None]
+        if len(names) < len(k_parts):
+            names = names + [None] * (len(k_parts) - len(names))
+        names = names[: len(k_parts)] + [self._gb._s.name]
+        mi = MultiIndex.from_tuples(mi_tuples, names=names)
+        return Series(out_vals, name=self._gb._s.name, index=mi)
 
     def sum(self) -> Series:
         return self._collect("sum")

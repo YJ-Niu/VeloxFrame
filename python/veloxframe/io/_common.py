@@ -65,7 +65,7 @@ def _parse_date_series(values, date_format, dayfirst):
     return out
 
 
-def _apply_dtype(values, dtype_str: str):
+def _apply_dtype(values, dtype_str: str, col_idx: int = 0):
     """将值列表应用 dtype 转换。"""
     dtype_str = dtype_str.lower()
     if dtype_str in (
@@ -79,6 +79,19 @@ def _apply_dtype(values, dtype_str: str):
         "uint16",
         "uint8",
     ):
+        # pandas 3.1.1: float → int 非整数安全转换报错
+        for v in values:
+            if v is None:
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if not fv.is_integer():
+                raise ValueError(
+                    f"cannot safely convert passed user dtype of {dtype_str} "
+                    f"for float64 dtyped data in column {col_idx}"
+                )
         return [None if v is None else int(v) for v in values]
     if dtype_str in ("float", "float64", "float32"):
         return [None if v is None else float(v) for v in values]
@@ -182,36 +195,13 @@ def _infer_column_type(values):
             for v in values
         ]
 
-    # 默认：逐值类型推断（与 主流库 行为一致：混合类型列保持 object dtype）
+    # pandas 3.1.1: 混合列保留原始值（str 保持 str，不做逐格 str→数值/bool
+    # 推断；全数值列已由上方 all_int/all_float 分支处理）
     # 如果列中全为 datetime 对象，不转换（保持 datetime 类型）
     if all(v is None or isinstance(v, datetime) for v in values):
         return values
 
-    result = []
-    for v in values:
-        if v is None:
-            result.append(None)
-        elif isinstance(v, bool):
-            result.append(v)
-        elif isinstance(v, (int, float)):
-            result.append(v)
-        elif isinstance(v, str):
-            # 尝试 int → float → bool → str
-            try:
-                result.append(int(v))
-            except (ValueError, TypeError):
-                try:
-                    result.append(float(v))
-                except (ValueError, TypeError):
-                    if v in ("True", "TRUE", "true"):
-                        result.append(True)
-                    elif v in ("False", "FALSE", "false"):
-                        result.append(False)
-                    else:
-                        result.append(v)
-        else:
-            result.append(v)
-    return result
+    return list(values)
 
 
 # ============================================================================

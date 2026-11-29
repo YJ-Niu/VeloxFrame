@@ -387,33 +387,41 @@ class _LocIndexer(_IndexerBase):
                 or isinstance(start, datetime)
                 or isinstance(stop, datetime)
             ):
-                from .._datetime import to_datetime
-
                 start_idx = None
                 stop_idx = None
+                idx_vals = self._df._index
+                # pandas 3.1.1: 优先标签匹配（str 索引）；
+                # 含 datetime 的索引才回退日期解析
+                has_dt = any(
+                    isinstance(v, datetime) for v in idx_vals if v is not None
+                )
 
-                if isinstance(start, (str, datetime)):
-                    target = to_datetime(start) if isinstance(start, str) else start
-                    for i, idx in enumerate(self._df._index):
-                        if idx == target:
-                            start_idx = i
-                            break
-                    if start_idx is None:
-                        raise KeyError(f"loc: start key '{start}' not found")
+                def _resolve(label, default):
+                    if isinstance(label, datetime):
+                        for i, v in enumerate(idx_vals):
+                            if v == label:
+                                return i
+                        return default
+                    # str: 先标签匹配
+                    for i, v in enumerate(idx_vals):
+                        if str(v) == label:
+                            return i
+                    if has_dt:
+                        from .._datetime import to_datetime
 
-                if isinstance(stop, (str, datetime)):
-                    target = to_datetime(stop) if isinstance(stop, str) else stop
-                    for i, idx in enumerate(self._df._index):
-                        if idx == target:
-                            stop_idx = i
-                            break
-                    if stop_idx is None:
-                        raise KeyError(f"loc: stop key '{stop}' not found")
+                        try:
+                            target = to_datetime(label)
+                        except Exception:
+                            return default
+                        for i, v in enumerate(idx_vals):
+                            if v == target:
+                                return i
+                    return default
 
-                if start_idx is None:
-                    start_idx = 0
-                if stop_idx is None:
-                    stop_idx = n - 1
+                start_idx = _resolve(start, 0) if isinstance(start, (str, datetime)) else 0
+                stop_idx = (
+                    _resolve(stop, n - 1) if isinstance(stop, (str, datetime)) else n - 1
+                )
 
                 idx = list(range(start_idx, stop_idx + 1, step))
             else:
@@ -500,8 +508,12 @@ class _ILocIndexer(_IndexerBase):
                 return rows_df[list(picked)]
             raise TypeError(f"iloc: unsupported column key {type(col_key).__name__}")
 
-        # 单行无列选择 -> 返回 Series
-        if isinstance(rows_df, DataFrame) and rows_df._nrows == 1:
+        # 单行无列选择 (int 位置) -> 返回 Series；list 输入保持 DataFrame (pandas 3.1.1)
+        if (
+            not isinstance(row_key, list)
+            and isinstance(rows_df, DataFrame)
+            and rows_df._nrows == 1
+        ):
             return rows_df._to_series_row(0)
         return rows_df
 
