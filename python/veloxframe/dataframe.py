@@ -2574,15 +2574,27 @@ class DataFrame:
             raise TypeError("NDFrame.fillna() missing 1 required positional argument: 'value'")
         if isinstance(value, dict):
             # 按列填充 - 批量预取列值，消除 M 次 PyO3 跨边界
+            # pandas 3.1.1: limit = 最大连续填充数（连续缺失段仅填前 limit 个）
             col_cache = self._cache_columns(self._columns)
-            new_data: Dict[str, list] = {
-                c: (
-                    col_cache[c]
-                    if value.get(c) is None
-                    else [value.get(c) if v is None else v for v in col_cache[c]]
-                )
-                for c in self._columns
-            }
+            new_data: Dict[str, list] = {}
+            for c in self._columns:
+                fill_val = value.get(c)
+                if fill_val is None:
+                    new_data[c] = col_cache[c]
+                    continue
+                filled_vals = []
+                run = 0
+                for v in col_cache[c]:
+                    if _is_missing(v):
+                        if limit is None or run < limit:
+                            filled_vals.append(fill_val)
+                            run += 1
+                        else:
+                            filled_vals.append(v)
+                    else:
+                        run = 0
+                        filled_vals.append(v)
+                new_data[c] = filled_vals
 
             if inplace:
                 self._reload(new_data)
@@ -3739,15 +3751,37 @@ class DataFrame:
             _fill = None
         else:
             _fill = fill_value
+        # pandas 3.1.1: method = 行级源点查找（新索引 label 不存在时，取源点行的
+        # 整行值）——先算行号映射（src_values 传行号），再构造数据
+        if method is not None:
+            from .series import Series as _SeriesClass
+
+            src_index = self._index or list(range(self._nrows))
+            old_index_map = {idx: i for i, idx in enumerate(src_index)}
+            row_order = _SeriesClass._apply_fill_method(
+                [
+                    old_index_map[label] if label in old_index_map else None
+                    for label in index_list
+                ],
+                src_index,
+                old_index_map,
+                index_list,
+                method,
+                limit=limit,
+                tolerance=tolerance,
+                src_values=list(range(self._nrows)),
+            )
+        else:
+            row_order = new_order
         # 使用字典推导式替代显式 for 循环
         new_data = {
             c: (
                 [
-                    self._inner.get_column(c).values[i] if i is not None else _fill
-                    for i in new_order
+                    self._inner.get_column(c).values[ri] if ri is not None else _fill
+                    for ri in row_order
                 ]
                 if c in self._columns
-                else [_fill] * len(new_order)
+                else [_fill] * len(row_order)
             )
             for c in new_cols
         }
@@ -3756,22 +3790,6 @@ class DataFrame:
         # pandas 3.1.1: 0 列结果保留行数（无列时 _nrows 由 index 决定）
         if not new_cols and index_list:
             result._nrows = len(index_list)
-        # 如果指定了 method，对每列的 None 值进行填充
-        if method is not None:
-            from .series import Series as _SeriesClass
-
-            for c in new_cols:
-                col_data = list(result._inner.get_column(c).values)
-                filled = _SeriesClass._apply_fill_method(
-                    col_data,
-                    [],
-                    {},
-                    index_list,
-                    method,
-                    limit=limit,
-                    tolerance=tolerance,
-                )
-                result._inner.set_column(c, filled)
         # 如果传入的是 Index 对象，共享其引用
         if index_obj_ref is not None:
             result._cached_index_ref = index_obj_ref
@@ -4099,9 +4117,30 @@ class DataFrame:
         if isinstance(to_replace, dict):
             to_map = to_replace
             new_data: Dict[str, list] = {}
-            for c in self._columns:
-                col_vals = list(self[c].values)
-                new_data[c] = [to_map.get(v, v) for v in col_vals]
+            # pandas 3.1.1: regex + dict → 键为模式（字符串值部分替换，按 dict 序）
+            if regex:
+                import re
+
+                compiled = [
+                    (re.compile(k) if isinstance(k, str) else k, v)
+                    for k, v in to_map.items()
+                ]
+                for c in self._columns:
+                    col_vals = list(self[c].values)
+                    out = []
+                    for v in col_vals:
+                        if isinstance(v, str):
+                            for pat, rep in compiled:
+                                if isinstance(pat, re.Pattern):
+                                    v = pat.sub(rep, v)
+                                else:
+                                    v = v.replace(str(pat), str(rep))
+                        out.append(v)
+                    new_data[c] = out
+            else:
+                for c in self._columns:
+                    col_vals = list(self[c].values)
+                    new_data[c] = [to_map.get(v, v) for v in col_vals]
         elif regex and isinstance(to_replace, str):
             import re
 
@@ -4109,8 +4148,9 @@ class DataFrame:
             new_data = {}
             for c in self._columns:
                 col_vals = list(self[c].values)
+                # pandas 3.1.1: regex 做部分替换（re.sub），非整值替换
                 new_data[c] = [
-                    value if isinstance(v, str) and pattern.search(v) else v
+                    pattern.sub(value, v) if isinstance(v, str) else v
                     for v in col_vals
                 ]
         elif isinstance(to_replace, (list, tuple)):
@@ -7535,6 +7575,25 @@ class DataFrame:
         pos = level % n_levels if level < 0 else level
         if not (0 <= pos < n_levels):
             raise IndexError(f"level {level} out of bounds")
+        # pandas 3.1.1: 单层索引 + 单层列 unstack() → Series MI (列, 行)
+        # （列外层、行内层，排序序），值 df[r, c]
+        if not is_mi:
+            col_cache = self._cache_columns(cols)
+            try:
+                cols_s = sorted(cols)
+                rows_s = sorted(idx)
+            except TypeError:
+                cols_s, rows_s = list(cols), list(idx)
+            row_pos = {r: i for i, r in enumerate(idx)}
+            keys: list = []
+            vals: list = []
+            for c in cols_s:
+                for r in rows_s:
+                    keys.append((c, r))
+                    vals.append(col_cache[c][row_pos[r]])
+            from .series import Series as _SeriesCls
+
+            return _SeriesCls(vals, index=keys)
         col_cache = self._cache_columns(cols)
         cells: Dict[tuple, Any] = {}
         rest_keys: list = []
@@ -8313,8 +8372,19 @@ class DataFrame:
         idx = (
             list(idx_vals) if idx_vals is not None else list(range(self._nrows))
         )
-        if not idx or not all(isinstance(v, datetime) for v in idx):
+        if not idx:
             raise ValueError("Only valid with DatetimeIndex")
+        # pandas 3.1.1: 非 datetime 索引（如 RangeIndex）→ 首/末值按 epoch 秒构造
+        # datetime 网格；原索引非 datetime → reindex 类型不匹配 → 全 miss → NaN
+        is_dt_idx = all(isinstance(v, datetime) for v in idx)
+        if not is_dt_idx:
+            from datetime import datetime as _dt
+
+            _epoch = _dt(1970, 1, 1)
+            idx = [
+                _epoch + timedelta(seconds=v) if isinstance(v, (int, float)) else _epoch
+                for v in idx
+            ]
         m = re.match(r"^(\d+)\s*([A-Za-zµ]+)$", str(freq).strip())
         if not m:
             raise ValueError(f"Invalid frequency: {freq}")
@@ -8355,7 +8425,8 @@ class DataFrame:
             target_idx.append(target_idx[-1] + delta)
 
         # 对每一列，按网格位置映射值（命中原索引的网格点取原值，新点为 None）
-        pos = {v: i for i, v in enumerate(idx)}
+        # 非 datetime 原索引：类型不匹配 → 无命中（pandas 3.1.1 行为）
+        pos = {v: i for i, v in enumerate(idx)} if is_dt_idx else {}
         new_data: Dict[str, list] = {}
         for c in self._columns:
             col_vals = list(self._inner.get_column(c).values)
@@ -8886,6 +8957,9 @@ class DataFrame:
         :param fill_method: 预填充方法 (默认 None: 不填充, 缺失传播)
         :param freq: 占位 (传入非 None 时抛 NotImplementedError)
         """
+        # pandas 3.1.1: 额外参数透传 shift（如 limit → NDFrame.shift() TypeError）
+        if kwargs:
+            self.shift(periods, **kwargs)
         new_data = {
             c: list(self[c].pct_change(periods, fill_method, freq, **kwargs).values)
             for c in self._columns
@@ -13378,6 +13452,7 @@ class _DataFrameResampler:
 DataFrame.fillna.__qualname__ = "NDFrame.fillna"
 DataFrame.to_csv.__qualname__ = "NDFrame.to_csv"
 DataFrame.resample.__qualname__ = "NDFrame.resample"
+DataFrame.shift.__qualname__ = "NDFrame.shift"
 
 
 class _RecordsDtype:

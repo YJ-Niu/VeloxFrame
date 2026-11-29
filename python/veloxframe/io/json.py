@@ -112,6 +112,20 @@ def read_json(
     return DataFrame._from_inner(_DataFrame(headers, series_list))
 
 
+def _iso_index_labels(idx, date_format):
+    """pandas 3.1.1 date_format='iso': datetime 索引标签 → 'YYYY-MM-DDTHH:MM:SS.SSS'。"""
+    from datetime import datetime as _dt
+
+    if date_format != "iso":
+        return idx
+    return [
+        v.strftime("%Y-%m-%dT%H:%M:%S") + ".%03d" % (v.microsecond // 1000)
+        if isinstance(v, _dt)
+        else v
+        for v in idx
+    ]
+
+
 def _iso_datetime_df(df):
     """pandas 3.1.1 date_format='iso': datetime 列 → 'YYYY-MM-DDTHH:MM:SS.SSS' 字符串。"""
     from datetime import datetime as _dt
@@ -225,12 +239,14 @@ def to_json(
             if dtype_str == "bool":
                 return "boolean"
             if "datetime" in dtype_str:
-                return "date-time"
+                return "datetime"
             return "string"
 
         def _jval(v):
             if isinstance(v, _dt):
-                return v.isoformat()
+                return v.strftime("%Y-%m-%dT%H:%M:%S") + ".%03d" % (
+                    v.microsecond // 1000
+                )
             return v
 
         if idx:
@@ -242,7 +258,7 @@ def to_json(
             elif isinstance(_iv, float):
                 idx_type = "number"
             elif isinstance(_iv, _dt):
-                idx_type = "date-time"
+                idx_type = "datetime"
             else:
                 idx_type = "string"
         else:
@@ -304,6 +320,7 @@ def to_json(
         import json
 
         idx = list(df._index) if df._index is not None else list(range(df._nrows))
+        idx = _iso_index_labels(idx, date_format)
         col_cache = {c: df._inner.get_column(c).values for c in cols}
         data = {
             "columns": cols,
@@ -327,6 +344,7 @@ def to_json(
         import json
 
         idx = list(df._index) if df._index is not None else list(range(df._nrows))
+        idx = _iso_index_labels(idx, date_format)
         col_cache = {c: df._inner.get_column(c).values for c in cols}
         data = {
             c: {str(idx[i]): col_cache[c][i] for i in range(df._nrows)}

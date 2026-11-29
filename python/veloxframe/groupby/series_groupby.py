@@ -137,13 +137,20 @@ class SeriesGroupBy:
         """返回每个分组的第 n 个值。
 
         :param n: 位置索引（支持负数）
+
+        pandas 3.1.1: nth 是行选择语义——结果索引 = 选中行的原始行 label
+        （按组出现序），非组键聚合；n 越界的组不贡献行。
         """
-
-        def _nth(key, items):
+        idx = self._s._index
+        out_idx = []
+        out_vals = []
+        for _key, items in self._groups.items():
             actual_n = len(items) + n if n < 0 else n
-            return items[actual_n][1] if 0 <= actual_n < len(items) else None
-
-        return self._build_grouped_series(_nth)
+            if 0 <= actual_n < len(items):
+                i, v = items[actual_n]
+                out_idx.append(idx[i] if idx is not None else i)
+                out_vals.append(v)
+        return Series(out_vals, name=self._s.name, index=out_idx)
 
     def idxmax(self, skipna: bool = True) -> Series:
         """分组最大值的位置索引。
@@ -1143,19 +1150,12 @@ class SeriesGroupBy:
         from ..dataframe import DataFrame
 
         if isinstance(q, (list, tuple)):
-            # 多分位数 -> 返回 DataFrame
-            result_rows = {}
-            for q_val in q:
-                result_rows[q_val] = [
-                    self._quantile_for_group(items, q_val)
-                    for items in self._groups.values()
-                ]
+            # 多分位数 -> 返回 Series（pandas 3.1.1: MultiIndex 索引 (组键, 分位值)，
+            # 组键外层、分位值内层，组键排序序）
             keys = self._sorted_keys(self._groups.keys())
-            df = DataFrame(result_rows)
-            df = df.T
-            df._columns = list(keys)
-            df._index = list(q)
-            return df
+            idx = [(k, qv) for k in keys for qv in q]
+            vals = [self._quantile_for_group(self._groups[k], qv) for k in keys for qv in q]
+            return Series(vals, name=self._s.name, index=idx)
         return self._build_grouped_series(
             lambda _, items: self._quantile_for_group(items, q)
         )
@@ -1412,3 +1412,8 @@ if "Series" not in globals() or not callable(globals().get("Series", None)):
     Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
     DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
+
+
+# pandas 3.1.1: unexpected kwarg 消息前缀对齐 GroupBy 基类名（51 轮 __qualname__ 技巧）
+SeriesGroupBy.first.__qualname__ = "GroupBy.first"
+SeriesGroupBy.last.__qualname__ = "GroupBy.last"

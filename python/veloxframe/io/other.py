@@ -98,9 +98,10 @@ def read_hdf(path_or_buf, key: str = "data", **kwargs) -> DataFrame:
                 return DataFrame(data)
             raise KeyError(f"Key '{key}' not found in HDF5 file")
     except ImportError:
+        # pandas 3.1.1 消息格式对齐（pytables 缺失）
         raise ImportError(
-            "read_hdf requires tables to be installed. "
-            "Install with: pip install tables"
+            "`Import pytables` failed.  Use pip, conda, or your preferred "
+            "package management tool to install the pytables package."
         )
 
 
@@ -133,9 +134,10 @@ def to_hdf(
                 row.append()
             table.flush()
     except ImportError:
+        # pandas 3.1.1 消息格式对齐（pytables 缺失）
         raise ImportError(
-            "to_hdf requires tables to be installed. "
-            "Install with: pip install tables"
+            "`Import pytables` failed.  Use pip, conda, or your preferred "
+            "package management tool to install the pytables package."
         )
 
 

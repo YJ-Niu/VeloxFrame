@@ -2503,6 +2503,8 @@ class Series:
         if hasattr(self, "_attrs"):
             out._attrs = dict(self._attrs)
         out._index_name = getattr(self, "_index_name", None)
+        # 传播 Index 对象引用（to_timestamp 的 PeriodIndex 识别依赖它）
+        out._cached_index_ref = getattr(self, "_cached_index_ref", None)
         return out
 
     def drop(
@@ -2937,15 +2939,6 @@ class Series:
 
         n = len(new_values)
         filled = list(new_values)
-
-        # 收集有值的位置
-        valid_positions = []
-        for i, val in enumerate(filled):
-            if val is not None:
-                valid_positions.append(i)
-
-        if not valid_positions:
-            return filled
 
         # pandas 3.1.1: method = 源点查找（非新序列简单前向/后向填充）
         # ffill: 最近左侧源点; bfill: 最近右侧源点; nearest: 最近源点
@@ -4045,6 +4038,9 @@ class Series:
             for v in self.values:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
+        # pandas 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
+        if skipna and self.values and all(_is_missing(v) for v in self.values):
+            raise ValueError("Encountered all NA values")
         idx = self.argmax()
         if idx is None:
             return None
@@ -4057,6 +4053,9 @@ class Series:
             for v in self.values:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
+        # pandas 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
+        if skipna and self.values and all(_is_missing(v) for v in self.values):
+            raise ValueError("Encountered all NA values")
         idx = self.argmin()
         if idx is None:
             return None
@@ -4939,6 +4938,9 @@ class Series:
             raise ValueError(
                 f"fill_method must be None; got fill_method={fill_method!r}."
             )
+        # pandas 3.1.1: 额外参数透传 shift（如 limit → NDFrame.shift() TypeError）
+        if kwargs:
+            self.shift(periods, **kwargs)
         values = self.values
         n = len(values)
         if periods == 0:
@@ -5072,7 +5074,8 @@ class Series:
             out = []
             for v in values:
                 if v is None:
-                    out.append(acc)
+                    # pandas 3.1.1: 缺失位置保持缺失（不携带累积值）
+                    out.append(None)
                 else:
                     acc = v if acc is None else max(acc, v)
                     out.append(acc)
@@ -5109,7 +5112,8 @@ class Series:
             out = []
             for v in values:
                 if v is None:
-                    out.append(acc)
+                    # pandas 3.1.1: 缺失位置保持缺失（不携带累积值）
+                    out.append(None)
                 else:
                     acc = v if acc is None else min(acc, v)
                     out.append(acc)
@@ -7548,8 +7552,23 @@ class Series:
         :return: Series
         """
         from ._scalars import Period as _Period
+        from datetime import datetime as _dt
 
         idx = list(self._index) if self._index is not None else list(range(len(self)))
+        # pandas 3.1.1: PeriodIndex 源（index 存为起点 datetime）→ 用原 freq
+        # 按 how 计算 start/end/middle（_cached_index_ref 保留 PeriodIndex 引用）
+        _iref = getattr(self, "_cached_index_ref", None)
+        if (
+            _iref is not None
+            and type(_iref).__name__ == "PeriodIndex"
+            and idx
+            and all(v is None or isinstance(v, _dt) for v in idx)
+        ):
+            new_idx = [
+                _Period(v, _iref.freq).to_timestamp(how) if isinstance(v, _dt) else v
+                for v in idx
+            ]
+            return Series(list(self.values), name=self.name, index=new_idx)
         if not idx or not any(
             isinstance(v, _Period) for v in idx if v is not None
         ):
@@ -7566,3 +7585,4 @@ class Series:
 Series.fillna.__qualname__ = "NDFrame.fillna"
 Series.to_csv.__qualname__ = "NDFrame.to_csv"
 Series.resample.__qualname__ = "NDFrame.resample"
+Series.shift.__qualname__ = "NDFrame.shift"

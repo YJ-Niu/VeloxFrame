@@ -2121,6 +2121,183 @@ veloxframe/
 
 ---
 
+### 7.78 行为层深度对齐：SGB.nth 行选择语义 + first/last 三个锁项 + 14 项行为面确认（2026-11-29 第七十一轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round71.py`（18 项：S.first（双侧 AttributeError 锁）、D.first（锁）、D.last（锁）、D.pivot 深度、gb.first 深度、gb.last 深度、D.where 标量 other、S.clip 深度、D.round decimals 负数、S.reorder_levels MI、D.reorder_levels MI、S.swaplevel MI index、gb.nth 深度、to_datetime format、D.memory_usage deep、S.is_unique、D.duplicated subset、gb.cummax）。首轮实证 **17/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.nth` 是行选择语义（非组键聚合）**：结果索引 = 选中行的**原始行 label**（按组出现序），非组键；fixture groupby [0,0,1,1] nth(0) → pd idx [0,2] values [1,3]，旧实现返回组键 idx [0,1]；n 越界的组不贡献行（非 None 占位）；59 轮交替 fixture（groupby [0,1,0,1]）组键与原始索引巧合一致故未暴露
+- **`first`/`last` 移除面确认（3 个锁项）**：`S.first`/`S.last`/`D.first`/`D.last` 在 2.0+ 移除（AttributeError），我方 DataFrame/Series 类天然无此方法（一致）；**注意 dataframe.py 中 `first`/`last` def 属 Resample 类**（`_collect` 聚合，pd Resample.first/last 仍存在）——能力扫描 `grep -c "    def first("` 的 D:1 命中即 Resample，勿误移除
+- **行为面确认（一次通过）**：`D.pivot(index, columns, values)`（缺失组合 NaN，列标签偏差 ⑥ drep_n）、`gb.first`/`gb.last`（跳过缺失取首/末非缺失）、`D.where(cond, 标量 other)`、`S.clip(lower, upper)`、`D.round(decimals=-1)`（负数舍入到十位，银行家舍入一致）、`S.reorder_levels([1,0])`（MI index 层级重排）、`D.reorder_levels([1,0])`、`S.swaplevel(0, 1)`（MI index 交换）、`rpd.to_datetime(list, format=)`（顶层函数 format 解析）、`D.memory_usage(deep=True)`（int/float 列 8×n + RangeIndex，与 pd 一致）、`S.is_unique`、`D.duplicated(subset=)`、`gb.cummax`（组内累计最大回填原位）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`nth` 重写为行选择语义（遍历 `_groups` 按组出现序取第 n 个 (pos,val)，结果 index = 原始行 label，越界组跳过；不再走 `_build_grouped_series`）
+- **testing**：round71 探针落盘
+- **记录顺延**：DGB.nth 可能有同款组键索引问题（本轮仅 SGB 探针覆盖，后续轮验证）；S.describe percentiles、D.info buf 顺延后续轮
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round71 探针 **18/18**
+
+---
+
+### 7.79 行为层深度对齐：DGB array-like by + _apply_fill_method 全缺失源点填充 + gb.fillna 锁 + 14 项行为面确认（2026-11-29 第七十二轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round72.py`（18 项：DGB.nth 行选择语义（71 轮顺延）、S.describe percentiles、D.info buf、gb.cummin 深度、S.rolling min_periods 深度、D.resample label 深度、gb.fillna（双侧 AttributeError 锁）、D.ffill limit 深度、S.align 深度、D.combine_first、D.to_dict orient、gb.ohlc 深度、S.reindex tolerance、D.mask DataFrame other、gb.filter 深度、S.isin 数值 list、D.reindex 列 subset）。首轮实证 **15/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`DGB` 构造器 array-like by 支持**：list by 元素不全是列名（或可调用）时整体作为**单个键数组**（key array），非多个 by spec——`df.groupby(['x','x','y','y'])`（'x' 非列名）→ 按键数组分组；旧实现无条件 `get_column(c) for c in by` → KeyError；fixture 用字符串组键避开 pd 无名单级 index groupby 角 bug（71 轮记录）；**DGB.nth 本身已是行选择语义**（原始 label 索引，71 轮 SGB.nth 修复同款但 DGB 本来就对）
+- **`_apply_fill_method` 全缺失新索引源点填充**：头部残留旧简单填充时代的 `valid_positions` 早退（新序列无有效值直接 return）——源点查找语义下新索引**全部标签缺失**时（`s idx [1,3,5]` reindex [2,4]）仍须从源点填充（nearest → [2.0, 3.0] 平距取右）；68 轮 fixture [1,2,4,5] 含精确命中（valid_positions 非空）故未暴露；tolerance 数值距离路径本身正常
+- **`gb.fillna` 双侧移除确认**：SGB/DGB `fillna` 在 3.1.1 均无（AttributeError），我方天然一致 → 锁项
+- **D.info 首行产品身份差异（⑤ 类新增）**：info 输出首行 `<class 'veloxframe.DataFrame'>` vs pd `<class 'pandas.DataFrame'>`，其余逐字节一致（RangeIndex/columns/dtypes/memory usage 164.0 bytes）——探针归一（去首行），记录不改
+- **行为面确认（一次通过）**：`S.describe(percentiles=)`、`gb.cummin`、`S.rolling(3, min_periods=1).mean()`、`D.resample('1D', label='left').sum()`、`D.ffill(limit=1)`（连续 limit 计数）、`S.align`（索引并集缺失 NaN）、`D.combine_first`（缺失填充 + 新列补入）、`D.to_dict(orient='index')`、`gb.ohlc`（含 None 组）、`D.mask(cond, DataFrame other)`、`gb.filter(lambda)`（组和值过滤保留整行）、`S.isin(list)`、`D.reindex(columns=subset)`（列选择 + 重排）
+
+**修复清单**：
+- **groupby/dataframe_groupby.py**：构造器 `by_cols` 解析加 array-like 模式（list by 元素不全是列名/可调用 → `by_cols = [self._by]` 单键数组）
+- **series.py**：`_apply_fill_method` 删 `valid_positions` 收集与早退（源点查找语义下不再需要）
+- **dataframe.py**：D.groupby 一度加 items 包装后确认是死代码（常规分支走 `resolve_groupers` + 原始 by），已回退
+- **testing**：round72 探针落盘 + D.info 首行归一辅助 `_info_body`
+- **记录顺延**：DGB 键数组模式的 agg 系列（as_index 组键列提取）可能受影响（本轮仅 nth 探针覆盖，后续轮验证）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round72 探针 **18/18**
+
+---
+
+### 7.80 行为层深度对齐：DGB 键数组 agg 索引解包 + S.repeat axis 锁 + 15 项行为面确认（2026-11-29 第七十三轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round73.py`（18 项：DGB 键数组 agg（72 轮顺延）、S.to_dict label 键、S.nsmallest keep='all'、D.sort_values kind、S.sort_index 降序、D.sort_index 多级、gb.rank 深度、S.set_axis labels、D.add_prefix、D.add_suffix、S.reindex copy（弃用仍可用）、D.loc[0:1] 整型切片、S.between 默认、D.select_dtypes include、gb.std ddof=0、D.update 深度、S.repeat axis（ValueError 锁）、D.repeat（锁））。首轮实证 **16/18**，修复后 **18/18 全绿**（首轮另发现探针误用 srep 处理 DataFrame，改 drep）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`DGB` 键数组模式完整语义**：`self._by = [key_array]`（单元素，与单列名模式同形态）→ 13 处 `len(self._by) == 1` 索引解包点（`key[0]`）全部天然适用，agg 结果索引 = 键值（'x'/'y'）非单元素 tuple；3 处列提取点（`_agg` Rust 单列快路径 / `__getitem__` / `value_counts`）加键数组守卫（`isinstance(self._by[0], (list, tuple))`）——Rust 快路径 `by_col` 必须是列名，键数组非列名不能走（`_columns.index(list)` ValueError 实证）
+- **`S.repeat(axis=1)` 精确 ValueError**："the 'axis' parameter is not supported in the pandas implementation of repeat()"（3.x axis 参数保留签名但不支持非 None，我方同款消息）
+- **`D.repeat` 双侧移除**：DataFrame 无 repeat（Series only），双方 AttributeError → 锁项
+- **`S.reindex(copy=True)` 弃用仍可用**（68 轮 D 侧同款，结果正常）
+- **`D.sort_values(kind='mergesort')` 稳定排序**：同值保原序（[2,1,2,1] → idx [1,3,0,2]）
+- **行为面确认（一次通过）**：`S.to_dict`（label 键 dict）、`S.nsmallest(keep='all')`（同值全保留）、`S.sort_index(ascending=False)`、`D.sort_index()`（MI 层级排序）、`gb.rank`（组内 default average）、`S.set_axis(labels)`（长度校验 + 替换）、`D.add_prefix/add_suffix`（列名前后缀）、`D.loc[0:1]`（整型切片双闭）、`S.between`（默认含端点）、`D.select_dtypes(include=['int64'])`、`gb.std(ddof=0)`（总体标准差）、`D.update`（other 的 None 不覆盖）
+- **探针陷阱新增**：t() 的归一函数必须匹配结果类型——DataFrame 结果误用 srep 会经 `list(DF.values)` 命中 ⑥ 行 dict 偏差，造成假差异（D.sort_values kind 项）
+
+**修复清单**：
+- **groupby/dataframe_groupby.py**：构造器键数组模式 `self._by = [key_array]` + by_cols 解析（`isinstance(self._by[0], (list, tuple))`）；`_agg` Rust 快路径 / `__getitem__` / `value_counts` 三处键数组守卫；value_counts 重构时曾把 `def key_fn` 挤进 elif 分支导致单列模式 UnboundLocalError（api_gaps test_dgb_value_counts 回归），已重构为单列分支内区分键数组恢复结构
+- **testing**：round73 探针落盘（含 D.sort_values 项 srep→drep 修正）
+- **记录顺延**：DGB 键数组模式的 agg 列提取系列（`_agg` Python 回退路径外其他方法）未全覆盖，后续轮验证
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round73 探针 **18/18**
+
+---
+
+### 7.81 行为层深度对齐：D.reindex method 行级源点查找重写 + D.fillna dict limit + 14 项行为面确认（2026-11-29 第七十四轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round74.py`（18 项：DGB 键数组 __getitem__（73 轮顺延）、DGB.size 列模式、S.to_dict int 键、D.to_dict orient='records'、SGB.first as_index（TypeError 锁）、D.resample asfreq、D.reindex method='ffill'、D.query and 深度、S.str.len、D.eval 赋值、S.duplicated keep='last'、gb.transform('sum')、S.map None 值、D.merge inner、S.reindex str 索引、D.fillna dict+limit、gb.nunique(dropna=False) 数值、D.to_csv float_format）。首轮实证 **15/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.reindex(method=)` 行级源点查找重写**：旧实现两处缺陷——① 调 `_apply_fill_method` 时传空 `src_index=[]`/`old_index_map={}`（源点查找无法定位源点）；② `result._inner.set_column(c, filled)` 调用不存在的 Rust API（AttributeError `'veloxframe._DataFrame' object has no attribute 'set_column'`）；新实现**行级源点查找**（新索引 label 不存在时取源点行的整行值，非逐单元格填充）：`_apply_fill_method` 的 `src_values` 传**行号列表**，先算 row_order 行号映射再构造 new_data（src_index/old_index_map 用原 DF 的索引与位置映射）
+- **`D.fillna(dict, limit=)` 生效**：limit = 最大连续填充数（连续缺失段仅填前 limit 个，70 轮 S 侧同款逻辑）；dict 分支原先完全无 limit 处理；填充判定从 `v is None` 统一为 `_is_missing`（None+NaN，与 pd 一致）
+- **`SGB.first/last` unexpected kwarg 消息前缀**：pd 3.1.1 为 "GroupBy.first() got an unexpected keyword argument 'as_index'"（GroupBy 基类名），我方原 "SeriesGroupBy.first()"——51 轮 `__qualname__` 技巧（`SeriesGroupBy.first.__qualname__ = "GroupBy.first"`，last 同款）
+- **`Resample.asfreq` 语义**：要求唯一 datetime 索引（缺失桶补 NaN 行，重复 label 抛 ValueError "cannot reindex on an axis with duplicate labels"）——探针 fixture 必须用唯一索引（首轮 fixture 01-01 双行直接撞 pd 的 ValueError）
+- **行为面确认（一次通过）**：`DGB 键数组 __getitem__`（gb[列] → SeriesGroupBy.sum，73 轮顺延关闭）、`DGB.size`（列模式组计数）、`S.to_dict`（int label 键）、`D.to_dict(orient='records')`、`D.query("a > 1 and b < 4")`（and 组合）、`S.str.len`、`D.eval("c = a + b")`（in-place 赋值）、`S.duplicated(keep='last')`、`gb.transform('sum')`（字符串聚合广播）、`S.map`（dict 值含 None）、`D.merge(on='k')`（inner）、`S.reindex`（str 索引缺失 NaN）、`gb.nunique(dropna=False)`（数值 + 缺失计数）
+- **已知架构偏差 ⑥ 应用**：list-of-lists 构造的默认列标签 [0,1] (int) 我方为 ['0','1'] (str)，探针 D.reindex ffill 项 `drep_n` 归一（idx/rows 完全一致）
+
+**修复清单**：
+- **dataframe.py**：`reindex` method 路径重写（行级源点查找 + 删 set_column 死代码 + new_data 构造改用 row_order）；`fillna` dict 分支加 run 连续计数（limit）+ `_is_missing` 统一
+- **groupby/series_groupby.py**：文件尾加 `SeriesGroupBy.first/last.__qualname__ = "GroupBy.first/last"`
+- **testing**：round74 探针落盘（D.reindex ffill 项 drep_n）
+- ~~**记录顺延**：`DataFrame.asfreq(freq)`（:8301）为 pd 3.x 已移除的超集方法~~ **【75 轮更正：实证 pd 3.1.1 `D.asfreq` 仍存在（`NDFrame.asfreq` bound method，非 2.0 移除），非超集，无需移除；行为差异（非 datetime 索引）已在 75 轮修复】**；D.to_csv float_format 项本轮一次通过（D 侧参数本就生效）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round74 探针 **18/18**
+
+---
+
+### 7.82 行为层深度对齐：S.to_timestamp how 生效 + D.to_json 索引 iso + 14 项行为面确认（2026-11-29 第七十五轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round75.py`（18 项：D.asfreq 行为（74 轮记录更正项）、S.to_timestamp how='end'、gb.ohlc 字符串组键、D.pivot index 多列（MI）、S.rolling center、D.corrwith 深度、S.idxmax 全缺失（ValueError 锁）、D.drop columns 参数、S.to_period freq、D.set_index 深度、gb.get_group 字符串键、S.round 负数深度、D.nlargest keep='all'、S.align join='inner'、D.stack future_stack=False、gb.median 奇数深度、S.to_frame name、D.to_json date_format 索引）。首轮实证 **14/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.to_timestamp(how='end')` 生效（根因 = PeriodIndex 存 datetime 起点）**：PeriodIndex `_data` 存 period 起点 datetime（非 Period 对象），Series._index 为 datetime 列表 → S.to_timestamp 无 Period 可识别 → 早退副本（how 失效恒起点）；修复 = S.to_timestamp 经**既有 `_cached_index_ref`**（PeriodIndex 是 Index 子类，构造器已保留引用，type 名 duck 判定避免循环导入）取原 freq，`Period(datetime, freq).to_timestamp(how)` 计算（M 分支 how='end' = 月末 23:59:59.999999，microsecond=999999 与 pd 显示对齐）；Series.copy 补传 `_cached_index_ref`（否则 copy().to_timestamp(how) 失效）
+- **`D.to_json(date_format='iso')` 索引标签 iso 化**：`_iso_datetime_df` 只处理 datetime **列**，datetime **索引**标签走 `str(idx[i])`（空格格式）；新增 `_iso_index_labels`（`'YYYY-MM-DDTHH:MM:SS.SSS'`，T 分隔 + 3 位毫秒，microsecond//1000）应用于 columns/split 两 orient（values/records 无索引不受影响）
+- **`D.asfreq` 非 datetime 索引**：pd 将首/末值按 epoch 秒构造 datetime 网格，原索引非 datetime → reindex 类型不匹配（int vs datetime）→ 全 miss → 全 NaN（如 RangeIndex [0,1] asfreq('1D') → 1 行 [1970-01-01] NaN）；旧实现直接抛 "Only valid with DatetimeIndex"；修复 = 非 datetime 索引转 epoch datetime 网格 + `pos = {}` 空映射（全 NaN）
+- **`S.idxmax/idxmin(skipna=True)` 全缺失**：抛精确 ValueError "Encountered all NA values"（旧实现 argmax 返回 None → 返回 None）
+- **行为面确认（一次通过）**：`gb.ohlc`（字符串组键 + None 值）、`D.pivot(index=['g1','g2'])`（MI 索引）、`S.rolling(2, center=True)`、`D.corrwith`（2 列 Pearson）、`D.drop(columns=[...])`、`S.to_period('M')`、`D.set_index('a')`（字符串列）、`gb.get_group`（字符串键）、`S.round(-1)`（负数银行家舍入）、`D.nlargest(keep='all')`、`S.align(join='inner')`、`D.stack(future_stack=False)`（仍可用，MI 索引）、`gb.median`（奇数中位数）、`S.to_frame(name='x')`
+- **探针 fixture 教训**：Resample.asfreq 要求唯一索引（重复 label 抛 ValueError）——fixture 设计前须先实证边界条件（74 轮）；D.asfreq 的 datetime 在 **index** vs **列** 走不同序列化路径（本轮 to_json）
+
+**修复清单**：
+- **series.py**：`to_timestamp` 加 PeriodIndex 源识别分支（`_cached_index_ref` + type 名判定 + `Period(v, freq).to_timestamp(how)`）；`copy` 补传 `_cached_index_ref`；`idxmax/idxmin` 加全缺失 ValueError
+- **dataframe.py**：`asfreq` 非 datetime 索引改 epoch 网格（is_dt_idx 判定 + `pos = {}` 空映射）
+- **io/json.py**：新增 `_iso_index_labels` + columns/split orient 应用
+- **testing**：round75 探针落盘
+- **记录更正**：74 轮 "D.asfreq 为 pd 已移除超集" 误记（实证 pd 3.1.1 仍存在），已在 7.81 段落标注
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round75 探针 **18/18**
+
+---
+
+### 7.83 行为层深度对齐：SGB.quantile(list) MultiIndex + StringAccessor.cat 双形态 + 13 项行为面确认（2026-11-29 第七十六轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round76.py`（18 项：D.to_json table+datetime 索引（75 轮顺延）、DGB.agg 多列混合 dict、D.replace dict、S.to_datetime errors='coerce'、D.sort_values na_position、SGB.cumcount、S.shift fill_value、D.melt id_vars 多列、S.pct_change limit（TypeError 锁）、D.cov 深度、S.str.cat、D.to_string header=False、SGB.quantile list、S.unstack level+fill_value、D.loc 布尔行索引、S.rolling apply raw=False、SGB.describe 深度、D.to_csv float_format）。首轮实证 **13/18**，修复后 **18/18 全绿**（首轮 D.to_feather 项因 pyarrow 环境差异改 D.to_csv float_format）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.quantile(list)` 返回 Series（MultiIndex 索引 (组键, 分位值)）**——组键外层、分位值内层，组键排序序（如 [0.25,0.75] → idx [(0,0.25),(0,0.75),(1,0.25),(1,0.75)]）；旧实现返回转置布局 DataFrame（idx=分位值, cols=组键）双错；④ 架构偏差记录（quantile(list) 需 MultiIndex）本轮于 SGB 侧关闭
+- **`StringAccessor.cat` 双形态签名**：pd 为 `cat(others=None, sep=None, join='left', ignore_index=False)`——others=None 拼接为单个字符串（None 元素被跳过、sep=None 视为 ""）；others=Series 按 index 左对齐（缺失 → 缺失）；others=其他可迭代逐位置拼接（长度不匹配 ValueError "Length of values (N) does not match length of index (M)"）；旧实现为 `cat(sep="", na_rep=None)` 单形态（sep 第 1 位置参数，与 pd 的 others 冲突 → "got multiple values for argument 'sep'"）；na_rep 保留为附加参数（29 轮既有测试兼容）
+- **`S/D.pct_change(limit=)` 透传 shift 抛错**：pd 的 limit 等额外参数透传内部 shift → TypeError "NDFrame.shift() got an unexpected keyword argument 'limit'"；旧实现 `**kwargs` 被静默吞掉；修复 = `if kwargs: self.shift(periods, **kwargs)` + `Series.shift`/`DataFrame.shift.__qualname__ = "NDFrame.shift"`（51 轮技巧）
+- **`D.to_json(orient='table')` datetime 类型名与值格式**：schema type = **'datetime'**（非 JSON-Schema 的 'date-time'）；datetime 值 = 'YYYY-MM-DDTHH:MM:SS.mmm' 毫秒字符串（非 `isoformat()` 的微秒自适应格式）——索引与列同规则
+- **`D.to_feather` 环境差异（记录不改）**：我方 Rust IPC 实现无 pyarrow 也成功；pd 3.1.1 依赖 pyarrow（缺失 → ImportError "`Import pyarrow` failed."）——pyarrow 在场环境两侧一致，探针不入该面
+- **行为面确认（一次通过）**：`DGB.agg({'a':'sum','b':'mean'})`（多列混合 dict）、`D.replace({1:10})`、`rpd.to_datetime(errors='coerce')`（'bad' → NaT）、`D.sort_values(na_position='first')`、`SGB.cumcount`、`S.shift(fill_value=0)`、`D.melt(id_vars=[...])`（多列 id）、`D.cov`（2 列 ddof=1 矩阵）、`D.to_string(header=False)`、`S.unstack(level=1, fill_value=0)`、`D.loc[[True,False,True]]`（布尔行掩码）、`S.rolling.apply(raw=False)`（窗口 Series 输入）、`SGB.describe`、`D.to_csv(float_format)`
+- **探针陷阱新增**：norm 需加 `v is pd.NaT` 处理（to_datetime coerce 的 NaT 与 None 同归 '<missing>'）；既有测试 `str.cat(sep=..., na_rep=...)` 位置/关键字调用在新签名下兼容（sep 改第 2 参数、na_rep 附加参数）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`quantile` list 分支重写（Series + MI (组键, 分位值)，源 Series 属性为 `self._s` 非 obj）
+- **accessors/string.py**：`cat` 签名重写（others/sep/join/ignore_index + na_rep 兼容参数，双形态实现）
+- **series.py / dataframe.py**：`pct_change` kwargs 透传 shift；`Series.shift`/`DataFrame.shift.__qualname__`
+- **io/json.py**：table orient 类型名 'date-time' → 'datetime'（索引 + 列）+ datetime 值 iso 毫秒
+- **testing**：round76 探针落盘（D.to_feather 项改 D.to_csv float_format）
+- **记录顺延**：DGB.quantile(list) 布局（SGB 侧本轮关闭，DGB 侧未实证）；str.cat join='right'/'outer' 分支（仅实现 left/默认 + inner 语义）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round76 探针 **18/18**
+
+---
+
+### 7.84 行为层深度对齐：DGB.quantile(list) MultiIndex + str.cat join='right' + to_hdf 消息对齐（2026-11-29 第七十七轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round77.py`（18 项：DGB.quantile list 布局（76 轮顺延）、S.str.cat join='right'（76 轮顺延）、SGB.size 深度、S.to_json orient='index'、S.to_json lines、D.ffill axis=1、S.where 深度、D.clip bounds、gb.skew 深度、S.idxmin skipna、D.rename columns 函数、gb.fillna 锁（72 轮顺延）、D.isin list、S.str.get、D.resample on 参数、gb.sem 深度、D.to_clipboard 锁（72 轮顺延）、S.to_hdf 锁）。首轮实证 **13/18**，修复后 **18/18 全绿**（首轮 D.to_excel/D.to_clipboard 两项环境差异改功能性项）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`DGB.quantile(list)` 布局**：DataFrame，index = MultiIndex (组键, 分位值)（组键外层、分位值内层、组键排序序），columns = 列名（SGB 侧 76 轮已关闭为 Series 同序 MI，DGB 侧本轮关闭——④ 架构偏差记录 quantile(list) 需 MultiIndex 双侧关闭）
+- **`str.cat(others=Series, join='right')`**：结果按 **right 索引序**（left 缺失位 → 缺失），join 默认 'left' 按 left 索引序（76 轮实现仅 left 分支，right 被忽略 → 本轮补 right 分支）
+- **`to_hdf/read_hdf` 缺 pytables 消息对齐**：pd 为 "`Import pytables` failed.  Use pip, conda, or your preferred package management tool to install the pytables package."（io/other.py 两处）
+- **环境差异记录（记录不改，探针不入）**：`D.to_excel`（我方成功 vs pd 缺 openpyxl ModuleNotFoundError）、`D.to_parquet`（我方 Rust 成功 vs pd 缺 pyarrow/fastparquet ImportError）、`D.to_clipboard`（macOS pd 成功 vs 我方需 pyperclip 缺失 ImportError）——与 D.to_feather（76 轮）同模式，pyarrow/库在场环境两侧一致
+- **行为面确认（一次通过）**：`SGB.size`、`S.to_json(orient='index')`（{label: value}）、`S.to_json(orient='records', lines=True)`、`D.ffill(axis=1)`（横向填充）、`S.where(条件, 标量 other)`、`D.clip(3, 7)`（上下界）、`SGB.skew`（含缺失组）、`S.idxmin(skipna=False)`（70 轮修复复验）、`D.rename(columns=函数)`、`gb.fillna`（72 轮移除锁复验）、`D.isin([1,5])`（跨列成员）、`S.str.get(0)`（越界/缺失 → None）、`D.resample('1D', on='ts')`（列式时间列 resample）、`SGB.sem`
+- **探针陷阱新增**：list-of-lists 构造的 D.ffill axis=1 结果列标签 int→str ⑥ 偏差（drep_n 归一）；环境缺库面（to_excel/to_parquet/to_clipboard）两侧异常/结果必异，探针须换功能性项而非锁项
+
+**修复清单**：
+- **groupby/dataframe_groupby.py**（76 轮 SGB 同款机制）：DGB `quantile` list 分支（Series/DF + MI (组键, 分位值)）
+- **accessors/string.py**：`cat` Series 分支加 join='right'（right 索引序）
+- **io/other.py**：`read_hdf`/`to_hdf` 缺 pytables 消息对齐 pd 格式
+- **testing**：round77 探针落盘（D.to_excel→S.to_json lines、D.to_clipboard→D.dropna subset、D.ffill 项 drep_n）
+- **记录顺延**：str.cat join='outer' 分支（仅 left/right）；环境缺库 IO 面（to_excel/to_parquet/to_clipboard/to_feather/to_hdf 在库缺失环境的单侧行为）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round77 探针 **18/18**
+
+---
+
+### 7.85 行为层深度对齐：D.replace regex 部分替换 + S.cummax/cummin 缺失保留 + 15 项行为面确认（2026-11-29 第七十八轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round78.py`（18 项：S.str.cat join='outer'（77 轮顺延）、SGB.agg 列表多聚合、D.to_csv chunksize、S.map 函数+缺失、D.bfill axis=1、S.sort_values kind、gb.nunique 默认深度、D.replace regex、S.to_list 混合类型、D.swaplevel 深度、S.ewm span=2 NaN（避开阻塞组合）、D.join suffixes、SGB.idxmax 深度、S.str.pad、D.apply axis=1 深度、SGB.count 深度、D.pivot_table columns 参数、S.cummax None 深度）。首轮实证 **15/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.replace(regex=True)` 部分替换**：pd 用 `re.sub` 部分替换（'^a' 对 'abc' → 'Xbc'），旧实现整值替换（命中即换整值 → 'X'）；改为 `pattern.sub(value, v)`
+- **`S.cummax/cummin(skipna=True)` 缺失位置保留**：pd 的缺失位置保持缺失（[1,3,2,None,5] cummax → [1,3,3,NaN,5]），旧实现 `out.append(acc)` 携带累积值（→ [1,3,3,3,5]）；cummax/cummin 同款逻辑体两处同修（replace_all 撞车教训：同款逻辑体锚点需 replace_all 或加上下文消歧）
+- **`str.cat join='outer'`**：并集索引**排序序**（left [1,2] + right [0,1] → [0,1,2]，非"left 在前"；实证两轮确认），缺失位 → 缺失；不可排序 label 回退插入序
+- **行为面确认（一次通过）**：`SGB.agg(['sum','mean'])`（列表多聚合 → DF cols=聚合名）、`D.to_csv(chunksize=2)`、`S.map(函数)`（缺失传播）、`D.bfill(axis=1)`、`S.sort_values(kind='mergesort')`、`gb.nunique`（默认 dropna=True）、`S.to_list`（混合类型）、`D.swaplevel(0,1)`（MI 索引）、`S.ewm(span=2).mean()`（NaN 输入，避开 75 轮记录的 span=3+adjust=False 阻塞组合）、`D.join(lsuffix=,rsuffix=)`（同名列冲突后缀）、`SGB.idxmax`（原始行 label）、`S.str.pad(4, fillchar='*')`、`D.apply(axis=1)`（行函数）、`SGB.count`、`D.pivot_table(index=,columns=,values=)`（显式参数）
+- **探针陷阱新增**：S.str.pad 探针行曾缺右括号（SyntaxError）——单行 t() 长 lambda 嵌套后收尾括号易漏；EWM 探针须避开已知阻塞组合（span=3+adjust=False+NaN gap 方差状态机，~3% 偏差）
+
+**修复清单**：
+- **dataframe.py**：`replace` regex 分支改 `pattern.sub` 部分替换
+- **accessors/string.py**：`cat` Series 分支加 join='outer'（并集排序序 + TypeError 回退）
+- **series.py**：`cummax`/`cummin` skipna 缺失位置 `out.append(None)`（两处同款逻辑体）
+- **testing**：round78 探针落盘（S.str.pad 行括号修复）
+- **记录顺延**：D.replace regex 的 dict 形式（{pattern: value}）；str.cat join='outer' 混合类型 label 排序回退（未实测）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round78 探针 **18/18**
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -2130,9 +2307,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~56      | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~825     | ~8       | 98%     |
-| **总计**                 | **~1081** | **~28**  | **97%** |
+| 测试与验证               | ~64      | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~969     | ~8       | 98%     |
+| **总计**                 | **~1233** | **~28**  | **97%** |
 
 ---
 

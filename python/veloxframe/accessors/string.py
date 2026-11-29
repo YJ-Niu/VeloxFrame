@@ -294,15 +294,92 @@ class StringAccessor:
             [str(v)[s] if v is not None else None for v in self._s.values]
         )
 
-    def cat(self, sep: str = "", na_rep=None) -> str:
-        parts = []
-        for v in self._s.values:
-            if v is None:
-                if na_rep is not None:
-                    parts.append(str(na_rep))
-            else:
-                parts.append(str(v))
-        return sep.join(parts)
+    def cat(self, others=None, sep=None, join: str = "left", ignore_index: bool = False, na_rep=None):
+        """pandas 3.1.1: others=None 拼接为单个字符串；others=Series 按 index
+        对齐（默认 left，缺失 → 缺失）；others=其他可迭代逐位置拼接。"""
+        sep_s = "" if sep is None else sep
+        if others is None:
+            parts = []
+            for v in self._s.values:
+                if v is None:
+                    if na_rep is not None:
+                        parts.append(str(na_rep))
+                else:
+                    parts.append(str(v))
+            return sep_s.join(parts)
+        from ..series import Series as _SeriesCls
+
+        vals = self._s.values
+        idx = list(self._s._index) if self._s._index is not None else list(range(len(vals)))
+        if isinstance(others, _SeriesCls):
+            other_map = {}
+            oidx = list(others._index) if others._index is not None else list(range(len(others.values)))
+            for i, v in enumerate(others.values):
+                other_map[oidx[i]] = v
+            # pandas 3.1.1: join='outer' 结果按并集索引排序序（缺失位 → 缺失）
+            if join == "outer":
+                left_map = dict(zip(idx, vals))
+                union = list(idx)
+                for label in oidx:
+                    if label not in left_map and label not in union:
+                        union.append(label)
+                # pandas 3.1.1: 混合类型按固定 kind 序（数值组前值排序、
+                # 字符串组后值排序、其他类型末位保持原序），非"先出现序"
+                def _rank(x):
+                    if isinstance(x, (int, float)) and not isinstance(x, bool):
+                        return 0
+                    if isinstance(x, str):
+                        return 1
+                    return 2
+
+                try:
+                    union.sort(key=lambda x: (_rank(x), x))
+                except TypeError:
+                    try:
+                        union.sort(key=_rank)
+                    except TypeError:
+                        pass
+                out = []
+                for label in union:
+                    v = left_map.get(label)
+                    ov = other_map.get(label)
+                    if v is None or ov is None:
+                        out.append(None)
+                    else:
+                        out.append(str(v) + sep_s + str(ov))
+                return _SeriesCls(out, name=self._s.name, index=union)
+            # pandas 3.1.1: join='right' 结果按 right 索引序（left 缺失位 → 缺失）
+            if join == "right":
+                left_map = dict(zip(idx, vals))
+                out = []
+                for label in oidx:
+                    v = left_map.get(label)
+                    ov = other_map.get(label)
+                    if v is None or ov is None:
+                        out.append(None)
+                    else:
+                        out.append(str(v) + sep_s + str(ov))
+                return _SeriesCls(out, name=self._s.name, index=oidx)
+            out = []
+            for i in range(len(vals)):
+                v = vals[i]
+                ov = other_map.get(idx[i])
+                if v is None or ov is None:
+                    out.append(None)
+                else:
+                    out.append(str(v) + sep_s + str(ov))
+            return _SeriesCls(out, name=self._s.name, index=idx)
+        other_vals = list(others)
+        if len(other_vals) != len(vals):
+            raise ValueError(
+                f"Length of values ({len(other_vals)}) does not match "
+                f"length of index ({len(vals)})"
+            )
+        out = [
+            None if (v is None or ov is None) else str(v) + sep_s + str(ov)
+            for v, ov in zip(vals, other_vals)
+        ]
+        return _SeriesCls(out, name=self._s.name, index=idx)
 
     def find(self, sub, start=0, end=None) -> _PySeries:
         # 使用列表推导式替代显式 for 循环

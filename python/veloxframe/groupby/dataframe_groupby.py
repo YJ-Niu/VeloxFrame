@@ -110,7 +110,16 @@ class DataFrameGroupBy:
         if isinstance(by, str):
             self._by = [by]
         else:
-            self._by = list(by) if by is not None else []
+            by_list = list(by) if by is not None else []
+            # pandas 3.1.1: list by 元素不全是列名（或可调用）时整体作为
+            # 单个键数组（array-like by，单分组维度，与单列名模式同形态）
+            if by_list and not all(
+                (isinstance(c, str) and c in df._columns) or callable(c)
+                for c in by_list
+            ):
+                self._by = [by_list]
+            else:
+                self._by = by_list
         self._df = df
         self._as_index = as_index
         self._sort = sort
@@ -120,7 +129,11 @@ class DataFrameGroupBy:
         # 分组: { key_tuple: [row_indices] } （优化：预取列 + 列表推导式提取 key）
         self._groups: Dict[tuple, list] = {}
         n = df._nrows
-        by_cols = [df._inner.get_column(c).values for c in self._by]
+        # 键数组模式: self._by[0] 是键数组（单分组维度）；否则为列名
+        if self._by and isinstance(self._by[0], (list, tuple)):
+            by_cols = [self._by[0]]
+        else:
+            by_cols = [df._inner.get_column(c).values for c in self._by]
 
         for i in range(n):
             key = tuple(col[i] for col in by_cols)
@@ -145,8 +158,10 @@ class DataFrameGroupBy:
             from ..series import SeriesGroupBy
 
             n = self._df._nrows
-            if len(self._by) == 1:
+            if len(self._by) == 1 and not isinstance(self._by[0], (list, tuple)):
                 by = list(self._df[self._by[0]].values)
+            elif len(self._by) == 1:
+                by = list(self._by[0])
             else:
                 by_cols = [self._df[c].values for c in self._by]
                 by = [tuple(col[i] for col in by_cols) for i in range(n)]
@@ -202,7 +217,12 @@ class DataFrameGroupBy:
         agg_cols = list(agg_funcs.keys())
         group_keys = list(self._groups.keys())
         # 优先调用 Rust 层（仅支持单列 by、所有列同一 agg 且在 Rust 支持列表中）
-        if len(self._by) == 1 and len(set(agg_funcs.values())) == 1:
+        # 键数组模式（self._by[0] 为 list/tuple）非列名，不能走 Rust 单列快路径
+        if (
+            len(self._by) == 1
+            and not isinstance(self._by[0], (list, tuple))
+            and len(set(agg_funcs.values())) == 1
+        ):
             single_agg = agg_funcs[agg_cols[0]]
             if single_agg in ("sum", "mean", "count", "min", "max"):
                 by_col = self._by[0]
@@ -1660,11 +1680,13 @@ class DataFrameGroupBy:
         n = self._df._nrows
         vals_all = {c: list(self._df[c].values) for c in cols}
         if len(self._by) == 1:
-            by_vals = list(self._df[self._by[0]].values)
+            if isinstance(self._by[0], (list, tuple)):
+                by_vals = list(self._by[0])
+            else:
+                by_vals = list(self._df[self._by[0]].values)
 
             def key_fn(i):
                 return by_vals[i]
-
         else:
             by_cols = [list(self._df[c].values) for c in self._by]
 
