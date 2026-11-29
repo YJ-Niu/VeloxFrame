@@ -3114,8 +3114,8 @@ class DataFrame:
             raise KeyError(f"column not found: {missing[0]}")
 
         # pandas 3.1.1: object dtype 列不支持（nlargest/nsmallest）
-        if len(columns) == 1:
-            col0 = columns[0]
+        # （请求列序首个 object 列报错）
+        for col0 in columns:
             if self._inner.get_column(col0).dtype == "object":
                 raise TypeError(
                     f"Column '{col0}' has dtype object, cannot use method "
@@ -3213,11 +3213,25 @@ class DataFrame:
         :param min_periods: 最少非空值数
         :param numeric_only: 是否仅计算数值列 (占位)
         """
+        # pandas 3.1.1: 数值列或全缺失/全数值 object 列保留（字符串列 → ValueError）
         numeric_cols = [
             c
             for c in self._columns
             if self._inner.get_column(c).dtype in ("int64", "float64")
+            or all(
+                v is None or isinstance(v, (int, float))
+                for v in self._inner.get_column(c).values
+            )
         ]
+        # pandas 3.1.1: 字符串（非数值）列 → ValueError（与 cov 同款守卫）
+        for c in self._columns:
+            if c in numeric_cols:
+                continue
+            for v in self._inner.get_column(c).values:
+                if v is not None and not isinstance(v, (int, float)):
+                    raise ValueError(
+                        f"could not convert string to float: {v!r}"
+                    )
         n = len(numeric_cols)
         # 预取所有数值列的值，避免循环内重复取值
         col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
@@ -3284,11 +3298,18 @@ class DataFrame:
             raise ValueError(f"Unsupported method: {method}")
 
         # 使用字典推导式 + 列表推导式替代嵌套 for 循环
+        # pandas 3.1.1: 对角（自相关）有效对阈值按 method：
+        # pearson/spearman 需 >= 2；kendall 需 >= 1（n=1 时 kendall 对角 = 1.0）
+        valid_counts = {
+            c: sum(1 for v in col_values[c] if v is not None) for c in numeric_cols
+        }
         corr_data: Dict[str, list] = {
             numeric_cols[i]: [
                 (
                     1.0
                     if i == j
+                    and valid_counts[numeric_cols[i]]
+                    >= (1 if method == "kendall" else 2)
                     else _calc(col_values[numeric_cols[i]], col_values[numeric_cols[j]])
                 )
                 for j in range(n)
@@ -3347,8 +3368,12 @@ class DataFrame:
         # 预取所有数值列的值，避免循环内重复取值
         col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
 
-        def _cov(a_vals, b_vals):
-            """计算两列之间的协方差。"""
+        def _cov(a_vals, b_vals, ddof_eff):
+            """计算两列之间的协方差（ddof 由调用点按全局缺失情况定）。
+
+            pandas 3.1.1: numeric_cols 任一根有缺失 → ddof 固定 = 1（全体对）；
+            无缺失 → ddof = ddof 参数；n_pairs = 1 → NaN；n_pairs = 0 → -0.0（mp=0）。
+            """
             pairs = [
                 (a, b)
                 for a, b in zip(a_vals, b_vals)
@@ -3358,20 +3383,34 @@ class DataFrame:
             if n_pairs < min_periods:
                 return None
             if n_pairs == 0:
-                # pandas 3.1.1: min_periods=0 且无共同有效对 → 0.0/(0-ddof)
-                denom = -ddof
-                return 0.0 / denom if denom != 0 else float("nan")
-            if n_pairs - ddof == 0:
+                # pandas 3.1.1: min_periods=0 且无共同有效对 → -0.0（与 ddof 无关）
+                return -0.0
+            if n_pairs == 1:
+                # pandas 3.1.1: n_pairs=1 → NaN（与 ddof 无关，对角与交叉同）
+                return None
+            if n_pairs - ddof_eff == 0:
                 # pandas 3.1.1: 0/0 → NaN
                 return float("nan")
-            ma = sum(a for a, _ in pairs) / len(pairs)
-            mb = sum(b for _, b in pairs) / len(pairs)
-            return sum((a - ma) * (b - mb) for a, b in pairs) / (len(pairs) - ddof)
+            ma = sum(a for a, _ in pairs) / n_pairs
+            mb = sum(b for _, b in pairs) / n_pairs
+            return sum((a - ma) * (b - mb) for a, b in pairs) / (n_pairs - ddof_eff)
 
         # 使用字典推导式 + 列表推导式替代嵌套 for 循环
+        # pandas 3.1.1: numeric_cols 任一根有缺失（n_valid < n_total）→ 全体 ddof=1；
+        # 无缺失 → ddof = ddof 参数
+        n_total = self._nrows
+        has_missing_global = any(
+            sum(1 for v in col_values[c] if v is not None) < n_total
+            for c in numeric_cols
+        )
+        ddof_eff_global = 1 if has_missing_global else ddof
         cov_data: Dict[str, list] = {
             numeric_cols[i]: [
-                _cov(col_values[numeric_cols[i]], col_values[numeric_cols[j]])
+                _cov(
+                    col_values[numeric_cols[i]],
+                    col_values[numeric_cols[j]],
+                    ddof_eff_global,
+                )
                 for j in range(n)
             ]
             for i in range(n)
@@ -7327,10 +7366,19 @@ class DataFrame:
                     sort=sort,
                 )
                 part_index = list(part.index)
-                for c in list(part.columns):
-                    mk = (f, c)
+                part_cols = list(part.columns)
+                # part 可能为 MI 列（tuple）——get_column 仅接受 str 键，
+                # 用 _columns（str 键，与 columns 同序）按位置取值
+                part_str_cols = list(part._columns)
+                part_cache = {
+                    c: list(part._inner.get_column(part_str_cols[i]).values)
+                    for i, c in enumerate(part_cols)
+                }
+                for c in part_cols:
+                    # pandas 3.1.1: part 为 MI 列（tuple）时 mk 扁平为 (f, v, col)
+                    mk = (f, c) if not isinstance(c, tuple) else (f,) + c
                     mi_cols.append(mk)
-                    merged[str(mk)] = list(part[c].values)
+                    merged[str(mk)] = list(part_cache[c])
             out = DataFrame(merged, index=part_index)
             out._mi_columns = mi_cols
             return out
@@ -7506,7 +7554,7 @@ class DataFrame:
                 all_vals = [x for x in self._inner.get_column(v).values]
                 new_data[v].append(_agg(all_vals))
 
-        # pandas 3.1.1: margins（有列）→ All 列（行均值）+ All 行（列均值/总体均值）
+        # pandas 3.1.1: margins（有列）→ All 列 + All 行
         if margins and col_set:
             import math as _math
 
@@ -7517,24 +7565,88 @@ class DataFrame:
                     if x is not None and not (isinstance(x, float) and _math.isnan(x))
                 ]
 
-            col_keys = list(new_data.keys())
-            nrows0 = len(idx_set)
-            row_lists = [[new_data[ck][i] for ck in col_keys] for i in range(nrows0)]
-            all_col = [
-                (sum(_valid(r)) / len(_valid(r))) if _valid(r) else None
-                for r in row_lists
-            ]
-            all_row = []
-            for j in range(len(col_keys)):
-                vals = _valid([row_lists[i][j] for i in range(nrows0)])
-                all_row.append((sum(vals) / len(vals)) if vals else None)
-            all_vals = _valid([v for r in row_lists for v in r])
-            all_row.append((sum(all_vals) / len(all_vals)) if all_vals else None)
-            for j, ck in enumerate(col_keys):
-                new_data[ck].append(all_row[j])
-            new_data[f"__margins_{margins_name}__"] = list(all_col) + [all_row[-1]]
-            col_pairs.append((values[0], margins_name))
-            idx_set = idx_set + [(margins_name,)]
+            if not values_is_str:
+                # pandas 3.1.1: values list + margins → per-value All 列（aggfunc）
+                # + All 行（aggfunc，基于原始数据）；列序 value 外层、All 紧随
+                new_col_keys = []
+                new_col_data: Dict[str, list] = {}
+                for v in values:
+                    for ct in col_set:
+                        ck = f"{v}\x1f{ct[0]}"
+                        new_col_keys.append(ck)
+                        new_col_data[ck] = list(new_data[ck])
+                    # (v, All) 列：每行 v 跨所有 col 的 aggfunc
+                    all_ck = f"{v}\x1f{margins_name}"
+                    all_col = []
+                    for it in idx_set:
+                        row_vals = []
+                        for ct in col_set:
+                            g = groups.get((it, ct))
+                            if g is not None:
+                                row_vals.extend(
+                                    x for x in g[v] if x is not None
+                                )
+                        all_col.append(_agg(row_vals) if row_vals else None)
+                    new_col_keys.append(all_ck)
+                    new_col_data[all_ck] = all_col
+                # All 行：每列跨所有行的 aggfunc（基于原始数据）
+                all_row = []
+                for ck in new_col_keys:
+                    parts = ck.split("\x1f")
+                    v = parts[0]
+                    ct_label = parts[1] if len(parts) > 1 else None
+                    all_vals = []
+                    for it in idx_set:
+                        for ct in col_set:
+                            if ct_label == margins_name or ct[0] == ct_label:
+                                g = groups.get((it, ct))
+                                if g is not None:
+                                    all_vals.extend(
+                                        x for x in g[v] if x is not None
+                                    )
+                    all_row.append(_agg(all_vals) if all_vals else None)
+                for j, ck in enumerate(new_col_keys):
+                    new_col_data[ck].append(all_row[j])
+                new_data = new_col_data
+                col_pairs = []
+                for v in values:
+                    for ct in col_set:
+                        col_pairs.append((v, ct[0]))
+                    col_pairs.append((v, margins_name))
+                idx_set = idx_set + [(margins_name,)]
+            else:
+                # pandas 3.1.1: margins（values str）→ All 列（行 aggfunc）
+                # + All 行（列 aggfunc）+ 整体（全部值 aggfunc）
+                col_keys = list(new_data.keys())
+                nrows0 = len(idx_set)
+                all_col = []
+                for i in range(nrows0):
+                    row_vals = [
+                        new_data[ck][i] for ck in col_keys
+                        if new_data[ck][i] is not None
+                    ]
+                    all_col.append(_agg(row_vals) if row_vals else None)
+                all_row = []
+                for j in range(len(col_keys)):
+                    ck = col_keys[j]
+                    vals = [
+                        new_data[ck][i] for i in range(nrows0)
+                        if new_data[ck][i] is not None
+                    ]
+                    all_row.append(_agg(vals) if vals else None)
+                all_vals = [
+                    new_data[ck][i]
+                    for ck in col_keys
+                    for i in range(nrows0)
+                    if new_data[ck][i] is not None
+                ]
+                all_row.append(_agg(all_vals) if all_vals else None)
+                for j, ck in enumerate(col_keys):
+                    new_data[ck].append(all_row[j])
+                new_data[f"__margins_{margins_name}__"] = (
+                    list(all_col) + [all_row[-1]]
+                )
+                idx_set = idx_set + [(margins_name,)]
 
         df = DataFrame(new_data)
         if values_is_str:
@@ -7617,9 +7729,16 @@ class DataFrame:
             # 上级拼为列标签（2 级列 = 标量标签）
             rows_s = list(idx)
             mi_cols = [c for c in cols_raw if isinstance(c, tuple)]
-            last_vals = list(dict.fromkeys(c[-1] for c in mi_cols))
+            # pandas 3.1.1: level 作用于列级（level=-1 末级、level=k 第 k 级）
+            stack_idx = level
+            if stack_idx < 0:
+                stack_idx += len(mi_cols[0])
+            last_vals = list(dict.fromkeys(c[stack_idx] for c in mi_cols))
             uppers = list(
-                dict.fromkeys(c[:-1] if len(c) > 2 else (c[0],) for c in mi_cols)
+                dict.fromkeys(
+                    tuple(c[i] for i in range(len(c)) if i != stack_idx)
+                    for c in mi_cols
+                )
             )
             row_pos = {r: i for i, r in enumerate(idx)}
             keep = []
@@ -7627,7 +7746,8 @@ class DataFrame:
                 for lv in last_vals:
                     row_vals = {}
                     for up in uppers:
-                        key = up + (lv,)
+                        # 原列标签 = up（去 stack 级、原序）+ lv 插回 stack_idx 位
+                        key = up[:stack_idx] + (lv,) + up[stack_idx:]
                         row_vals[up] = (
                             col_cache[col_map[key]][row_pos[r]]
                             if key in col_map
@@ -7688,7 +7808,11 @@ class DataFrame:
         n_levels = len(idx[0]) if is_mi else 1
         pos = level % n_levels if level < 0 else level
         if not (0 <= pos < n_levels):
-            raise IndexError(f"level {level} out of bounds")
+            # pandas 3.1.1: 越界消息对齐（Too many levels: Index has only N levels, not M）
+            raise IndexError(
+                f"Too many levels: Index has only {n_levels} levels, "
+                f"not {level + 1}"
+            )
         # pandas 3.1.1: 单层索引 + 单层列 unstack() → Series MI (列, 行)
         # （列外层、行内层，排序序），值 df[r, c]
         if not is_mi:

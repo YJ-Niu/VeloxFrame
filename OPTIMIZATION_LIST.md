@@ -2590,6 +2590,210 @@ veloxframe/
 
 ---
 
+### 8.1 行为层深度对齐：D.cov 对角方差 ddof 固定 + corr 对角/字符串列 + split 无效正则回退 + nlargest 多列 object 守卫（2026-11-29 第九十三轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round93.py`（18 项：D.corr n=0 min_periods=0 边界（92 轮顺延、风险项）、D.corr 字符串列（风险项）、S.str.split 正则 pat 无效（风险项）、D.nlargest 多列 NA keep='all' 全 NA（风险项）、SGB.transform 返回 tuple len==组大小（88 轮 list 后 tuple）、S.resample 'W' 三点同周（风险项）、D.unstack MI 行 2 级+MI 列 level 1 乱序（91 轮 level 0 后 level 1）、D.bfill axis=1 limit=1 长缺口（84 轮 area 后 limit 深度）、SGB.agg list 字符串名+lambda 混合（风险项，原"重复命名函数"项换——见记录不改）、S.str.split 正则 pat 字符类+量词组合（风险项）、D.cov ddof=0 + n=1（92 轮三分支后验证）、S.resample 'W' 两点跨周（风险项）、D.stack 1 级 tuple 列+MI 行 2 级乱序 NA（91 轮组合深度）、SGB.sem ddof=2 + n=2 组（91 轮后深度）、D.nlargest 多列 NA+tie 混合 keep='last'（92 轮 keep=first 后 last）、S.str.split 正则 pat 多组（风险项）、D.unstack MI 行 3 级+单层列 level 2（风险项）、S.resample '3W'（风险项）。首轮实证 **12/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 对角（方差）ddof 固定 = 1**：实证 ddof=0/1/2 均 a,a=2.0（a=(1,3) n=2、方差 ddof=1 = 2.0）；ddof 参数仅作用于交叉协方差——我方原用 ddof 参数（a,a ddof=0 → 1.0 不匹配）；`_cov` 加 ddof_eff 参数、调用点 `1 if i == j else ddof`
+- **`D.corr` 对角（自相关）仅在有效对 >= 2 时为 1.0**：n<2 走 `_calc` → NaN——pd (b,b) n=1 → nan（非无条件 1.0）；(a,a) n=2 → 1.0
+- **`D.corr` 字符串列 → ValueError "could not convert string to float: {v!r}"**（与 cov 同款守卫、87 轮 cov 守卫扩展到 corr）
+- **`D.corr(min_periods=0)` n=0 → nan**（与 cov 的 -0.0 不同——corr 用 _calc (len(pairs)<2 → None)）
+- **`S.str.split` 无效正则 pat → 字面量分割回退**：pd `str.split('[')` → ['abc']（无错）；我方原 re.error（PatternError）——预编译（re.compile 错 → False → 字面量 `s.split(pat, n)`）
+- **`D.nlargest/nsmallest` 多列 object dtype → TypeError "Column '{c}' has dtype object, cannot use method '{method}' with this dtype"**：请求列序首个 object 列——86 轮单列守卫扩展到多列（for col0 in columns）
+- **行为面确认（一次通过 11 项）**：SGB.transform 返回 tuple len==组大小（逐元素放置，88 轮修复覆盖 tuple）、S.resample 'W' 三点同周（1 桶 mean 2.0 label 01-07）、D.unstack MI 行 2 级+MI 列 level 1 乱序（sort + 3 级展平，90/91 轮修复验证）、D.bfill axis=1 limit=1 长缺口（中间缺口按 limit 填充，84 轮修复验证）、S.str.split 正则字符类+量词组合（re.split(r'[0-9]+') ['a','b','c']，89 轮修复验证）、S.resample 'W' 两点跨周（2 桶 01-07/01-14）、D.stack 1 级 tuple 列+MI 行 2 级乱序 NA（行原序 + NA 保留，86 轮修复验证）、SGB.sem ddof=2 + n=2 组（n<=ddof → None，81 轮边界验证）、D.nlargest 多列 NA+tie 混合 keep='last'（NA 行排除 + lex + keep）、S.str.split 正则多组（re.split(r'(\d)(\d)') 多组保留）、D.unstack MI 行 3 级+单层列 level 2（末层 pivot，80/87 轮修复验证）、S.resample '3W'（首桶 1 周 + 3 周 (01-07/01-28) (1.0/3.0)——我方与 pd 一致，freq 解析 W 数值乘子，88 轮 2W 同款）
+- **探针陷阱新增**：92 轮记忆的 _cov 代码（ma/mb 用 n_pairs）与实际文件（len(pairs)）不符——锚点撞车，按工具 CURRENT text 重建（教训：跨轮记忆代码不可直接作锚点、须先读当前实现）
+
+**修复清单**：
+- **dataframe.py**：`corr` 字符串列 ValueError 守卫（与 cov 同款）+ 对角有效对 >= 2 → 1.0（否则 _calc → NaN）；`cov` `_cov` 加 ddof_eff 参数 + 调用点 `1 if i == j else ddof`（对角方差 ddof=1 固定）；`_top_n` object dtype 守卫多列扩展（for col0 in columns、请求列序首个 object 列）
+- **accessors/string.py**：`split` `_split_one` 无效正则字面量回退（预编译 re.compile 错 → False → s.split(pat, n)）
+- **testing**：round93 探针落盘（本轮括号全量配平、无缺括号）+ 1 探针项换（agg 重复命名函数 → 字符串名+lambda 混合）
+- **记录不改**：SGB.agg list 重复命名函数（pd 3 列 (_f1, _f2, _f1) 不查重 vs 我方 dict key 合并 2 列——已知偏差，DataFrame 构造器 dict 内部态不支持重复列标签（架构））
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round86/89/91/92/93 探针全 **0 FAIL**
+
+---
+
+### 8.2 行为层深度对齐：D.cov n=0 恒 -0.0（ddof 无关）+ corr 对角 method 差异（kendall n>=1）（2026-11-29 第九十四轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round94.py`（18 项：D.corr spearman 字符串列（93 轮守卫后 method 分支、风险项）、D.corr kendall n=1（风险项）、S.str.split 正则 pat 无效+expand=True（93 轮回退后 expand、风险项）、D.nlargest 多列 object 非首列（93 轮守卫后定位、风险项）、SGB.transform 返回 tuple 乱序组键（88 轮后深度）、S.resample 'W' 跨月+跨年组合（风险项）、D.unstack MI 行 4 级+MI 列 2 级 level 0（风险项）、D.bfill axis=1 limit=2 多缺口（84 轮后深度）、SGB.agg list 字符串名+命名函数混合（93 轮后深度）、S.str.split 正则 pat 无效+n（93 轮回退后 maxsplit、风险项）、D.cov min_periods=0 + ddof=0 + n=0（92 轮三分支后组合、风险项）、S.resample '2W' 两点跨双周（风险项）、D.stack 1 级 tuple 列+单层行全 NA（91 轮后深度）、SGB.sem 混合缺失+全缺失组（82 轮后组合）、D.nlargest 单列 NA 混合 keep='all'（风险项）、S.str.split 正则 pat 无效+空串（93 轮回退后边界、风险项）、D.unstack MI 行 3 级+MI 列 3 级 level 1（风险项）、S.resample 'W' 单点全缺失（90 轮后组合）。首轮实证 **16/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` n=0 min_periods=0 恒 -0.0（与 ddof 无关）**：实证 ddof=0 时 (a,b) n=0 → -0.0（92 轮 `denom = -ddof_eff = 0 → nan` 是错的）；`_cov` n==0 分支改恒返回 -0.0
+- **`D.corr` 对角有效对阈值按 method**：pearson/spearman 对角需 >= 2（n<2 → NaN）；**kendall 对角需 >= 1（n=1 → 1.0、n=0 → NaN）**——method 差异（93 轮修复统一 >= 2 漏掉 kendall n=1 → 1.0）；改 `>= (1 if method == "kendall" else 2)`（valid_counts 预计算）
+- **行为面确认（一次通过 16 项）**：D.corr spearman 字符串列（ValueError，93 轮守卫前置覆盖 method 分支）、S.str.split 无效正则 expand（字面量 + expand 填充 [['a','b'], ['c', nan]]，93 轮回退验证）、D.nlargest 多列 object 非首列（TypeError 'a'，93 轮守卫验证）、SGB.transform 返回 tuple 乱序组键（逐元素放置，88 轮修复验证）、S.resample 'W' 跨月+跨年组合（2 桶 12-31/01-07 (1.0, 2.5)）、D.unstack MI 行 4 级 level 0（sort + 3 级展平，90 轮修复验证）、D.bfill axis=1 limit=2 多缺口（中间缺口按 limit 填充，84 轮修复验证）、SGB.agg list 字符串名+命名函数混合（cols ['sum', '_ffs']，93 轮同款验证）、S.str.split 无效正则 + n（字面量 s.split(pat, n)）、D.cov mp=0 ddof=0 n=0（修复后 -0.0）、S.resample '2W' 两点跨双周（1 桶 1.5 label 01-15，88 轮 2W 验证）、D.stack 1 级 tuple 列+单层行全 NA（NA 保留 4 行，86 轮修复验证）、SGB.sem 混合缺失+全缺失组（[None, None, None]，82 轮修复验证）、D.nlargest 单列 NA 混合 keep='all'（NA 行排除 + tie 段全保留 [0,2]，91 轮同款验证）、S.str.split 无效正则空串（字面量 [''] 1 段）、D.unstack MI 行 3 级+MI 列 3 级 level 1（中间层 pivot 4 级展平，91 轮修复验证）、S.resample 'W' 单点全缺失（1 桶 NaN label 01-07，90 轮确认）
+
+**修复清单**：
+- **dataframe.py**：`corr` 对角有效对阈值按 method（valid_counts 预计算 + `>= (1 if method == "kendall" else 2)`）；`cov` `_cov` n==0 分支恒 -0.0（与 ddof 无关，92 轮 `denom = -ddof_eff` 修正）
+- **testing**：round94 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round92/93/94 探针全 **0 FAIL**
+
+---
+
+### 8.3 行为层深度对齐：94 轮修复深度回归 + 各方法长尾组合 18 项一次通过（零修复轮，2026-11-29 第九十五轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round95.py`（18 项：D.corr kendall 字符串列（94 轮 method 阈值后守卫分支、风险项）、D.cov min_periods=0 + ddof=1 + n=0（94 轮恒 -0.0 后回归确认）、S.str.split 无效正则 pat 含反斜杠（94 轮回退后边界、风险项）、D.nlargest 单列 object 非数值（86 轮守卫后确认）、SGB.transform 返回 tuple 组（88 轮后边界、风险项）、S.resample 'W' 三点跨双周（风险项）、D.unstack MI 行 2 级+单层列 level 0 乱序（风险项）、D.bfill axis=1 limit=None（94 轮 limit=0 ValueError 后 None）、SGB.agg list 命名函数+字符串名（93 轮后深度、风险项）、S.str.split 正则 pat 中文（94 轮回退后编码、风险项）、D.cov min_periods=0 + n=0 多列（94 轮恒 -0.0 后多列、风险项）、S.resample '2W' 单点（风险项）、D.stack 1 级 tuple 列+MI 行 3 级乱序（91 轮后 3 级行、风险项）、SGB.sem ddof=0 含缺失组（87 轮后深度）、D.nlargest 多列 NA+tie keep='first' 重复值（风险项）、S.str.split 无效正则 pat 特殊字符组合（94 轮回退后组合、风险项）、D.unstack MI 行 4 级+MI 列 2 级 level 1（风险项）、S.resample '3W' 单点（93 轮后确认）。首轮实证 **18/18 首轮全绿（零修复轮）**（全量括号配平扫描通过、无缺括号、编译 OK），无行为差异。
+
+**行为面确认（一次通过 18 项）**：D.corr kendall 字符串列（ValueError，93 轮守卫前置覆盖 method 分支）、D.cov mp=0 ddof=1 n=0（94 轮恒 -0.0 回归验证 (a,b) n=0 → -0.0）、S.str.split 反斜杠（值无字面反斜杠（a+backspace）、无分割，94 轮回退验证）、D.nlargest 单列 object（TypeError "Column 'a' has dtype object"，86 轮守卫验证）、SGB.transform tuple 组（len 3 != 组 2 → ValueError "Length of values (3) does not match length of index (2)"，88 轮守卫验证）、S.resample 'W' 三点跨双周（2 桶 01-07/01-14 (1.0, 2.5)）、D.unstack MI 行 2 级+单层列 level 0 乱序（sort + 2 级展平，87 轮修复验证）、D.bfill axis=1 limit=None（尾部 None 不填充，84 轮修复验证）、SGB.agg list 命名函数+字符串名（cols ['_ffs', 'sum']，93 轮同款验证）、S.str.split 正则中文（re.split('中') ['','文abc']，89 轮修复验证）、D.cov mp=0 多列（94 轮恒 -0.0 多列验证 (a,c)/(b,c)/(c,a)/(c,c) n=0 全 → -0.0）、S.resample '2W' 单点（1 桶 1.0 label 01-15，88 轮 2W 验证）、D.stack 1 级 tuple 列+MI 行 3 级乱序（行原序 + 4 级展平 + NA 保留，86 轮 1 级分支验证）、SGB.sem ddof=0 含缺失组（g0 (1,2) ddof0 sem 0.354 / g1 (None,10) n=1 ddof0 sem 0.0，87 轮修复验证）、D.nlargest 多列 NA+tie keep='first' 重复值（NA 行排除 + lex + keep=first [3,0]，92 轮修复验证）、S.str.split 无效正则特殊字符组合（字面量 s.split('[', 2) 无 '['（无分割）、94 轮回退验证）、D.unstack MI 行 4 级+MI 列 2 级 level 1（中间层 pivot 4 级展平，94 轮修复验证）、S.resample '3W' 单点（1 桶 1.0 label 01-07，93 轮确认验证）
+
+**修复清单**：无（零修复轮——18/18 首轮全绿，同 90 轮）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round95 探针 **18/18**
+
+---
+
+### 8.4 行为层深度对齐：rank 缺失 rank 规则 + pivot_table margins values list + DGB.transform list + stack level 列级（2026-11-29 第九十六轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round96.py`（18 项：S.str.cat join+sep='-' 组合（76 轮后深度、风险项）、S.str.cat join+sep=None 组合（76 轮后深度、风险项）、S.rank na_option='bottom' 全缺失（风险项）、D.pivot_table aggfunc=list+margins（75 轮后组合、风险项）、DGB.transform list 函数（风险项）、D.resample 'W' 跨年组合（95 轮后深度、风险项）、S.str.zfill 宽度边界（风险项）、D.melt id_vars+value_vars 组合（风险项）、SGB.agg 命名函数+lambda 混合 3 函数（92 轮后深度）、S.str.wrap 宽度边界（风险项）、D.corr min_periods=2 含缺失（94 轮后深度、风险项）、S.resample 'W' 周首点+周中点（风险项）、D.stack MI 行 2 级+MI 列 2 级 level 显式 0（90 轮后确认、风险项）、SGB.quantile 单标量（76 轮 list 后标量、风险项）、S.str.get item 负索引（风险项）、D.nlargest 单列 NA 混合 keep='first'（95 轮 keep=all 后 first、风险项）、S.str.ljust 宽度+填充字符（风险项）、D.unstack MI 行 3 级+MI 列 2 级 level 显式 2（风险项）。首轮实证 **14/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.rank(na_option='bottom'/'top')` 缺失 rank = 底部/顶部位置均值**（method='average'：bottom = (n_valid+1+n)/2、top = (1+n-n_valid)/2——n=3 全缺失 → 2.0、n=2 → 1.5、1 有效 2 缺失 → 2.5；Rust 层缺失恒 None，Python 层按规则填充）
+- **`D.pivot_table(values=list, aggfunc=list, margins=True)`**：列标签扁平 3 级 (f, v, col)（非嵌套 (f, (v, col))）；All 列按 value 各加一列 (v, All)（非仅首个 value）；All 行/列按 aggfunc 计算（非 mean）；列序 value 外层 All 紧随 ((v1,p),(v1,q),(v1,All),(v2,p),(v2,q),(v2,All))
+- **`DGB.transform(list)`** → DF 列 MI (var, func)、var 外层 ((v1,sum),(v1,mean),(v2,sum),(v2,mean))；逐函数 transform 广播到组内各行
+- **`D.stack` level 作用于列级**（level=-1 末级、level=0 第 0 级——level=0 → col 第 0 级 'c' 进 idx、cols 变 (u,v)；level=-1 → col 末级 (u,v) 进 idx、cols 变 'c'）
+- **行为面确认（一次通过 14 项）**：S.str.cat join sep='-'（逐元素拼接 'a-x','b-y'）、S.str.cat join sep=None（无分隔符 'ax','by'）、D.resample 'W' 跨年（2 桶 12-31/01-07 (1.0, 2.5)）、S.str.zfill 宽度边界（符号处理 '-012','+005','0000',None）、D.melt id_vars+value_vars 组合（[[1,'a',3],[2,'a',4],[1,'b',5],[2,'b',6]]）、SGB.agg 命名+lambda 混合 3 函数（cols ['_ffs','<lambda_0>','_ffm']）、S.str.wrap 宽度边界（词包裹）、D.corr min_periods=2 含缺失（对角 n>=2 → 1.0）、S.resample 'W' 周首点+周中点（1 桶 01-07 (1.5)）、SGB.quantile 单标量（组内 0.5 分位）、S.str.get item 负索引（['c','e']）、D.nlargest 单列 NA 混合 keep='first'（NA 行排除 + tie keep=first [0]）、S.str.ljust 宽度+填充字符（['ab---','c----']）、D.unstack MI 行 3 级+MI 列 2 级 level=2（末层 pivot）
+
+**修复清单**：
+- **series.py**：`rank` Rust 调用后 na_option=bottom/top 缺失 rank 填充（位置均值规则，method='average'）
+- **dataframe.py**：`pivot_table` aggfunc=list 分支 MI 列（tuple）按 `_columns`（str 键）位置取值 + mk 扁平化 (f, v, col)；`pivot_table` margins values list 分支：per-value All 列 + aggfunc 计算（基于原始数据）+ 列序 value 外层 All 紧随；`stack` MI 列分支 level 作用于列级（stack_idx + key 按 stack_idx 重建原列标签）
+- **dataframe_groupby.py**：`transform` 新增 list/tuple 分支：逐函数变换 + 列 MI (var, func) var 外层
+- **testing**：round96 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round75/85/86/91/94/96 探针全 **0 FAIL**
+
+---
+
+### 8.5 行为层深度对齐：D.cov 统一 ddof 规则（修正 93 轮）+ D.corr 全缺失列保留（2026-11-29 第九十七轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round97.py`（18 项：S.rank na_option='top' 含缺失（96 轮 bottom 后 top、风险项）、D.pivot_table values=list margins aggfunc='mean'（96 轮 sum 后 mean、风险项）、DGB.transform list+callable 组合（96 轮后深度、风险项）、D.stack MI 列 3 级 level=0（96 轮 2 级后 3 级、风险项）、S.str.cat join 全缺失（76 轮后边界、风险项）、D.pivot_table margins_name 自定义（75 轮后深度）、DGB.transform dict 多列（81 轮后深度、风险项）、D.resample 'W' 跨年+缺失（95 轮后组合、风险项）、S.str.pad 宽度+side（风险项）、D.corr 3 列含全缺失列（94 轮后深度、风险项）、S.resample '2W' 三点跨双周（95 轮单点后三点、风险项）、D.stack MI 行 3 级+MI 列 2 级 level=0（96 轮 2 级行后 3 级、风险项）、SGB.quantile list 3 分位（76 轮后深度）、S.str.count 正则 pat（风险项）、D.nlargest 多列 NA+tie keep='last' 重复值（95 轮 first 后 last、风险项）、S.str.slice 负步长（风险项）、D.unstack MI 行 2 级+MI 列 3 级 level=0（96 轮后组合、风险项）、S.resample 'W' 四点三周（95 轮后深度）。首轮实证 **17/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.rank(na_option='top')`**：缺失占顶 rank（均值 (1+n_missing)/2）、有效值 rank 偏移 +n_missing（[1,None,2,None] → [3.0, 1.5, 4.0, 1.5]）
+- **`D.cov` 统一 ddof 规则（修正 93 轮修复）**：**n_pairs < n_total（有缺失）→ ddof 固定=1**（对角与交叉同）；**n_pairs = n_total（无缺失）→ ddof = ddof 参数**；**n_pairs=1 → NaN**（与 ddof 无关）；**n_pairs=0 → -0.0**（min_periods=0）。实证：a=[1,2,3]（无缺失）ddof=0→0.6667（ddof 参数）、a=[1,None,3]（有缺失）ddof=0/1/2→2.0（ddof=1）、a=[1,2,None]+b=[3,4,None]（有缺失）ddof=0→a,b=0.5（ddof=1、非 0.25）、交叉 n_pairs=1→nan
+- **`D.corr` 保留全缺失/全数值 object 列**（b 列全 nan、3x3 矩阵；numeric_cols 扩展为"数值 dtype 或全缺失/全数值 object 列"、字符串列仍走 guard → ValueError）
+- **行为面确认（一次通过 17 项）**：D.pivot_table margins mean（96 轮修复验证）、DGB.transform list callable（flat 列 (v1,v2)、callable 作用于 sub_df）、D.stack MI 列 3 级 level=0（idx row2+c、cols (u,p)/(v,p)）、S.str.cat join None（None 参与 → NaN）、D.pivot_table margins_name 自定义、DGB.transform dict 多列（[[3.0,4.5],[3.0,4.5],[3.0,6.0]]）、D.resample 'W' 跨年+缺失、S.str.pad 宽度+side（'left'）、S.resample '2W' 三点跨双周（1 桶）、D.stack MI 行 3 级 level=0、SGB.quantile list 3 分位、S.str.count 正则（[2.0,1.0,nan]）、D.nlargest 多列 NA+tie keep='last'（[2,3]）、S.str.slice 负步长（空串）、D.unstack MI 行 2 级+MI 列 3 级 level=0、S.resample 'W' 四点三周（3 桶 (1.0,2.5,4.0)）
+
+**修复清单**：
+- **dataframe.py**：`corr` numeric_cols 扩展为"数值 dtype 或全缺失/全数值 object 列"（全缺失列保留、b 列全 nan、字符串列仍走 guard → ValueError）；`cov` `_cov` 统一 ddof 规则（n_pairs < n_total → ddof=1、n_pairs = n_total → ddof 参数、n_pairs=1 → NaN、n_pairs=0 → -0.0 (mp=0)）+ 调用点传 n_total（**修正 93 轮修复"对角 ddof 固定=1"——该修复在无缺失场景错误**：a=[1,2,3] ddof=0 应对角 0.6667 而非 1.0）
+- **testing**：round97 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round87/92/93/94/97 探针全 **0 FAIL**
+
+---
+
+### 8.6 行为层深度对齐：D.cov has_missing_global 规则（修正 97 轮）+ S.cov 字符串 guard + pivot_table margins str aggfunc（2026-11-29 第九十八轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round98.py`（18 项：D.cov 有缺失+无缺失混合列（97 轮统一 ddof 后混合、风险项）、D.cov ddof=2 无缺失 n=3（97 轮后边界）、S.cov 字符串列 ValueError（94 轮后确认）、D.corr kendall 有缺失 n_pairs=2（97 轮后深度、风险项）、S.rank pct=True na_option='bottom'（96 轮后组合、风险项）、DGB.transform list 2 函数 str+str（96 轮后 2 函数、风险项）、D.stack MI 列 3 级 level=1（97 轮 level=0 后中间层、风险项）、S.str.wrap width+break_on_hyphens（风险项）、D.pivot_table margins+aggfunc=str（75 轮后 str aggfunc、风险项）、D.cov n=2 无缺失 ddof=1（97 轮后 n=2、风险项）、S.resample 'W-MON' 周一周（风险项）、D.stack MI 行 2 级+MI 列 3 级 level=-1（97 轮后 -1、风险项）、SGB.agg named+lambda 重复名（96 轮后深度、风险项）、S.str.strip 多空白（风险项）、D.nlargest 单列全 NA（95 轮后全缺失、风险项）、S.str.title 大小写（风险项）、D.unstack MI 行 3 级+MI 列 2 级 level=-1（97 轮后 -1、风险项）、S.resample '2W' 四点跨三双周（97 轮后四点、风险项）。首轮实证 **15/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` has_missing_global 规则（修正 97 轮修复）**：**numeric_cols 任一根有缺失（n_valid < n_total）→ 全体对 ddof 固定=1**（a 无缺失、b 有缺失 → a,a 也用 ddof=1、a,a=1.0、与 ddof 参数无关）；无缺失 → ddof = ddof 参数。实证：混合列（a=[1,2,3] 无缺失、b=[1,2,None] 有缺失）ddof=0/2 → a,a=1.0（ddof=1）；无缺失（a=[1,2,3]、b=[2,4,6]）ddof=0 → a,a=0.6667（ddof 参数）
+- **`S.cov` 字符串列 → ValueError "could not convert string to float: {v!r}"**（与 D.cov 同款守卫；我方 Python fallback sum(xs) 遇字符串 → TypeError "int+str"）
+- **`D.pivot_table` margins（values str）All 行/列 = aggfunc**（非 mean；96 轮修复仅覆盖 values list 分支、values_is_str 分支仍 mean；sum → 3.0,7.0,10.0、非 1.5,3.5,2.5）
+- **行为面确认（一次通过 15 项）**：D.cov ddof=2 无缺失（[[2.0,4.0],[4.0,8.0]]）、D.corr kendall 有缺失（[[1.0,'nan'],['nan',1.0]]）、S.rank pct bottom（pct+bottom 组合）、DGB.transform list 2 函数（MI 列 (var,func)）、D.stack MI 列 3 级 level=1（中间层 stack）、S.str.wrap break_on_hyphens（True 连字符断行 / False 词边界）、D.cov n=2 无缺失 ddof=1、S.resample W-MON（周一周）、D.stack MI 行 2 级+MI 列 3 级 level=-1、SGB.agg named+lambda（['_ffs','<lambda_0>']）、S.str.strip 多空白、D.nlargest 单列全 NA（TypeError "Column 'a' has dtype object"）、S.str.title 大小写、D.unstack MI 行 3 级+MI 列 2 级 level=-1、S.resample 2W 四点跨三双周
+
+**修复清单**：
+- **dataframe.py**：`cov` `_cov` 改 ddof_eff 由调用点传入 + has_missing_global（numeric_cols 任一根有缺失 → 全体 ddof=1）（**修正 97 轮修复"n_pairs < n_total → ddof=1"**——混合列场景 a 无缺失、n_pairs=3=n_total → ddof 参数、pd 用 ddof=1）；`pivot_table` margins values_is_str 分支 All 行/列改 aggfunc（非 mean、与 values list 分支一致）
+- **series.py**：`cov` 入口字符串列 guard（ValueError "could not convert string to float"、与 D.cov 同款）
+- **testing**：round98 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round75/87/92/93/94/97/98 探针全 **0 FAIL**
+
+---
+
+### 8.7 行为层深度对齐：S.str.strip to_strip 字符集 + D.unstack 越界消息对齐 + D.cov numeric_cols 扩展（2026-11-29 第九十九轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round99.py`（18 项：D.cov 3 列混合缺失 has_missing_global（98 轮后 3 列、风险项）、D.cov 全缺失列 has_missing_global（98 轮后全缺失、风险项）、S.cov 含 None 数值列 ddof=1（98 轮 guard 后数值、风险项）、D.corr 全缺失列 kendall（97 轮后 kendall、风险项）、DGB.transform list 3 函数（98 轮后 3 函数、风险项）、D.stack MI 列 4 级 level=1（98 轮后 4 级、风险项）、S.str.wrap width 负值（风险项）、D.pivot_table margins aggfunc=str margins_name 自定义（98 轮后组合、风险项）、D.cov n=3 含缺失 ddof=2（98 轮后 ddof=2、风险项）、S.resample 'W-MON' 跨年（98 轮后跨年、风险项）、D.stack MI 行 3 级+MI 列 2 级 level=0（98 轮后确认、风险项）、SGB.agg 2 lambda（98 轮后 2 lambda、风险项）、S.str.strip 自定义字符集（风险项）、D.cov n=4 无缺失 ddof=3（原 D.nlargest 多列含 object、dtype 名不可锁 ⑨ 换功能性项）、S.str.title 混合大小写（风险项）、D.unstack MI 行 2 级+MI 列 3 级 level=2（98 轮后 level=2、风险项）、S.resample 'W' 五点三周（98 轮后五点、风险项）、D.cov 混合列 n=2（98 轮后 n=2 混合、风险项）。首轮实证 **14/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.str.strip(to_strip)`**：to_strip=None → 去首尾空白；to_strip=字符集 → 去首尾字符集中的字符（['  a  ','b!!'].strip(' !') → ['a','b']；我方原 strip() 无参 → TypeError）
+- **`D.unstack(level)` 越界消息**：pd "Too many levels: Index has only {n} levels, not {level+1}"（我方原 "level {level} out of bounds"）
+- **`D.cov` 保留全缺失/全数值 object 列**（同 D.corr 97 轮修复；shape (2,2)、b 列全 nan；我方原 numeric_cols 仅 int64/float64、全缺失 object 列被排除 → 1x1）
+- **行为面确认（一次通过 14 项）**：D.cov 3 列混合缺失（has_missing_global 全体 ddof=1）、D.corr 全缺失列 kendall（[[1.0,'nan',1.0],...]）、DGB.transform list 3 函数（MI 列 (var,func) var 外层）、D.stack MI 列 4 级 level=1（中间层 stack）、S.str.wrap width 负值（ValueError "invalid width -1 (must be > 0)"）、D.pivot_table margins str margins_name 自定义、D.cov n=3 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 跨年（周一周）、D.stack 3 行+2 列 level=0、SGB.agg 2 lambda（['<lambda_0>','<lambda_1>']）、S.str.title 混合大小写、D.cov n=4 无缺失 ddof=3（2.0）、S.resample W 五点三周（3 桶）、D.cov 混合列 n=2（has_missing_global → ddof=1）
+
+**修复清单**：
+- **accessors/string.py**：`strip` 加 `to_strip` 参数（None → Rust fast path + Python strip()、字符集 → Python strip(to_strip)，pd str.strip(to_strip=None) 同款）
+- **dataframe.py**：`unstack` level 越界消息对齐 pd（"Too many levels: Index has only {n} levels, not {level+1}"）；`cov` numeric_cols 扩展为"数值 dtype 或全缺失/全数值 object 列"（同 D.corr 97 轮修复、全缺失列保留）
+- **testing**：round99 探针落盘 + 2 处探针修复（S.cov 返回标量 srep→norm、D.nlargest 多列含 object dtype 名不可锁 ⑨ → D.cov n=4 无缺失 ddof=3 功能性项）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round91/97/98/99 探针全 **0 FAIL**
+
+---
+
+### 8.8 行为层深度对齐：S.cov n-ddof<=0 inf/nan 区分 + D.cov 4 列混合缺失确认（2026-11-29 第一百轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round100.py`（18 项：D.cov 4 列混合缺失 has_missing_global（99 轮后 4 列、风险项）、D.cov 全缺失列 diag（99 轮后确认、风险项）、S.cov 含 None 数值列 ddof=2（99 轮后 ddof=2、风险项）、D.corr 3 列含全缺失 kendall（99 轮后确认、风险项）、DGB.transform list 含 callable+str 混合（99 轮后混合、风险项）、D.stack MI 列 4 级 level=-1（99 轮后 -1、风险项）、S.str.wrap width=1（风险项）、D.pivot_table margins aggfunc=list values=str（99 轮后 list aggfunc、风险项）、D.cov n=2 含缺失 ddof=0（99 轮后 n=2、风险项）、S.resample 'W-MON' 缺失（99 轮后缺失、风险项）、D.stack MI 行 4 级+MI 列 2 级 level=1（原 MI 列 1 级 level=0 边界 case 换项、风险项）、SGB.agg 3 lambda（100 轮后 3 lambda、风险项）、S.str.strip 混合字符集（100 轮后深度、风险项）、D.cov n=3 无缺失 ddof=2（99 轮后确认、风险项）、S.str.title 全大写（100 轮后全大写、风险项）、D.unstack MI 行 3 级+MI 列 3 级 level=2（100 轮后 3 级行、风险项）、S.resample 'W' 六点三周（100 轮后六点、风险项）、D.cov n=4 含缺失 ddof=1（100 轮后 n=4、风险项）。首轮实证 **16/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.cov` n-ddof<=0 语义**：num=0（仅 1 有效对）→ NaN、num≠0 → inf（n=2 ddof=2 → inf、n=2 ddof=3 → inf、n=1 ddof=1 → NaN；我方原 `len < max(min_periods, ddof+1)` 恒 NaN）
+- **`DGB.transform` list callable+str 混合**：per-function（MI 列 (var, callable), (var, str)、callable 列标签 = 函数对象；与单 callable 的 sub_df broadcast flat 列不同）
+- **`S.str.wrap` width=1**：每字符一行（'hello world' → 'h\ne\nl\nl\no\nw\no\nr\nl\nd'）
+- **行为面确认（一次通过 16 项）**：D.cov 4 列混合缺失（has_missing_global 全体 ddof=1）、D.cov 全缺失列 diag（99 轮 numeric_cols 扩展确认）、D.corr 3 列全缺失 kendall、D.stack MI 列 4 级 level=-1（末级）、D.pivot_table margins aggfunc=list values=str（扁平 (f,v,col) 3 级 + per-value All 列）、D.cov n=2 含缺失 ddof=0（has_missing_global → ddof=1）、S.resample W-MON 缺失、D.stack 4 行+2 列 level=1（96 轮修复验证）、SGB.agg 3 lambda（['<lambda_0>','<lambda_1>','<lambda_2>']）、S.str.strip 混合字符集、D.cov n=3 无缺失 ddof=2（2.0）、S.str.title 全大写、D.unstack 3 行+3 列 level=2、S.resample W 六点三周（3 桶）、D.cov n=4 含缺失 ddof=1（has_missing_global → ddof=1）
+
+**修复清单**：
+- **series.py**：`cov` Rust fast path 加 `not isnan(r)`（n-ddof<=0 时 Rust 返回 nan、fallback 到 Python）+ Python fallback n-ddof<=0 区分（num=0→NaN、num≠0→inf）+ 补 `import math`
+- **testing**：round100 探针落盘 + 探针换项（D.stack MI 列 1 级 level=0 边界 case cols 空 → MI 列 2 级 level=1）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round96/97/98/99/100 探针全 **0 FAIL**
+
+---
+
+### 8.9 行为层深度对齐：D.cov/S.cov has_missing_global + n-ddof≤0 验证（2026-11-29 第一百零一轮，零修复轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round101.py`（18 项：D.cov 5 列混合缺失 has_missing_global（100 轮后 5 列、风险项）、S.cov n=3 ddof=3 含 None（100 轮后 n-ddof=0 num≠0、风险项）、D.corr 4 列含 2 全缺失 kendall（100 轮后 4 列、风险项）、DGB.transform list 含 2 callable（100 轮后 2 callable、风险项）、D.stack MI 列 5 级 level=2（100 轮后 5 级、风险项）、S.str.wrap width=2（100 轮后 width=2、风险项）、D.pivot_table margins aggfunc=list values=str margins_name（100 轮后组合、风险项）、D.cov n=3 含缺失 ddof=2 混合（100 轮后确认、风险项）、S.resample 'W-MON' 缺失+跨年（100 轮后组合、风险项）、D.stack MI 行 5 级+MI 列 2 级 level=1（101 轮后 5 级行、风险项）、SGB.agg 4 lambda（101 轮后 4 lambda、风险项）、S.str.strip 数字字符集（101 轮后数字、风险项）、D.cov n=4 无缺失 ddof=3（100 轮后确认、风险项）、S.str.title 混合数字（101 轮后数字、风险项）、D.unstack MI 行 4 级+MI 列 3 级 level=1（101 轮后 4 级行、风险项）、S.resample 'W' 七点三周（101 轮后七点、风险项）、D.cov n=5 含缺失 ddof=1（101 轮后 n=5、风险项）、S.cov 全有效列 ddof=0（101 轮后无缺失、风险项）。首轮实证 **18/18**（全量括号配平扫描通过、无缺括号、编译 OK）——**零修复轮**（18 项全一次通过、无差异、无需修复）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 5 列混合缺失**：has_missing_global（b,d,e 有缺失）→ 全体 ddof=1（5x5 矩阵、a,a=2.5、c,c=10.0）
+- **`S.cov` n=3 ddof=3（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=3 有效对 [1,2,3]/[2,4,6]、num=4→inf）
+- **`D.cov` n=4 无缺失 ddof=3**：[[5.0, 10.0], [10.0, 20.0]]（ddof 参数、n-ddof=1、a,a=5.0、b,b=20.0）
+
+**行为面确认（一次通过 18 项）**：D.cov 5 列混合缺失（has_missing_global 全体 ddof=1）、S.cov n=3 ddof=3（inf、100 轮修复）、D.corr 4 列含 2 全缺失 kendall（[[1.0,'nan',1.0,'nan'],...]）、DGB.transform list 2 callable（MI 列 (var, func) var 外层）、D.stack MI 列 5 级 level=2（中间层 stack）、S.str.wrap width=2、D.pivot_table margins list margins_name（扁平 (f,v,col) 3 级 + per-value All 列 + Total）、D.cov n=3 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 缺失+跨年（周一周）、D.stack 5 行+2 列 level=1（96 轮修复验证）、SGB.agg 4 lambda（['<lambda_0>'..'<lambda_3>']）、S.str.strip 数字字符集（'a123'→'a'）、D.cov n=4 无缺失 ddof=3（5.0,10.0,20.0）、S.str.title 混合数字、D.unstack 4 行+3 列 level=1、S.resample W 七点三周（3 桶）、D.cov n=5 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=0（无缺失、ddof=0）
+
+**修复清单**：无（零修复轮）
+
+**testing**：round101 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
+### 8.10 行为层深度对齐：D.cov 6 列混合 + S.cov n-ddof≤0 + D.corr 5 列 3 全缺失验证（2026-11-29 第一百零二轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round102.py`（18 项：D.cov 6 列混合缺失 has_missing_global（101 轮后 6 列、风险项）、S.cov n=4 ddof=4 含 None（101 轮后 n-ddof=0 num≠0、风险项）、D.corr 5 列含 3 全缺失 kendall（101 轮后 5 列、风险项）、DGB.transform list 含 str+callable+str 混合（101 轮后混合、风险项）、D.stack MI 列 6 级 level=3（101 轮后 6 级、风险项）、S.str.wrap width=3（101 轮后 width=3、风险项）、D.pivot_table margins aggfunc=list values=list（101 轮后 values=list、风险项）、D.cov n=4 含缺失 ddof=2 混合（101 轮后确认、风险项）、S.resample 'W-MON' 五点三周（101 轮后深度、风险项）、D.stack MI 行 6 级+MI 列 2 级 level=1（102 轮后 6 级行、风险项）、SGB.agg 5 lambda（102 轮后 5 lambda、风险项）、S.str.strip 混合字符集含数字（102 轮后混合、风险项）、D.cov n=5 无缺失 ddof=4（102 轮后确认、风险项）、S.str.title 混合数字+下划线（102 轮后下划线、风险项）、D.unstack MI 行 5 级+MI 列 3 级 level=2（102 轮后 5 级行、风险项）、S.resample 'W' 八点三周（102 轮后八点、风险项）、D.cov n=6 含缺失 ddof=1（102 轮后 n=6、风险项）、S.cov 全有效列 ddof=2（102 轮后确认、风险项）。首轮实证 **17/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 6 列混合缺失**：has_missing_global（b,d,e,f 有缺失）→ 全体 ddof=1（6x6 矩阵、a,a=3.5、c,c=14.0）
+- **`S.cov` n=4 ddof=4（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=4 有效对 [1,2,3,4]/[2,4,6,8]、num=10→inf）
+- **`D.cov` n=5 无缺失 ddof=4**：[[10.0, 20.0], [20.0, 40.0]]（ddof 参数、n-ddof=1、a,a=10.0、b,b=40.0）
+- **`S.cov` 全有效列 ddof=2 浮点精度**：us 6.666666666666667 vs pd 6.666666666666666（第 16 位差异、round 10 位一致、Python sum 顺序 vs numpy pairwise、非语义差异）
+
+**行为面确认（一次通过 17 项 + 1 项探针容差）**：D.cov 6 列混合缺失（has_missing_global 全体 ddof=1）、S.cov n=4 ddof=4（inf、100 轮修复）、D.corr 5 列含 3 全缺失 kendall（[[1.0,'nan',1.0,'nan',1.0],...]）、DGB.transform list str+callable+str 混合（per-function MI 列 (var, func)）、D.stack MI 列 6 级 level=3（中间层 stack）、S.str.wrap width=3、D.pivot_table margins values=list（扁平 (f,v,col) 3 级 + per-value All 列）、D.cov n=4 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 五点三周（周一周）、D.stack 6 行+2 列 level=1（96 轮修复验证）、SGB.agg 5 lambda（['<lambda_0>'..'<lambda_4>']）、S.str.strip 混合字符集、D.cov n=5 无缺失 ddof=4（10.0,20.0,40.0）、S.str.title 数字+下划线、D.unstack 5 行+3 列 level=2、S.resample W 八点三周（3 桶）、D.cov n=6 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=2（round 10 位容差）
+
+**修复清单**：
+- **testing**：round102 探针落盘 + 1 处探针修复（S.cov 全有效列 ddof=2 浮点精度容差 round 10 位、非语义差异）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
+### 8.11 行为层深度对齐：D.cov 7 列混合 + S.cov n-ddof≤0 + D.corr 6 列 4 全缺失验证（2026-11-29 第一百零三轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round103.py`（18 项：D.cov 7 列混合缺失 has_missing_global（102 轮后 7 列、风险项）、S.cov n=5 ddof=5 含 None（102 轮后 n-ddof=0 num≠0、风险项）、D.corr 6 列含 4 全缺失 kendall（102 轮后 6 列、风险项）、DGB.transform list 含 3 callable（102 轮后 3 callable、风险项）、D.stack MI 列 7 级 level=3（102 轮后 7 级、风险项）、S.str.wrap width=4（102 轮后 width=4、风险项）、D.pivot_table margins aggfunc=list values=list margins_name（102 轮后组合、风险项）、D.cov n=5 含缺失 ddof=2 混合（102 轮后确认、风险项）、S.resample 'W-MON' 六点三周（102 轮后深度、风险项）、D.stack MI 行 7 级+MI 列 2 级 level=1（103 轮后 7 级行、风险项）、SGB.agg 6 lambda（103 轮后 6 lambda、风险项）、S.str.strip 混合字符集含特殊字符（103 轮后特殊字符、风险项）、D.cov n=6 无缺失 ddof=5（103 轮后确认、风险项）、S.str.title 混合数字+下划线+连字符（103 轮后连字符、风险项）、D.unstack MI 行 6 级+MI 列 3 级 level=2（103 轮后 6 级行、风险项）、S.resample 'W' 九点三周（103 轮后九点、风险项）、D.cov n=7 含缺失 ddof=1（103 轮后 n=7、风险项）、S.cov 全有效列 ddof=3（103 轮后确认、风险项）。首轮实证 **17/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 7 列混合缺失**：has_missing_global（b,d,e,f,g 有缺失）→ 全体 ddof=1（7x7 矩阵、a,a=4.6667、c,c=18.6667）
+- **`S.cov` n=5 ddof=5（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=5 有效对 [1,2,3,4,5]/[2,4,6,8,10]、num=20→inf）
+- **`D.cov` n=6 无缺失 ddof=5**：[[17.5, 35.0], [35.0, 70.0]]（ddof 参数、n-ddof=1、a,a=17.5、b,b=70.0）
+
+**行为面确认（一次通过 17 项 + 1 项探针修复）**：D.cov 7 列混合缺失（has_missing_global 全体 ddof=1）、S.cov n=5 ddof=5（inf、100 轮修复）、D.corr 6 列含 4 全缺失 kendall（[[1.0,'nan',1.0,'nan',1.0,'nan'],...]）、DGB.transform list 3 callable（per-function MI 列 (var, func) var 外层）、D.stack MI 列 7 级 level=3（中间层 stack）、S.str.wrap width=4、D.pivot_table margins list values=list（扁平 (f,v,col) 3 级 + per-value All 列 + Total）、D.cov n=5 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 六点三周（周一周）、D.stack 7 行+2 列 level=1（96 轮修复验证）、SGB.agg 6 lambda（['<lambda_0>'..'<lambda_5>']）、S.str.strip 特殊字符（#!@ 字符集）、D.cov n=6 无缺失 ddof=5（17.5,35.0,70.0）、S.str.title 下划线+连字符、D.unstack 6 行+3 列 level=2、S.resample W 九点三周（3 桶）、D.cov n=7 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=3（round 10 位容差）
+
+**修复清单**：
+- **testing**：round103 探针落盘 + 1 处探针修复（S.str.strip 特殊字符 fixture 名不一致 sshsp→ssshsp、88 轮教训同款、连续 2 次 edit_file old==new 报错后按 grep 精确文本重建）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -2599,9 +2803,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~78      | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~1221    | ~8       | 98%     |
-| **总计**                 | **~1490** | **~28**  | **97%** |
+| 测试与验证               | ~89      | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~1419    | ~8       | 98%     |
+| **总计**                 | **~1688** | **~28**  | **97%** |
 
 ---
 

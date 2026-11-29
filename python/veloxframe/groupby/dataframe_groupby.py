@@ -1246,6 +1246,28 @@ class DataFrameGroupBy:
 
         :param func: 函数名 (str)、{列: 函数} dict 或接收 DataFrame 的函数
         """
+        if isinstance(func, (list, tuple)):
+            # pandas 3.1.1: list of 函数名 → 逐函数变换，列 MI (var, func)，var 外层
+            other_cols = [c for c in self._df._columns if c not in self._by]
+            mi_cols: list = []
+            merged: Dict[str, list] = {}
+            for c in other_cols:
+                for f in func:
+                    sr = self[c].agg(f, *args, **kwargs)
+                    sr_index = list(sr._index) if sr._index is not None else []
+                    key_map = dict(zip(sr_index, list(sr.values)))
+                    col_vals = [None] * self._df._nrows
+                    for key, idxs in self._groups.items():
+                        val = key_map.get(_key_label(key))
+                        for i in idxs:
+                            col_vals[i] = val
+                    mk = (c, f)
+                    mi_cols.append(mk)
+                    merged[str(mk)] = col_vals
+            out = DataFrame(merged)
+            out._index = list(self._df._index)
+            out._mi_columns = mi_cols
+            return out
         if isinstance(func, dict):
             # pandas 3.1.1: {列: 函数} 逐列变换，结果仅含 dict 的列（原索引）
             result: Dict[str, list] = {c: [None] * self._df._nrows for c in func}

@@ -142,17 +142,24 @@ class StringAccessor:
             ]
         )
 
-    def strip(self) -> _PySeries:
+    def strip(self, to_strip: str = None) -> _PySeries:
         from ..series import Series
 
-        try:
-            new_inner = self._s._inner.str_strip()
-            return Series(new_inner, name=self._s.name, index=self._s._index)
-        except Exception:
-            pass
+        if to_strip is None:
+            try:
+                new_inner = self._s._inner.str_strip()
+                return Series(new_inner, name=self._s.name, index=self._s._index)
+            except Exception:
+                pass
+            return self._wrap(
+                [
+                    self._ensure_str(v).strip() if v is not None else None
+                    for v in self._s.values
+                ]
+            )
         return self._wrap(
             [
-                self._ensure_str(v).strip() if v is not None else None
+                self._ensure_str(v).strip(to_strip) if v is not None else None
                 for v in self._s.values
             ]
         )
@@ -288,16 +295,29 @@ class StringAccessor:
 
         # pandas 3.1.1: 非空 pat = 正则分割（re.split）；空 pat = re 式分割
         # （首尾空段，re.split('') 覆盖）；pat=None = 空白分割（Python 原生，
-        # 负 maxsplit = 全分割）
+        # 负 maxsplit = 全分割）；无效正则 pat → 字面量分割回退（pd 行为）
+        if pat is None:
+            _pat = None
+        else:
+            try:
+                _pat = re.compile(pat)
+            except (re.error, TypeError):
+                _pat = False  # 无效正则 → 字面量回退
+
         def _split_one(val):
             s = str(val)
             if pat is None:
                 if n < 0:
                     return s.split()
                 return s.split(None, n)
+            if _pat is False:
+                # 无效正则 → 字面量分割（pd 行为）
+                if n < 0:
+                    return s.split(pat)
+                return s.split(pat, n)
             if n < 0:
-                return re.split(pat, s)
-            return re.split(pat, s, maxsplit=n)
+                return _pat.split(s)
+            return _pat.split(s, maxsplit=n)
 
         if expand:
             # pandas 3.1.1: expand=True → DataFrame（列 '0', '1', ...）

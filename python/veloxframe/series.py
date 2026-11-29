@@ -30,6 +30,7 @@ import rsarray as rnp
 
 from .veloxframe import _DataFrame as _PyDataFrame
 from .veloxframe import _Series as _PySeries  # type: ignore
+import math
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Tuple, Union
 
@@ -4276,6 +4277,17 @@ class Series:
             and not numeric_only
         ):
             ranks = self._inner.rank(method, ascending, na_option)
+            # pandas 3.1.1: na_option='bottom'/'top' 缺失 rank = 底部/顶部位置均值
+            # （method='average'：bottom = (n_valid+1+n)/2；top = (1+n-n_valid)/2）
+            if na_option in ("top", "bottom") and method == "average":
+                n_total = len(ranks)
+                n_valid = sum(1 for r in ranks if r is not None)
+                missing_rank = (
+                    (n_valid + 1 + n_total) / 2
+                    if na_option == "bottom"
+                    else (1 + n_total - n_valid) / 2
+                )
+                ranks = [(r if r is not None else missing_rank) for r in ranks]
             if pct:
                 # pct=True: 除以最大排名（非 None）
                 valid_ranks = [r for r in ranks if r is not None]
@@ -7177,6 +7189,12 @@ class Series:
         other_vals = list(other.values) if isinstance(other, Series) else list(other)
         if len(self) != len(other_vals):
             raise ValueError("lengths must match")
+        # pandas 3.1.1: 字符串（非数值）列 → ValueError（与 D.cov 同款守卫）
+        for v in list(self.values) + other_vals:
+            if v is not None and not isinstance(v, (int, float)):
+                raise ValueError(
+                    f"could not convert string to float: {v!r}"
+                )
         if min_periods is None:
             min_periods = 1
         # 样本协方差快速路径: Rust 成对统计 (数值列)
@@ -7188,7 +7206,9 @@ class Series:
         ):
             try:
                 r = self._inner.cov(other._inner, ddof)
-                if r is not None:
+                # pandas 3.1.1: n-ddof<=0 时 Rust 返回 nan，fallback 到 Python
+                # （Python 区分 num=0→nan、num≠0→inf）
+                if r is not None and not (isinstance(r, float) and math.isnan(r)):
                     return float(r)
             except Exception:
                 pass
@@ -7197,14 +7217,18 @@ class Series:
             for a, b in zip(self.values, other_vals)
             if a is not None and b is not None and a == a and b == b
         ]
-        if len(pairs) < max(min_periods, ddof + 1):
+        n = len(pairs)
+        if n < min_periods:
             return float("nan")
         xs = [p[0] for p in pairs]
         ys = [p[1] for p in pairs]
-        n = len(xs)
         mx = sum(xs) / n
         my = sum(ys) / n
-        return sum((a - mx) * (b - my) for a, b in zip(xs, ys)) / (n - ddof)
+        num = sum((a - mx) * (b - my) for a, b in zip(xs, ys))
+        # pandas 3.1.1: n-ddof<=0 时 num=0→NaN、num≠0→inf
+        if n - ddof <= 0:
+            return float("nan") if num == 0 else float("inf")
+        return num / (n - ddof)
 
     @staticmethod
     def _rank_values(vals: list) -> list:
