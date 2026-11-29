@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 # 懒加载代理：避免循环导入
 # ---------------------------------------------------------------------------
 import importlib as _importlib
+import re
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
@@ -276,16 +277,48 @@ class StringAccessor:
 
         :param pat: 分隔符
         :param n: 最大分割次数 (-1 表示全部)
-        :param expand: 是否展开为多列 DataFrame (暂不支持)
+        :param expand: 是否展开为多列 DataFrame
         :return: Series，每个元素为分割后的 list
         """
         from ..series import Series
 
+        # pandas 3.1.1: n=0 = 不限制分割次数（全分割）
+        if n == 0:
+            n = -1
+
+        # pandas 3.1.1: 非空 pat = 正则分割（re.split）；空 pat = re 式分割
+        # （首尾空段，re.split('') 覆盖）；pat=None = 空白分割（Python 原生，
+        # 负 maxsplit = 全分割）
+        def _split_one(val):
+            s = str(val)
+            if pat is None:
+                if n < 0:
+                    return s.split()
+                return s.split(None, n)
+            if n < 0:
+                return re.split(pat, s)
+            return re.split(pat, s, maxsplit=n)
+
         if expand:
-            raise NotImplementedError("expand=True is not supported yet")
-        result = [
-            str(v).split(pat, n) if v is not None else None for v in self._s.values
-        ]
+            # pandas 3.1.1: expand=True → DataFrame（列 '0', '1', ...）
+            from ..dataframe import DataFrame as _DF
+
+            parts = [
+                _split_one(v) if v is not None else None for v in self._s.values
+            ]
+            non_none = [p for p in parts if p is not None]
+            # pandas 3.1.1: 全 None → 1 列（全缺失）（非 0 列）
+            max_len = max((len(p) for p in non_none), default=1)
+            data = {
+                str(j): [
+                    (p[j] if p is not None and j < len(p) else None) for p in parts
+                ]
+                for j in range(max_len)
+            }
+            df = _DF(data)
+            df._index = list(self._s._index)
+            return df
+        result = [_split_one(v) if v is not None else None for v in self._s.values]
         return Series(result, name=self._s.name, index=self._s._index, dtype="object")
 
     def slice(self, start=None, stop=None, step=None) -> _PySeries:

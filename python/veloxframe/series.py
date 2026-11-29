@@ -4943,6 +4943,40 @@ class Series:
             self.shift(periods, **kwargs)
         values = self.values
         n = len(values)
+        # pandas 3.1.1: freq 参数 → 按 freq shift（datetime 索引标签查找，
+        # 缺失位 → NaN）
+        if freq is not None and n:
+            import re as _re
+
+            from datetime import timedelta as _td
+
+            def _freq_to_timedelta(f):
+                m = _re.fullmatch(r"(\d+)\s*([A-Za-z]+)", str(f).strip())
+                if not m:
+                    return None
+                unit = m.group(2).lower()
+                secs = {"d": 86400, "h": 3600, "min": 60, "s": 1}
+                if unit not in secs:
+                    return None
+                return _td(seconds=int(m.group(1)) * secs[unit])
+
+            fdelta = _freq_to_timedelta(freq)
+            if fdelta is not None and self._index is not None:
+                pos_by_label = {}
+                for i, lab in enumerate(self._index):
+                    pos_by_label[lab] = i
+                out = []
+                for i in range(n):
+                    if values[i] is None:
+                        out.append(None)
+                        continue
+                    j = pos_by_label.get(self._index[i] - fdelta)
+                    if j is None or values[j] is None:
+                        out.append(None)
+                        continue
+                    base = values[j]
+                    out.append(None if base == 0 else (values[i] - base) / base)
+                return Series(out, name=self.name, index=self._index)
         if periods == 0:
             # periods=0: 与自身比较, (v - v) / v = 0.0 (pandas 语义, 无缺失位)
             out = [None if v is None else 0.0 for v in values]
@@ -5254,6 +5288,9 @@ class Series:
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
+        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be greater than 0")
         result = None
         # 尝试调用 Rust 层加速（limit/limit_area=None 时；Rust 层不支持这两个参数）
         if limit is None and limit_area is None:
@@ -5284,7 +5321,10 @@ class Series:
                     fill_count = 0
                     continue
                 in_area = True
-                if limit_area == "inside" and (first is None or i < first or i > last):
+                # pandas 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
+                if limit_area in ("inside", "expanding") and (
+                    first is None or i < first or i > last
+                ):
                     in_area = False
                 elif (
                     limit_area == "outside"
@@ -5316,6 +5356,9 @@ class Series:
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
+        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be greater than 0")
         result = None
         # 尝试调用 Rust 层加速（limit/limit_area=None 时；Rust 层不支持这两个参数）
         if limit is None and limit_area is None:
@@ -5346,7 +5389,10 @@ class Series:
                     fill_count = 0
                     continue
                 in_area = True
-                if limit_area == "inside" and (first is None or i < first or i > last):
+                # pandas 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
+                if limit_area in ("inside", "expanding") and (
+                    first is None or i < first or i > last
+                ):
                     in_area = False
                 elif (
                     limit_area == "outside"

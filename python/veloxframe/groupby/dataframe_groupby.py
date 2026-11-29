@@ -498,6 +498,13 @@ class DataFrameGroupBy:
                     return method(*args, **kwargs)
             return self._agg({c: func for c in self._df._columns if c not in self._by})
         if isinstance(func, dict):
+            # pandas 3.1.1: dict 值为元组 (新名, 函数) = 命名聚合已不支持
+            # （list 值 [f1, f2] 仍为有效多函数聚合）
+            for _col, _spec in func.items():
+                if isinstance(_spec, tuple):
+                    raise AttributeError(
+                        f"'SeriesGroupBy' object has no attribute '{_spec[0]}'"
+                    )
             has_multi = any(isinstance(f, (list, tuple)) for f in func.values())
             if not has_multi:
                 return self._agg(func)

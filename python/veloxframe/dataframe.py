@@ -3086,7 +3086,7 @@ class DataFrame:
         :param columns: 用于排序的列 (str 或 list[str])
         :param keep: 重复值的保留方式 ('first' / 'last' / 'all')
         """
-        return self._top_n(n, columns, keep, largest=True)
+        return self._top_n(n, columns, keep, largest=True, method_name="nlargest")
 
     def nsmallest(self, n: int, columns, keep: str = "first") -> "DataFrame":
         """返回按 columns 排序后最小的 N 行。
@@ -3098,9 +3098,11 @@ class DataFrame:
         :param columns: 用于排序的列 (str 或 list[str])
         :param keep: 重复值的保留方式 ('first' / 'last' / 'all')
         """
-        return self._top_n(n, columns, keep, largest=False)
+        return self._top_n(n, columns, keep, largest=False, method_name="nsmallest")
 
-    def _top_n(self, n: int, columns, keep: str, largest: bool) -> "DataFrame":
+    def _top_n(
+        self, n: int, columns, keep: str, largest: bool, method_name: str = "nlargest"
+    ) -> "DataFrame":
         """nlargest/nsmallest 共用实现。"""
         if columns is None:
             columns = self._columns[0] if self._columns else []
@@ -3110,6 +3112,15 @@ class DataFrame:
         missing = [c for c in columns if c not in self._columns]
         if missing:
             raise KeyError(f"column not found: {missing[0]}")
+
+        # pandas 3.1.1: object dtype 列不支持（nlargest/nsmallest）
+        if len(columns) == 1:
+            col0 = columns[0]
+            if self._inner.get_column(col0).dtype == "object":
+                raise TypeError(
+                    f"Column '{col0}' has dtype object, cannot use method "
+                    f"'{method_name}' with this dtype"
+                )
 
         if n < 0:
             raise ValueError("n must be non-negative")
@@ -3150,26 +3161,27 @@ class DataFrame:
 
         # keep 处理
         if keep == "last":
-            # 保持按值升/降序，但对相同 key 内的元素反转顺序
-            # （即相同 key 优先取最后出现的）
-            # 实现：分块反转——遍历 order，将相同 key 的连续段反转
-            if order:
-                reversed_order: list = []
-                i = 0
-                while i < len(order):
-                    j = i
-                    cur_key = tuple(col_cache[c][order[i]] for c in columns)
-                    while (
-                        j < len(order)
-                        and tuple(col_cache[c][order[j]] for c in columns) == cur_key
-                    ):
-                        j += 1
-                    # 反转 [i, j) 段
-                    reversed_order.extend(order[i:j][::-1])
-                    i = j
-                order = reversed_order[:n]
-            else:
-                order = order[:n]
+            # pandas 3.1.1: n 切断相同 key 段时取段尾部分；
+            # 结果行序 = 原行序（非反转）
+            if len(order) > n:
+                cut_key = tuple(col_cache[c][order[n - 1]] for c in columns)
+                si = n - 1
+                while (
+                    si > 0
+                    and tuple(col_cache[c][order[si - 1]] for c in columns) == cut_key
+                ):
+                    si -= 1
+                seg_end = si
+                while (
+                    seg_end < len(order)
+                    and tuple(col_cache[c][order[seg_end]] for c in columns) == cut_key
+                ):
+                    seg_end += 1
+                take = n - si
+                if take < seg_end - si:
+                    # n 切断段：取段尾 take 个（原序）
+                    order = order[:si] + order[seg_end - take : seg_end]
+            order = order[:n]
         elif keep == "all":
             if len(order) > n:
                 # 阈值：第 n 个值的 key
@@ -3304,11 +3316,33 @@ class DataFrame:
         """
         if min_periods is None:
             min_periods = 1
+        # pandas 3.1.1: 全 None 列按 float 推断（pd 构造器）→ 我方 object
+        # dtype（全 None）按数值处理（cov 结果全 NaN、保留列）
         numeric_cols = [
             c
             for c in self._columns
             if self._inner.get_column(c).dtype in ("int64", "float64")
+            or (
+                self._inner.get_column(c).dtype == "object"
+                and self._nrows > 0
+                and all(v is None for v in self._inner.get_column(c).values)
+            )
         ]
+        # pandas 3.1.1: 空 DF cov → 全 NaN 矩阵（保留列）
+        if self._nrows == 0:
+            cols0 = list(self._columns)
+            return DataFrame(
+                {c: [None] * len(cols0) for c in cols0}, index=list(cols0)
+            )
+        # pandas 3.1.1: 字符串（非数值）列 → ValueError
+        for c in self._columns:
+            if c in numeric_cols:
+                continue
+            for v in self._inner.get_column(c).values:
+                if v is not None and not isinstance(v, (int, float)):
+                    raise ValueError(
+                        f"could not convert string to float: {v!r}"
+                    )
         n = len(numeric_cols)
         # 预取所有数值列的值，避免循环内重复取值
         col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
@@ -3320,8 +3354,16 @@ class DataFrame:
                 for a, b in zip(a_vals, b_vals)
                 if a is not None and b is not None
             ]
-            if len(pairs) < min_periods or len(pairs) < 2:
+            n_pairs = len(pairs)
+            if n_pairs < min_periods:
                 return None
+            if n_pairs == 0:
+                # pandas 3.1.1: min_periods=0 且无共同有效对 → 0.0/(0-ddof)
+                denom = -ddof
+                return 0.0 / denom if denom != 0 else float("nan")
+            if n_pairs - ddof == 0:
+                # pandas 3.1.1: 0/0 → NaN
+                return float("nan")
             ma = sum(a for a, _ in pairs) / len(pairs)
             mb = sum(b for _, b in pairs) / len(pairs)
             return sum((a - ma) * (b - mb) for a, b in pairs) / (len(pairs) - ddof)
@@ -4131,10 +4173,9 @@ class DataFrame:
                     for v in col_vals:
                         if isinstance(v, str):
                             for pat, rep in compiled:
+                                # pandas 3.1.1: regex 模式下仅 str 键生效（其余忽略）
                                 if isinstance(pat, re.Pattern):
                                     v = pat.sub(rep, v)
-                                else:
-                                    v = v.replace(str(pat), str(rep))
                         out.append(v)
                     new_data[c] = out
             else:
@@ -7542,18 +7583,91 @@ class DataFrame:
             )
 
         n = self._nrows
+        # pandas 3.1.1: MI 列 + 单层索引 → DataFrame（idx (行, col_last),
+        # 上级列拼为列标签）；future_stack=True 丢弃 NA 值行
+        cols_raw = list(self.columns)
+        if any(isinstance(c, tuple) for c in cols_raw):
+            col_cache = self._cache_columns(list(self._columns))
+            col_map = dict(zip(cols_raw, self._columns))
+            idx = list(self._index) if self._index is not None else list(range(n))
+            # pandas 3.1.1: 1 级 tuple 列 → Series（idx (行, 标签)）；
+            # 重复列标签 → ValueError
+            if all(len(c) == 1 for c in cols_raw):
+                if len(set(cols_raw)) != len(cols_raw):
+                    raise ValueError(
+                        "Columns with duplicate values are not supported in stack"
+                    )
+                values = []
+                idx_out = []
+                for pos, r in enumerate(idx):
+                    for c in cols_raw:
+                        v = col_cache[col_map[c]][pos]
+                        # pandas 3.1.1: future_stack=False（旧行为）丢弃 NA 值行
+                        if not future_stack and v is None:
+                            continue
+                        values.append(v)
+                        # pandas 3.1.1: MI 行索引展平 (row_lvl..., col_label)
+                        idx_out.append(
+                            tuple(r) + (c[0],)
+                            if isinstance(r, tuple)
+                            else (r, c[0])
+                        )
+                return Series(values, index=idx_out)
+            # pandas 3.1.1: 行序 = 行原序（非排序）；列末级 stack 入 idx、
+            # 上级拼为列标签（2 级列 = 标量标签）
+            rows_s = list(idx)
+            mi_cols = [c for c in cols_raw if isinstance(c, tuple)]
+            last_vals = list(dict.fromkeys(c[-1] for c in mi_cols))
+            uppers = list(
+                dict.fromkeys(c[:-1] if len(c) > 2 else (c[0],) for c in mi_cols)
+            )
+            row_pos = {r: i for i, r in enumerate(idx)}
+            keep = []
+            for r in rows_s:
+                for lv in last_vals:
+                    row_vals = {}
+                    for up in uppers:
+                        key = up + (lv,)
+                        row_vals[up] = (
+                            col_cache[col_map[key]][row_pos[r]]
+                            if key in col_map
+                            else None
+                        )
+                    # pandas 3.1.1: future_stack=False（旧行为）丢弃 NA 值行
+                    if not future_stack and any(
+                        v is None for v in row_vals.values()
+                    ):
+                        continue
+                    keep.append((r, lv, row_vals))
+
+            def _up_label(up):
+                return up[0] if len(up) == 1 else up
+
+            data = {_up_label(up): [rv[up] for _, _, rv in keep] for up in uppers}
+            out_df = DataFrame(data)
+            # pandas 3.1.1: MI 行索引展平 (row_lvl1, ..., col_last)
+            out_df._index = [
+                (tuple(r) + (lv,)) if isinstance(r, tuple) else (r, lv)
+                for r, lv, _ in keep
+            ]
+            return out_df
         # 构建新索引：每行索引 + 列名
         new_index = []
         values = []
         for i in range(n):
             for c in self._columns:
+                v = self._inner.get_column(c).values[i]
+                # pandas 3.1.1: future_stack=True（默认）不丢 NA 行；
+                # future_stack=False（旧行为）丢弃 NA 值行
+                if not future_stack and v is None:
+                    continue
                 # 如果已有索引是 tuple（MultiIndex），展开后追加列名
                 idx = self._index[i]
                 if isinstance(idx, tuple):
                     new_index.append(idx + (c,))
                 else:
                     new_index.append((idx, c))
-                values.append(self._inner.get_column(c).values[i])
+                values.append(v)
         return _Series(values, index=new_index, name=None)
 
     @property
@@ -7578,19 +7692,22 @@ class DataFrame:
         # pandas 3.1.1: 单层索引 + 单层列 unstack() → Series MI (列, 行)
         # （列外层、行内层，排序序），值 df[r, c]
         if not is_mi:
+            # 列标签取原形态（self.columns 保留 MI 元组；_columns 被字符串化）
+            cols_raw = list(self.columns)
             col_cache = self._cache_columns(cols)
-            try:
-                cols_s = sorted(cols)
-                rows_s = sorted(idx)
-            except TypeError:
-                cols_s, rows_s = list(cols), list(idx)
+            col_str = dict(zip(cols_raw, cols))
+            # pandas 3.1.1: 行/列原序（非排序）
+            cols_s = list(cols_raw)
+            rows_s = list(idx)
             row_pos = {r: i for i, r in enumerate(idx)}
             keys: list = []
             vals: list = []
             for c in cols_s:
                 for r in rows_s:
-                    keys.append((c, r))
-                    vals.append(col_cache[c][row_pos[r]])
+                    # pandas 3.1.1: MI 列展平为多层索引 (col_lvl1, col_lvl2, row)
+                    key = c if isinstance(c, tuple) else (c,)
+                    keys.append(key + (r,))
+                    vals.append(col_cache[col_str[c]][row_pos[r]])
             from .series import Series as _SeriesCls
 
             return _SeriesCls(vals, index=keys)
@@ -7625,16 +7742,21 @@ class DataFrame:
                 lv_vals.sort()
             except TypeError:
                 pass
-        # pandas 3.1.1: 列 = MultiIndex (原列外层, 新层内层)
+        # pandas 3.1.1: 列 = MultiIndex (原列外层, 新层内层)；MI 列展平
+        # (col_lvl1, ..., lv)（用原形态列标签，非字符串化）
+        cols_raw = list(self.columns)
+        col_raw_str = dict(zip(cols_raw, cols))
         new_data: Dict[str, list] = {}
         mi_pairs: list = []
-        for c in cols:
+        for c_raw in cols_raw:
+            c = col_raw_str[c_raw]
             for lv in lv_vals:
                 new_data[f"{c}\x1f{lv}"] = [
                     cells.get((rk, c, lv), fill_value if fill_value is not None else None)
                     for rk in rest_keys
                 ]
-                mi_pairs.append((c, lv))
+                base = c_raw if isinstance(c_raw, tuple) else (c_raw,)
+                mi_pairs.append(base + (lv,))
         df = DataFrame(new_data)
         df._mi_columns = mi_pairs
         df._index = [rk[0] if len(rk) == 1 else rk for rk in rest_keys]
@@ -10615,19 +10737,40 @@ class DataFrame:
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
+        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be greater than 0")
         if axis is not None and axis != 0:
             # pandas 3.1.1: axis=1 按行左→右前向填充（避免双转置经 D.T 列 str 化）
             cols = self._columns
             new_data: Dict[str, list] = {c: [] for c in cols}
             for i in range(self._nrows):
                 row = [self._inner.get_column(c).values[i] for c in cols]
+                # pandas 3.1.1: limit_area (inside/expanding) → 仅填充
+                # [first_valid, last_valid] 区间内（尾部缺口不填充）
+                row_first = row_last = None
+                for j, v in enumerate(row):
+                    if v is not None:
+                        if row_first is None:
+                            row_first = j
+                        row_last = j
                 last = None
                 gap = 0
                 out_row = []
-                for v in row:
+                for j, v in enumerate(row):
                     if v is None:
                         gap += 1
-                        out_row.append(last if limit is None or gap <= limit else None)
+                        in_area = True
+                        if limit_area in ("inside", "expanding") and (
+                            row_first is None or j < row_first or j > row_last
+                        ):
+                            in_area = False
+                        if in_area and last is not None and (
+                            limit is None or gap <= limit
+                        ):
+                            out_row.append(last)
+                        else:
+                            out_row.append(None)
                     else:
                         last = v
                         gap = 0
@@ -10665,12 +10808,23 @@ class DataFrame:
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
+        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        if limit is not None and limit <= 0:
+            raise ValueError("Limit must be greater than 0")
         if axis is not None and axis != 0:
             # pandas 3.1.1: axis=1 按行右→左后向填充（避免双转置经 D.T 列 str 化）
             cols = self._columns
             new_data: Dict[str, list] = {c: [] for c in cols}
             for i in range(self._nrows):
                 row = [self._inner.get_column(c).values[i] for c in cols]
+                # pandas 3.1.1: limit_area (inside/expanding) → 仅填充
+                # [first_valid, last_valid] 区间内（头部缺口不填充）
+                row_first = row_last = None
+                for j, v in enumerate(row):
+                    if v is not None:
+                        if row_first is None:
+                            row_first = j
+                        row_last = j
                 out_row = []
                 for j in range(len(row)):
                     if row[j] is None:
@@ -10681,7 +10835,14 @@ class DataFrame:
                             if row[k] is not None:
                                 found = row[k]
                                 break
-                        if found is not None and (limit is None or gap <= limit):
+                        in_area = True
+                        if limit_area in ("inside", "expanding") and (
+                            row_first is None or j < row_first or j > row_last
+                        ):
+                            in_area = False
+                        if in_area and found is not None and (
+                            limit is None or gap <= limit
+                        ):
                             out_row.append(found)
                         else:
                             out_row.append(None)
@@ -12312,6 +12473,12 @@ class DataFrame:
             >>> df.set_axis(['x', 'y']).index
             ['x', 'y']
         """
+        # pandas 3.1.1: labels 不接受 callable（Index 需集合输入）
+        if callable(labels):
+            raise TypeError(
+                "Index(...) must be called with a collection of some kind, "
+                f"{labels} was passed"
+            )
         df = self.copy(deep=copy) if copy else self
         labels = list(labels)
         if axis == 0:

@@ -80,30 +80,33 @@ class SeriesGroupBy:
         else:
             return self._by
 
-    def std(self, ddof: int = 1) -> Series:
+    def std(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组标准差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: False 时含缺失的组 → 缺失（pandas 3.1.1）
         """
-        return self.agg("std", ddof=ddof)
+        return self.agg("std", ddof=ddof, skipna=skipna)
 
-    def var(self, ddof: int = 1) -> Series:
+    def var(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组方差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: False 时含缺失的组 → 缺失（pandas 3.1.1）
         """
-        return self.agg("var", ddof=ddof)
+        return self.agg("var", ddof=ddof, skipna=skipna)
 
     def median(self) -> Series:
         """分组中位数。"""
         return self.agg("median")
 
-    def sem(self, ddof: int = 1) -> Series:
+    def sem(self, ddof: int = 1, *, skipna: bool = True) -> Series:
         """分组标准误差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: 是否跳过缺失值
         """
-        return self.agg("sem", ddof=ddof)
+        return self.agg("sem", ddof=ddof, skipna=skipna)
 
     def prod(self) -> Series:
         """分组乘积。"""
@@ -929,9 +932,27 @@ class SeriesGroupBy:
                 pass
 
         result = {}
-        # pandas 3.1.1: ddof 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
+        # pandas 3.1.1: ddof/skipna 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
         ddof_kw = kwargs.pop("ddof", 1)
+        # pandas 3.1.1: skipna=False → 含缺失的组 → 缺失（所有内置 str 聚合）
+        skipna_kw = kwargs.pop("skipna", True)
+        # pandas 3.1.1: count 无 skipna 参数面（调用级 TypeError）
+        if not skipna_kw and isinstance(func, str) and func == "count":
+            raise TypeError(
+                "GroupBy.count() got an unexpected keyword argument 'skipna'"
+            )
         for key, items in self._groups.items():
+            # pandas 3.1.1: first/last(skipna=False) = 首/末原始值（含缺失）
+            if not skipna_kw and isinstance(func, str):
+                if func == "first":
+                    result[key] = items[0][1] if items else None
+                    continue
+                if func == "last":
+                    result[key] = items[-1][1] if items else None
+                    continue
+                if any(v is None for _, v in items):
+                    result[key] = None
+                    continue
             vals = [v for _, v in items if v is not None]
             if vals:
                 if callable(func):
@@ -1137,6 +1158,16 @@ class SeriesGroupBy:
             if isinstance(transformed, Series):
                 for (i, _), tv in zip(items, transformed.values):
                     result[i] = tv
+            elif isinstance(transformed, (list, tuple)):
+                # pandas 3.1.1: list/tuple 返回（长度 == 组大小）→ 逐元素放置；
+                # 长度 ≠ 组大小 → ValueError
+                if len(transformed) != len(items):
+                    raise ValueError(
+                        f"Length of values ({len(transformed)}) does not "
+                        f"match length of index ({len(items)})"
+                    )
+                for (i, _), tv in zip(items, transformed):
+                    result[i] = tv
             else:
                 for i, _ in items:
                     result[i] = transformed
@@ -1273,11 +1304,26 @@ class SeriesGroupBy:
             # pandas 3.1.1: SeriesGroupBy 不支持 dict 聚合 (nested renamer)
             raise SpecificationError("nested renamer is not supported")
         if isinstance(func, (list, tuple)):
+            # pandas 3.1.1: list 中嵌套 dict → nested renamer 不支持
+            if any(isinstance(f, dict) for f in func):
+                raise SpecificationError("nested renamer is not supported")
             # list: [函数名1, 函数名2] -> 返回 MultiIndex 风格 DataFrame
+            # pandas 3.1.1: 列标签 = 函数名；lambda → <lambda_N>（出现次序）
+            lambda_count = 0
             result: Dict[str, list] = {}
             keys = self._sorted_keys(self._groups.keys())
             for fname in func:
-                result[str(fname)] = self._agg_values(fname, keys, *args, **kwargs)
+                if isinstance(fname, str):
+                    col_name = fname
+                elif callable(fname):
+                    if getattr(fname, "__name__", "") == "<lambda>":
+                        col_name = f"<lambda_{lambda_count}>"
+                        lambda_count += 1
+                    else:
+                        col_name = getattr(fname, "__name__", str(fname))
+                else:
+                    col_name = str(fname)
+                result[col_name] = self._agg_values(fname, keys, *args, **kwargs)
             df = DataFrame(result)
             df._index = list(keys)
             return df

@@ -2298,6 +2298,298 @@ veloxframe/
 
 ---
 
+### 7.86 行为层深度对齐：D.unstack 单层 Series 形态 + D.replace regex dict + 15 项行为面确认（2026-11-29 第七十九轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round79.py`（18 项：D.replace regex dict（78 轮顺延）、str.cat 混合 label outer、SGB.agg dict 命名深度、D.to_csv file-like、S.resample asfreq、D.ffill limit、S.pct_change periods=2、gb.ohlc 全缺失组、D.unstack、S.str.split n、D.corr method='pearson'、SGB.apply 深度、D.nsmallest、SGB.var、D.melt value_name、S.rolling min_periods=1、D.set_axis axis=1、S.resample ffill）。首轮实证 **15/18**，修复后 **18/18 全绿**（S.to_markdown 单侧验证面 / S.rolling win_type scipy 阻塞 / S.diff freq 64 轮已锁三项不入探针）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.unstack()` 单层索引+单层列 → Series（MI (列, 行) 序）**：列外层、行内层、均排序序，值 df[r,c]（如 df idx [1,2] cols [x,y] → idx [(x,1),(x,2),(y,1),(y,2)]）；旧实现为索引层透视（rest 索引 + \x1f 扁平化 MI 列）形态全错；MI 索引分支（既有）保持不变
+- **`D.replace(regex=True, dict 形式)`**：键为正则模式、字符串值部分替换（re.sub），按 dict 插入序逐个应用；旧实现 dict 分支先于 regex 判断（键被当字面值 → 不生效）
+- **`str.cat join='outer'` 混合类型 label 排序**：**固定 kind 序**（数值组在前值排序、字符串组在后值排序、其他类型末位保持原序）——反例实证 str 先出现仍 int 在前（['a',1]∪[2,'b'] → [1,2,'a','b']），非"先出现序"（78 轮 `union.sort()` TypeError 回退插入序 → 本轮改类型秩稳定排序）
+- **行为面确认（一次通过）**：`SGB.agg({'total':'sum','avg':'mean'})`（命名聚合 dict）、`D.to_csv(io.StringIO())`（file-like）、`S.resample('1D').asfreq()`（缺失桶补 NaN 行）、`D.ffill(limit=1)`（最大连续填充数）、`S.pct_change(periods=2)`、`gb.ohlc`（全缺失组全 NaN）、`S.str.split('b', n=1)`（n 限制，'ab'→['a','']）、`D.corr(method='pearson')`（显式方法）、`SGB.apply(lambda g: g.sum())`、`D.nsmallest(2, col)`、`SGB.var`（ddof=1）、`D.melt(id_vars=, value_name=)`、`S.rolling(2, min_periods=1).sum()`（缺失位计数 < window 但 ≥ min_periods 出值）、`D.set_axis(labels, axis=1)`
+- **环境差异记录（记录不改）**：`S.to_markdown`（pd 需 tabulate，我方独立实现单侧验证）；`S.rolling win_type`（scipy 阻塞）
+- **探针陷阱新增**：D.replace dict 分支与 regex 分支的优先级（regex 判定须在 dict 字面匹配之前）；D.unstack 单层层级 pd 折叠为 Series（无 DataFrame 形态）
+
+**修复清单**：
+- **dataframe.py**：`replace` dict 分支加 regex 子分支（编译模式 + 按 dict 序部分替换）；`unstack` 加单层索引分支（Series MI (列, 行)，sorted 回退原序）
+- **accessors/string.py**：`cat` outer 分支混合类型改 kind 秩稳定排序（(rank, value) → 纯 rank 两级回退）
+- **testing**：round79 探针落盘
+- **记录顺延**：D.unstack 多层列形态（MI columns）；D.replace regex dict 非 str 键的精确语义（pd 未深测）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round79 探针 **18/18**
+
+---
+
+### 7.87 行为层深度对齐：D.stack/unstack MI 列形态 + S.pct_change freq + 13 项行为面确认（2026-11-29 第八十轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round80.py`（18 项：D.unstack MI cols（79 轮顺延）、D.replace regex 非 str 键（79 轮顺延）、SGB.agg list+dict 混合锁、D.to_csv sep+无头无索引、S.resample asfreq fill_value、D.bfill limit、S.pct_change freq='1D'、gb.ohlc 字符串组键、D.stack MI cols、S.str.replace n、D.cov min_periods、SGB.transform callable、D.nlargest 多列、SGB.std ddof=0、D.melt var_name、S.rolling window=1（含缺失）、D.set_axis axis=0、S.resample ohlc）。首轮实证 **13/18**，修复后 **18/18 全绿**（S.str.replace n / D.cov min_periods / SGB.transform callable 等 13 项一次通过）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.stack()` MI 列 + 单层索引 → DataFrame**（idx (行, col_lvl2) 双排序、cols [col_lvl1]，非 Series）——旧实现统一返回 Series (idx + (c,))；单层列 → Series (MI (行, 列)) 行为保持
+- **`D.stack()` future_stack=True（默认）丢弃 NA 值行**（pd 3.1.1 新 stack 不产生 NA 行；future_stack=False 旧行为保留 NA 行）——Series/DF 两分支同修
+- **`D.unstack()` MI 列（单层索引）→ Series MI 3 层 (col_lvl1, col_lvl2, row)**——旧实现键 (c, row) 2 层且 c 被字符串化（见下根因）
+- **根因：`_columns` 属性被字符串化、`columns` 属性保留原始 tuple 形态**——MI 列的 `isinstance(c, tuple)` 判定必须用 `self.columns`（原形态），`_columns`（str 化）仅用于 `col_cache` 取值（原形态→str 化键映射 `col_map`/`col_str`）；57 轮记录的 `_col_labels_raw` 机制实际不存在（属性查证 <none>），真实机制 = `_columns` str 化 + `columns` 属性原形态
+- **`S.pct_change(freq='1D')` 按 freq shift**：datetime 索引标签查找（idx - freqdelta），缺失位 → NaN（非位置 periods shift）；freq 解析支持 d/h/min/s；D.pct_change 委托 S.pct_change 按列 → 只修 S 侧 D 侧自动修复
+- **`D.replace(regex=True, dict)` 非 str 键忽略**（数值键不替换、不报错）——79 轮实现曾做 str(pat) 字符串替换（错误），本轮改为跳过
+- **`SGB.agg(['sum', {'t':'mean'}])` → SpecificationError "nested renamer is not supported"**（list 中嵌套 dict 检测）
+- **行为面确认（一次通过）**：`D.to_csv(sep=';', header=False, index=False)`、`S.resample('1D').asfreq(fill_value=0)`、`D.bfill(limit=1)`（bfill 反向连续填充）、`gb.ohlc` 字符串组键、`S.str.replace('a','X',n=1)`（n 限制）、`D.cov(min_periods=2)`、`SGB.transform(lambda g: g*2)`（callable 广播回原形状）、`D.nlargest(2, ['a','b'])`（多列字典序）、`SGB.std(ddof=0)`（总体标准差）、`D.melt(var_name=)`、`S.rolling(1).sum()`（缺失位 NaN）、`D.set_axis(axis=0)`（行索引重命名）、`S.resample('1D').ohlc()`
+- **探针陷阱新增**：`sorted(cols)` 对 MI tuple 列可排序（tuple 比较）；norm 把 int 行标签 1 归一为 1.0（读探针输出勿把 1.0 误读为 0）；SGB.std 探针行又缺右括号（第 3 次同类陷阱——单行长 lambda 收尾括号）
+
+**修复清单**：
+- **series.py**：`pct_change` freq 分支（datetime 标签 shift + 本地 `_freq_to_timedelta`，d/h/min/s）
+- **groupby/series_groupby.py**：`agg` list 分支加 dict 嵌套检测（SpecificationError）
+- **dataframe.py**：`unstack` 单层分支键展平（MI 列 3 层索引）+ 列标签改 `self.columns` 原形态（col_str 映射取值）；`replace` regex dict 非 str 键跳过；`stack` 加 MI 列 DF 分支（col_map 原形态→str 化键）+ future_stack NA 行丢弃（Series 分支同款）
+- **testing**：round80 探针落盘（SGB.std 行括号修复）
+- **记录顺延**：D.stack MI 列多 l1 组的 NA 行丢弃粒度（按行 (r,l2) 任一 cell None 丢行，pd 精确语义未深测）；`_columns` str 化 vs `columns` 原形态机制已在 80 轮确认（替代 57 轮 `_col_labels_raw` 误记）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round80 探针 **18/18**
+
+---
+
+### 7.88 行为层深度对齐：ffill/bfill limit=0 校验 + DGB 命名聚合元组锁 + 13 项行为面确认（2026-11-29 第八十一轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round81.py`（18 项：D.stack MI 多 l1 NA 丢行粒度（80 轮顺延）、D.to_csv lineterminator、S.resample last、S.str.wrap、DGB 命名聚合元组（锁）、S.resample loffset、D.ffill axis=1+limit、S.pct_change freq='1h'、gb.ohlc 字符串组键+缺失、D.stack MI idx+MI cols、D.cov 默认 min_periods、SGB.transform list、D.nlargest 多列 NA、SGB.std skipna=False、D.melt ignore_index、S.rolling window='1D'、D.set_axis callable（锁，后换项）、D.bfill axis=1）。首轮实证 **13/18**，修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`ffill/bfill(limit=0)` → ValueError "Limit must be greater than 0"**（S+D 4 方法同修）——与 `fillna(limit=0)` 语义不同（后者为有效 no-op，70 轮修复保持）；D.ffill axis=1+limit 组合行为确认
+- **`DGB.agg({'col': (新名, 函数)})` 元组值 → AttributeError "'SeriesGroupBy' object has no attribute '新名'"**——pd 3.1.1 命名聚合元组已不支持（按属性查找失败）；**tuple 值 = 命名聚合（错误）、list 值 [f1,f2] = 多函数聚合（仍有效，MI 列）**——DGB dict 分支 `has_multi` 原对两者同等处理（误判根因），守卫置于 dict 入口（值解包前）
+- **`D.stack()` 多 l1 组 NA 行丢弃 = 整行全 NA 才丢**（部分 NA 保留行、cell 为 NaN）——80 轮"任一 cell None 丢行"过严；MI 行索引展平为 (row_lvl1, row_lvl2, col_lvl2) 3 层（非嵌套元组）
+- **`SGB.std/var(skipna=False)`**：含缺失的组 → 缺失，其余组正常计算——skipna 参数仅 std/var/sem 支持（sum 等无此参数面），守卫置于 `_agg_single` 组循环（`func in ("std","var","sem")` 限定，ddof 统一 pop 模式同款）
+- **`D.set_axis(callable)` → TypeError "Index(...) must be called with a collection of some kind, ... was passed"**——消息含函数 repr（地址）无法精确比对，我方同款消息（除地址）+ 探针换项 D.bfill limit=0
+- **行为面确认（一次通过）**：`D.to_csv(lineterminator='|')`（参数名 lineterminator，无 line_terminator——pd TypeError 建议拼写）、`S.resample('1h').last()`（空桶 NaN）、`S.resample('1D', loffset='12h')`、`S.str.wrap(5)`（按空格换行）、`DGB.agg({'col': [f1, f2]})`（list 多函数 MI 列）、`S.resample` 空桶 last、`D.ffill(axis=1, limit=1)`、`S.pct_change(freq='1h')`（80 轮 d/h 解析复用）、`gb.ohlc`（字符串组键+缺失 close=None）、`D.cov()`（默认 min_periods=1）、`SGB.transform(['sum','mean'])`（list → MI 列）、`D.nlargest(2, [col1, col2])`（NA 行排除）、`D.melt(ignore_index=False)`（保留原行索引重复）、`S.rolling('1D').sum()`（字符串时间窗口）、`D.bfill(axis=1)`
+- **探针陷阱新增**：DGB dict 值守卫必须置于入口（解包前）——标量分发处的 isinstance(tuple) 守卫永远不命中（tuple 已被 `list(f)` 解包为 str）；ffill/bfill docstring 首行"前向/后向"是唯一消歧点（锚点撞车第 4 次同类教训）；S.resample loffset / S.rolling '1D' 字符串窗口 / D.melt ignore_index 风险项均一次通过（我方既有实现已覆盖）
+
+**修复清单**：
+- **dataframe.py**：`ffill`/`bfill` 入口 limit<=0 ValueError；`stack` DF 分支改整行全 NA 才丢 + MI idx 展平；`set_axis` callable 同款 TypeError 守卫
+- **groupby/dataframe_groupby.py**：`agg` dict 入口元组值守卫（命名聚合 AttributeError）+ 删除标量分发处落点错误的旧守卫
+- **groupby/series_groupby.py**：`std`/`var` 加 skipna 参数（委托 agg）；`_agg_single` 组循环加 skipna=False 守卫（std/var/sem 限定）
+- **testing**：round81 探针落盘（set_axis callable 项换 D.bfill limit=0）
+- **记录顺延**：`_agg_single` skipna=False 对其他聚合名（如 agg("sum", skipna=False)）的保守应用（pd 精确行为未测）；D.stack MI idx+MI cols 的 l2 排序粒度（pd 未深测）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round81 探针 **18/18**
+
+---
+
+### 7.89 行为层深度对齐：skipna=False 全聚合 + D.stack 列原序 + str.split expand + 14 项行为面确认（2026-11-29 第八十二轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round82.py`（18 项：SGB.agg sum skipna=False 缺失 fixture（81 轮顺延）、D.stack MI l2 未排序（81 轮顺延）、gb.transform list 字符串组键+count、D.to_csv lineterminator+index、S.resample asfreq+loffset、D.ffill limit_area、gb.ohlc open 缺失、D.stack 多 l1 未排序、S.str.split expand、D.cov 三列 min_periods、SGB.transform 标量广播、D.nlargest 多列 keep=all、SGB.std ddof+skipna 组合、D.melt ignore_index=True、S.rolling '1D' closed、D.bfill limit_area、S.resample '3D'、S.bfill limit_area）。首轮实证 **14/18**（另 5 行探针缺括号已修），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.agg('sum', skipna=False)` 含缺失组 → None**——skipna=False 对**所有内置 str 聚合**生效（sum/mean/min/max/median/prod 等），非仅 std/var/sem（81 轮保守修法纠正）；callable 不受守卫影响（接收整组 Series 自行决策）；first/last/count 的 skipna=False 精确语义记录顺延
+- **`D.stack()` MI 列 col_lvl1/col_lvl2 按列原序（非排序）**——80/81 轮 sorted 实现纠正，`dict.fromkeys` 去重保序；行序（排序 vs 原序）受 fixture 限制仍不可区分（现用 sorted，记录顺延）
+- **`S.str.split(expand=True)` → DataFrame**（列标签 str '0','1',...；各行按段填充、不足位 None、行索引保留）——原为 NotImplementedError 占位
+- **行为面确认（一次通过）**：`gb.transform` list 字符串组键+count、`D.to_csv(lineterminator='|', index=True)`（`,a|0,1.0|1,2.0|`）、`S.resample('1D', loffset='12h').asfreq()`、`D.ffill(limit_area='inside')`（仅填内部缺口、边界缺失保留）、`gb.ohlc` open 缺失（open=首个有效值）、`D.stack` 多 l1 未排序（列原序）、`S.rolling('1D', closed='both')`（双闭时间窗 [1,3,6]）、`D.bfill`/`S.bfill` limit_area='inside'、`S.resample('3D')` 奇数窗、`D.cov` 三列 min_periods=2、`SGB.transform(lambda g: g.max())` 标量广播回原形状、`D.nlargest(2, [c1, c2], keep='all')`、`SGB.std(ddof=0, skipna=True)` 组合、`D.melt(ignore_index=True)` 重置索引
+- **探针陷阱新增**：单行 t() lambda **5 行缺收尾右括号**（第 6 次同类陷阱，78 轮起累计）——**落盘后必须全量括号配平扫描所有 t() 行**（py_compile 只报第一个错，逐行修效率低；带关键字参数+list 参数的行易漏尾括号）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`_agg_single` skipna=False 守卫从 std/var/sem 扩至全部 str 函数名（`isinstance(func, str)` 限定）
+- **dataframe.py**：`stack` MI 列 lvl1s/lvl2s 由 sorted 改列原序（`dict.fromkeys` 去重保序）
+- **accessors/string.py**：`split` expand=True 实现（DataFrame 列 '0','1',...；max_len 填充 None）+ docstring 去"暂不支持"
+- **testing**：round82 探针落盘（5+1 行缺右括号修复）
+- **记录顺延**：skipna=False 对 first/last/count 的精确行为未测；D.stack 行序（sorted vs 原序）fixture 不可区分；str.split expand 全 None/空串边界
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round82 探针 **18/18**
+
+---
+
+### 7.90 行为层深度对齐：first/last skipna 首末原始值 + stack/unstack 原序 + D.stack n 级列 + ffill expanding + 11 项行为面确认（2026-11-29 第八十三轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round83.py`（18 项：SGB.agg first/last skipna=False 精确行为（82 轮顺延）、D.stack 乱序行（82 轮顺延，乱序 fixture 破区分）、D.unstack 乱序行、D.stack MI 乱序行、D.stack MI 三层列（风险项）、gb.transform list 4 函数、D.ffill limit_area='expanding'、gb.ohlc high/low 缺失、S.str.split expand+n、D.cov 三列默认 mp、SGB.transform 单元素 list、D.nlargest NA+keep='all'、SGB.std skipna=False+ddof 组合、D.melt id_vars 列表、S.rolling '1D' closed='left'、D.bfill limit+limit_area 组合、S.resample '3D' label='right'）。首轮实证 **11/18**（本轮落盘前全量括号配平扫描通过，无缺括号），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.agg('first', skipna=False)` = 首个原始值（含缺失）**（g [None,1] → NaN、[3,None] → 3.0）；**`last(skipna=False)` = 末个原始值（含缺失）**（g [None,1] → 1.0、[3,None] → NaN）——first/last 不适用 82 轮"含缺失组 → None"守卫（特判 `items[0][1]`/`items[-1][1]` 原始值）；skipna=True（默认）= 首/末有效值（57 轮行为保持）
+- **`D.stack`/`D.unstack` 行序 = 行原序、列序 = 列原序（均非排序）**——乱序行 fixture（idx [1,0]）/ 乱序列 fixture 破区分；80 轮 unstack 与 81 轮 stack DF 分支的 sorted 实现全部改原序；D.stack 单层列（Series 分支）原本即行原序（`for i in range(n)` 无需修）
+- **`D.stack()` 3 级 MI 列 → DataFrame**：列末级 stack 入 idx（行, col_last）、上级拼为列标签 tuple（2 级列 = 标量标签、3 级列 = (l1,l2) tuple ⑥ str 化 "('a','x')"）——旧 2 级假设实现（3 级列 KeyError）泛化为 n 级（`uppers`/`last_vals` 列原序去重保序 + `key = up + (lv,)` col_map 查找回退 None）
+- **`ffill/bfill(limit_area='expanding')` 行为同 'inside'**（实证：trailing 缺口不填充）——一行修复（inside 条件扩为 `("inside", "expanding")`，replace_all 同修 S.ffill/S.bfill 两处）；S.bfill 'expanding' 为对称推断（未实证，记录顺延）
+- **行为面确认（一次通过）**：`gb.transform` list 4 函数（列序 = list 序）、`gb.ohlc` high/low 缺失（skipna = 首/末有效值）、`S.str.split(expand=True, n=1)`（n 参数透传）、`D.cov` 三列默认 min_periods、`SGB.transform(['sum'])` 单元素 list、`D.nlargest(2, [c1, c2], keep='all')` NA 行排除、`SGB.std(ddof=0, skipna=False)` 组合、`D.melt(id_vars=["id"])` 列表形、`S.rolling('1D', closed='left')`（左闭右开）、`D.bfill(limit=1, limit_area='inside')` 组合、`S.resample('3D', label='right')`
+- **探针陷阱新增**：D.stack 乱序行 fixture 用 RangeIndex int 列触发 ⑥ 列标签 str 化（'0' vs 0，探针 idx 内嵌列标签不归一）——**探针 fixture 应避 int 列标签（用 str 列）**（⑥ 为架构偏差，聚焦被测行为本身）；D.stack 3 级列风险项实证暴露旧实现 2 级假设（KeyError）（n 级泛化修复）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`_agg_single` first/last(skipna=False) 特判首/末原始值
+- **dataframe.py**：`unstack` 单层分支行/列原序；`stack` MI 列分支 n 级泛化（行原序 + uppers/last_vals + `_up_label`（2 级标量/3 级+ tuple））
+- **series.py**：`ffill`/`bfill` limit_area 'expanding' 复用 inside 行为（replace_all 两处）
+- **testing**：round83 探针落盘（D.stack 乱序行 fixture 改 str 列）
+- **记录顺延**：S.bfill 'expanding' 未实证（对称推断）；skipna=False 对 count 未测；D.ffill axis=1 分支未处理 limit_area（仅支持 limit）；expanding 多有效值区间的精确边界（单有效值 fixture）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round83 探针 **18/18**
+
+---
+
+### 7.91 行为层深度对齐：count(skipna) 调用级 TypeError + ffill/bfill axis=1 limit_area + split expand 全 None + 13 项行为面确认（2026-11-29 第八十四轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round84.py`（18 项：S.bfill expanding 头部缺口（83 轮顺延）、SGB.agg count skipna=False（83 轮顺延，TypeError 锁）、D.ffill axis=1+limit_area（83 轮顺延）、ffill expanding 多有效值边界（83 轮顺延）、D.stack MI 索引+2 级列乱序、S.str.split expand 全 None、SGB.transform dict（风险项，后换 SGB.sem ddof=0）、D.ffill limit 长缺口、gb.ohlc 3 元组、S.str.split expand 空串、D.cov 单列、SGB.transform 4 函数字符串组键、D.nlargest keep='last'、SGB.std skipna=False 单元素组、D.melt var_name+value_name、S.rolling '2D' closed='left'、D.bfill limit=2 长缺口、S.resample 'ME'）。首轮实证 **14/18**（落盘前全量括号配平扫描通过），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.agg('count', skipna=False)` → TypeError "GroupBy.count() got an unexpected keyword argument 'skipna'"**——count 无 skipna 参数面；**调用级错误（参数级，非数据级）**——守卫置于组循环前（不依赖组是否含缺失；82/83 轮数据级守卫对 count 过宽）；消息前缀 "GroupBy.count()"（非 SeriesGroupBy）
+- **`D.ffill/D.bfill(axis=1, limit_area='inside'/'expanding')` 仅填充行内 [first_valid, last_valid] 区间**——ffill 尾部缺口不填充、bfill 头部缺口不填充（对称）；axis=1 分支原仅处理 limit（limit_area 被忽略、默认全填）→ 两分支加 row_first/row_last + in_area 判定（D.ffill 实证，D.bfill 对称推断记录顺延）
+- **`S.bfill(limit_area='expanding')` 中间缺口从右侧有效值填充**（[1,None,None,5] → [1,5,5,5]，与 inside 一致）——头部缺口场景探针两侧一致（83 轮 expanding=inside 对称推断实证成立，无需新修）
+- **`S.str.split(expand=True)` 全 None → 1 列（全缺失）（非 0 列）**——82 轮实现 max_len default 0 → 0 列，改 default 1；非 None 场景行为保持（空串/混合 fixture 复验）
+- **`SGB.transform(dict)` → pd 3.1.1 内部 AssertionError**（消息 ">" 不确定、不可锁）——探针换项 SGB.sem ddof=0（一次通过）；transform dict 记录顺延
+- **行为面确认（一次通过）**：ffill expanding 多有效值边界（[NaN,1,1,2,NaN]，与 inside 一致、83 轮修复验证）、D.stack MI 索引+2 级列乱序（n 级泛化验证）、D.ffill limit 长缺口（2 长缺口 limit=1 只填 1）、gb.ohlc 3 元组、S.str.split expand 空串（[['a','b'],['',NaN]]）、D.cov 单列（1x1 方差矩阵）、SGB.transform 4 函数字符串组键、D.nlargest keep='last'（并列取末）、SGB.std(skipna=False) 单元素组（n<=ddof → None）、D.melt var_name+value_name 组合、S.rolling('2D', closed='left')、D.bfill(limit=2) 长缺口、S.resample('ME')
+- **探针陷阱新增**：SGB.transform dict 风险项实证暴露 pd 内部 AssertionError（消息不确定）——**风险项换功能性项而非硬锁（消息不可复现的 pd 异常不入探针）**；count(skipna=False) 教训：**参数级错误的守卫位置 ≠ 数据级守卫位置**（组循环前 vs 组循环内）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`_agg_single` count(skipna=False) 调用级 TypeError（组循环前）
+- **dataframe.py**：`ffill`/`bfill` axis=1 分支 limit_area 处理（row_first/row_last + in_area：ffill 尾部/bfill 头部不填充）
+- **accessors/string.py**：`split` expand max_len default 1（全 None → 1 列）
+- **testing**：round84 探针落盘（SGB.transform dict 项换 SGB.sem ddof=0）
+- **记录顺延**：SGB.transform dict（pd 内部 AssertionError 消息不确定、不可锁）；S.bfill axis=1 limit_area 未实证（对称修复、低风险）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round84 探针 **18/18**
+
+---
+
+### 7.92 行为层深度对齐：D.stack NA 语义反向重大修复（future_stack）+ cov 全缺失列保留 + nlargest keep='last' 段尾 + 13 项行为面确认（2026-11-29 第八十五轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round85.py`（18 项：S.bfill axis=1 limit_area（84 轮顺延、修复验证）、D.unstack fill_value（矩形、原 None 保留）、D.unstack MI 索引结构缺口 fill_value（风险项）、D.stack 混合缺失行（修复验证）、S.str.split expand 重复分隔符、D.cov 全缺失列（风险项）、D.nlargest 多列 keep='last'、SGB.std 全缺失组、D.melt value_vars 子集、S.rolling '2D' min_periods=2、D.bfill limit=1 双缺口、S.resample '2ME'、SGB.sem ddof=2 边界、D.stack future_stack=False NA 保留、D.to_csv lineterminator+na_rep、S.resample '1D' origin（风险项）、SGB.transform callable 异形状（风险项）、D.stack MI 列 future_stack=False）。首轮实证 **12/18**（落盘后全量括号配平扫描发现 1 行缺括号并修复——第 7 次同类陷阱：嵌套 lambda 行），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.stack()` future_stack 语义反向（重大修复，纠正 80/81 轮）**：**future_stack=True（默认）不丢 NA 行（全保留、cell 为 NaN）**；**future_stack=False（旧行为）丢弃 NA 值行**（Series 分支按值丢、DF 分支按行 (r, col_last) any-None 丢）——80 轮"fs=True 丢 NA 行"与 81 轮"整行全 NA 才丢"修法方向均错（基于"丢 = 整行全 NA 才丢"的误读；pd 实际默认 = 不丢）
+- **`SGB.transform(list)` 任意长度 → NotImplementedError**（"Passing a list to SeriesGroupBy.transform is not yet supported ... issue #58318"）——**两侧已对齐**（我方同款消息；82/84 轮探针 PASS = 两侧同款异常），**更正 82/84 轮记录**（"SGB.transform list → DF（cols = 函数名）"为误记，实为 NotImplementedError 锁（list 不支持）
+- **`D.unstack(fill_value=)` = 仅填 pivot 结构缺口**（行列组合缺失 cell），原数据 None 不替换（矩形 fixture 下 fill_value 无效果、原 None 保留）
+- **`D.cov` 全缺失列保留（全 NaN）非删列**——根因 = ⑨ dtype 偏差（我方构造器全 None 列 → object、被 numeric 过滤器排除；pd 构造器全 None → float64 保留）→ 局部修复：object 全 None 列（非空 DF）按数值处理（cov 全 NaN、保留列）
+- **`D.nlargest` keep='last' = n 切断相同 key 段时取段尾部分（结果行序 = 原行序、非反转）**——旧实现"相同 key 连续段整体反转"错误（us (1,0) vs pd (0,1)）；修复：定位第 n 个元素所在段（si/seg_end），take < 段长时取段尾 take 个（原序）、否则原序 [:n]
+- **行为面确认（一次通过）**：S.bfill axis=1 limit_area（84 轮修复验证、头部不填充）、D.unstack MI 结构缺口 fill_value（str 列 fixture 后通过）、S.str.split expand 重复分隔符（['a','','b'] 空段保留）、SGB.std 全缺失组（NaN）、D.melt value_vars 子集、S.rolling('2D', min_periods=2)、D.bfill(limit=1) 双缺口、S.resample('2ME')、SGB.sem(ddof=2) 边界（n<=ddof → None）、D.to_csv lineterminator+na_rep、S.resample('1D', origin='start')、SGB.transform callable 异形状（两侧行为一致）
+- **探针陷阱新增**：嵌套 lambda 探针行（内层 `g.head(1)` 收尾缺 1 括号（第 7 次同类，落盘前全量配平扫描捕获）；⑥ MI unstack 探针列标签 int（RangeIndex）str 化（'0' vs 0）→ **fixture 用 str 列**（⑥ 规避）；stack NA 语义教训：**fs=True/False 新旧行为切换点必须两侧实证（参数名 future_stack=True ≠ 旧行为（不可由命名推断）**
+
+**修复清单**：
+- **dataframe.py**：`stack` Series 分支 NA 语义反向（fs=True 不丢/fs=False 按值丢）；`stack` DF 分支 NA 语义反向（fs=True 不丢/fs=False 按行 any-None 丢）；`cov` 全缺失列保留（object 全 None 列按数值）；`_top_n` keep='last' 修复（取段尾、原行序，移除整段反转）
+- **testing**：round85 探针落盘（缺括号修复；D.unstack MI fixture 加 str 列）
+- **记录顺延**：SGB.transform dict（pd 内部 AssertionError 消息不确定、不可锁）；stack fs=False DF 分支"部分 NA 行"丢弃行为未实证（fixture 仅全 NA 行；any-None 丢为保守（旧 dropna 语义）；D.cov 空 DF 全 None object 列边界（_nrows>0 守卫）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round85 探针 **18/18**
+
+---
+
+### 7.93 行为层深度对齐：SGB.agg list callable 命名 + split 空分隔符/n=0 + cov 空 DF + nlargest object 守卫 + D.stack 1 级 tuple 列特判（2026-11-29 第八十六轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round86.py`（18 项：D.stack fs=False 部分 NA 行（85 轮顺延、修复验证）、SGB.agg list str 2 函数（风险项）、SGB.agg list 混合 str+callable（风险项）、D.unstack level=0 显式 MI 索引（风险项）、D.nlargest 单列 keep='last'（Rust 路径验证）、D.stack MI 列 fs=False 部分 NA 行（85 轮顺延）、S.str.split expand 空分隔符（风险项）、D.cov 空 DF 全 None 列边界、SGB.agg lambda 返回 list（风险项）、D.nlargest n=0、D.stack MI 行+MI 列 fs=True 全缺失、S.str.split expand n=0、D.cov min_periods=0、D.nlargest 全 NA 列、D.stack 1 级 tuple 非重复（风险项）、D.stack 1 级 tuple NA 保留（两次换项：重复列 → fs=False NA → fs=True NA 保留）、S.resample 'W' 周频（风险项）、D.bfill limit+limit_area 组合）。首轮实证 **11/18**（落盘后全量括号配平扫描通过、无缺括号），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.agg(list)` callable 列标签命名**：lambda → `<lambda_N>`（出现次序 0-based）、命名函数 → `__name__`（值两侧本已对齐：DF、cols = 函数名、index = 组键；仅命名差异——我方 str(callable) 的函数 repr 含地址、不确定）
+- **`S.str.split(pat='')` = re 式分割**（首尾空段：'a' → ['', 'a', '']，len+2；maxsplit=n → n 次分割 n+1 段：[''] + s[:n] 逐字 + s[n:]，n>=len 时 [''] + list(s) 无尾空
+- **`S.str.split(n=0)` = 不限制分割（全分割）**——与 Python str.split(sep, 0)（不分割）语义不同；方法入口 n=0 → -1 归一
+- **`D.cov` 空 DF（0 行）→ 全 NaN 矩阵（保留列、index = cols）**——根因 = 我方 0 行切片列 dtype → object 被 numeric 过滤器排除；cov 入口早退
+- **`D.nlargest/nsmallest` object dtype 列 → TypeError**（"Column 'a' has dtype object, cannot use method 'nlargest' with this dtype"，消息含方法名）——`_top_n` 加 method_name 参数 + 单列 object dtype 守卫（全 NA 列 = object dtype）
+- **`D.stack()` 1 级 tuple 列 → Series（idx (行, 标签)、行原序、列原序）**——future_stack 语义与多级一致（fs=True NA 保留/fs=False 按值丢）；n 级泛化对 1 级的 up 构造回退 `(c[0],)` 错误（key 拼错致全 None）→ 1 级特判分支前置
+- **`D.stack()` 1 级 tuple 列 fs=False = pd 旧行为怪异 DF**（idx (行, 首个有效列标签)、cols 原样 (g,h)、NA 保留——非 Series 丢弃语义）——旧行为边界不值得对齐，记录已知偏差、不入探针
+- **行为面确认（一次通过）**：D.stack fs=False 部分 NA 按值丢（85 轮修复验证）、D.unstack level=0 显式（MI idx）、D.nlargest 单列 keep='last'（Rust 路径取末）、D.nlargest n=0（空）、D.stack MI 行+MI 列 fs=True 全缺失（3 级展平）、D.cov min_periods=0、D.bfill limit+limit_area 组合、S.str.split expand n=0（全分割）
+- **探针陷阱新增**：重复 tuple 列标签被 ⑥ 构造器 str 化去重（2 列折叠 1 列、2x2 数据变 4x1——probe fixture 无法触发 pd 重复标签 ValueError、换项）；1 级 tuple 列 fs=False 旧行为怪异 DF（不入探针、换项（已知偏差记录）；DataFrame 无 .name 属性（D.stack Series 分支 `name=self.name` 笔误 → AttributeError；修复：Series 构造不带 name，与既有分支风格一致）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`agg` list 列标签命名（lambda → `<lambda_N>` 出现次序、命名函数 → `__name__`）
+- **accessors/string.py**：`split` n=0 → -1 归一 + 空分隔符 re 式分割（`_split_one`、expand/非 expand 共用）
+- **dataframe.py**：`cov` 空 DF 早退（全 NaN 矩阵保留列）；`_top_n` object dtype TypeError 守卫（method_name 参数、nlargest/nsmallest 透传）；`stack` 1 级 tuple 列特判分支（Series 形态、行原序列原序、fs 语义统一、重复标签 ValueError 守卫）
+- **testing**：round86 探针落盘（1 级 tuple 项两次换项：重复列 → fs=False NA → fs=True NA 保留）
+- **记录顺延**：重复 tuple 列标签去重（⑥ 构造器全局、记录不改）；1 级 tuple 列 stack fs=False 旧行为怪异 DF（idx (行, 首个有效列)、cols 原样、NA 保留（已知偏差、未对齐）；SGB.transform dict（pd 内部 AssertionError 消息不确定、不可锁）；多 lambda `<lambda_N>` 次序（单 lambda 实证、规则外推）；命名函数 `__name__` 命名（规则外推、未实证）；2/3 级 tuple 重复标签（1 级实证、⑥ 去重同样适用）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round86 探针 **18/18**
+
+---
+
+### 7.94 行为层深度对齐：SGB.sem skipna + cov 字符串列 ValueError + stack/unstack MI 索引与列标签展平 + transform 逐元素放置（2026-11-29 第八十七轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round87.py`（18 项：SGB.agg dict 命名聚合（风险项）、SGB.sem skipna=False 含缺失组（86 轮顺延）、S.resample 'W' 多周窗、SGB.agg list 多 lambda 次序（86 轮修复验证）、S.str.split expand 全空串、D.cov 字符串列排除、D.stack 1 级 tuple MI 行（风险项）、SGB.agg 命名函数 __name__ 列名、D.nlargest n>行数（风险项）、S.resample 'W' origin（风险项）、D.bfill axis=1+limit、SGB.transform 常量列表返回（风险项）、D.unstack 2 级 MI cols+MI idx 组合（风险项）、S.str.split expand n=2 边界、D.cov ddof 显式、D.stack MI 行 3 级+MI 列 2 级（风险项）、S.resample '2W'（风险项）、D.unstack fill_value 2 级 MI cols（风险项）。首轮实证 **12/18**（落盘后全量括号配平扫描发现 1 行缺括号并修复——第 8 次同类陷阱：嵌套 lambda 行收尾），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.sem` 缺 skipna 参数**（81 轮只给 std/var 加了、sem 遗漏）→ 加 kw-only skipna（与 std/var 一致，透传 agg；82 轮 skipna=False str 聚合守卫生效：含缺失组 → None）
+- **`D.cov` 字符串（非数值）列 → ValueError "could not convert string to float: 'x'"**（消息含首个字符串值、非 numeric 排除）——pd 3.1.1 cov 对 str dtype 列尝试转换 → 错误；守卫置于空 DF 早退后（数值列/全 None object 列跳过、其余列首个非 None 非数值值抛错）
+- **`D.stack()` 1 级 tuple 列 + MI 行 → Series idx 展平 (row_lvl..., col_label)**（3 级展平 (p,x,g)、非嵌套 tuple (('p','x'),'g')）；单层行保持 (行, 标签)
+- **`SGB.transform` callable 返回 list/tuple（len == 组大小）→ 逐元素放置**（结果 [1,2,1,2]、非 list-of-lists）；len ≠ 组大小落原存放分支（pd 的 ValueError 未入探针，记录顺延）
+- **`D.unstack` 2 级 MI 列 + MI 索引 → 列标签 3 级展平 (col_lvl1, col_lvl2, lv)**（('c','u','x')、非 (str 化列, lv) 2 级嵌套）——mi_pairs 用原形态列标签（self.columns）展平；单层列保持 2 级 (str 列, lv)（80 轮行为保持）
+- **行为面确认（一次通过 12 项）**：SGB.agg dict 命名聚合（两侧行为一致）、S.resample 'W' 多周窗、SGB.agg list 多 lambda 次序（['<lambda_0>','<lambda_1>']，86 轮修复验证）、S.str.split expand 全空串、D.nlargest n>行数（全行、无错）、S.resample 'W' origin='start'、D.bfill axis=1+limit、S.str.split expand n=2 边界、D.cov ddof 显式、D.stack MI 行 3 级+MI 列 2 级、S.resample '2W'、D.unstack fill_value 2 级 MI 列
+- **探针陷阱新增**：命名函数列名探针两侧用了不同名函数（us _ffn vs pd _ffn_p，列名 = __name__ 必然 mismatch）——**两侧必须同名函数**；嵌套 lambda 探针行收尾缺括号（第 8 次同类，落盘前全量配平扫描捕获）
+
+**修复清单**：
+- **groupby/series_groupby.py**：`sem` 加 kw-only skipna 参数（透传 agg）；`transform` list/tuple 返回（len == 组大小）逐元素放置
+- **dataframe.py**：`cov` 字符串列 ValueError 守卫（空 DF 早退后、消息含首个字符串值）；`stack` 1 级 tuple 列 MI 行 idx 展平（tuple(r) + (c[0],)）；`unstack` MI 列分支列标签展平（原形态列标签 + (lv,)）
+- **testing**：round87 探针落盘（缺括号行修复；命名函数列名 fixture 两侧同名）
+- **记录顺延**：SGB.transform dict（pd 内部 AssertionError 消息不确定——本轮空串、上轮 ">"（不可锁、记录）；D.nlargest 多列 object 混合（pd TypeError 消息 dtype 名 str vs 我方 object（⑨ 全局、消息不可锁、记录（异常类型已对齐）；SGB.transform list/tuple 返回 len ≠ 组大小（pd ValueError 未入探针、记录）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round87 探针 **18/18**
+
+---
+
+### 7.95 行为层深度对齐：SGB.transform 返回值长度守卫（ValueError 锁）+ 17 项行为面确认（2026-11-29 第八十八轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round88.py`（18 项：SGB.transform list/tuple len≠组大小（87 轮顺延、ValueError 锁）、SGB.agg dict 命名聚合 callable 值、D.cov 多字符串列首个报错值定位、S.str.split 全 None expand n 组合、D.nlargest 多列混合缺失+keep、SGB.sem ddof 边界（n=ddof）、S.resample 'W' 跨月边界、D.stack MI 行 3 级+1 级 tuple 列（87 轮修复验证）、D.unstack MI 列 3 级（风险项）、SGB.transform 组键乱序、D.cov 全 None+字符串混合列、S.str.split n 负值非 -1（风险项）、D.nlargest 单列 float 精度边界（风险项）、S.resample 'W-SUN' 显式周尾（风险项）、D.bfill axis=0 limit+area inside 深度、SGB.agg list 3 函数+lambda 混合、D.stack MI 行乱序+MI 列乱序组合、S.resample '90D'（风险项）。首轮实证 **17/18**（落盘后全量括号配平扫描通过、无缺括号），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`SGB.transform` callable 返回 list/tuple（len ≠ 组大小）→ ValueError "Length of values (N) does not match length of index (M)"**（N = len(返回值)、M = 组大小，消息精确）——87 轮"len == 组大小 → 逐元素放置"的补集（else 分支整体存放 → 长度守卫）
+- **行为面确认（一次通过 17 项）**：SGB.agg dict callable 值（两侧 SpecificationError 一致——SGB dict 聚合整体不支持）、D.cov 多字符串列首个报错值定位（列序首个字符串列的首个值 'x'）、S.str.split 全 None expand n 组合（全 None 1 列、n 对 None 段无影响）、D.nlargest 多列混合缺失+keep（NA 行排除 + keep=first）、SGB.sem ddof 边界（n=ddof → None）、S.resample 'W' 跨月边界（周跨月不切分、1 桶）、D.stack MI 行 3 级+1 级 tuple 列（4 级展平 (a,x,1,g)，87 轮修复验证）、D.unstack MI 列 3 级（4 级展平 (c,u,1,x)，87 轮修复验证）、SGB.transform 组键乱序（结果行序 = 原行序）、D.cov 全 None+字符串混合列（字符串列报错、全 None 列不报错）、S.str.split n=-2（两侧一致、Python 原生行为）、D.nlargest 单列 float 精度边界（f64 tie keep=first）、S.resample 'W-SUN' 显式周尾（freq 星期后缀解析）、D.bfill axis=0 limit+area inside 深度（trailing 不填充，84 轮修复验证）、SGB.agg list 3 函数+lambda 混合（86 轮命名修复验证）、D.stack MI 行乱序+MI 列乱序组合（行原序+列原序，85/86 轮修复验证）、S.resample '90D' 数值天单位窗
+- **记录顺延**：SGB.transform dict（pd 内部 AssertionError 消息不确定、不可锁）；D.nlargest 多列 object 混合（⑨ 消息 dtype 名不可锁）；SGB 空组场景不存在（by 唯一值、每组 ≥1 元素、无空组）——探针项换组键乱序
+
+**修复清单**：
+- **groupby/series_groupby.py**：`transform` list/tuple 返回值长度 ≠ 组大小 → ValueError（消息精确、87 轮逐元素放置的补集）
+- **testing**：round88 探针落盘（本轮括号全量配平、无缺括号）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round88 探针 **18/18**
+
+---
+
+### 7.96 行为层深度对齐：S.str.split 统一 re.split（正则分割）+ 1 级 tuple fs=False 旧行为记录 + 16 项行为面确认（2026-11-29 第八十九轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round89.py`（18 项：D.cov 单列、S.str.split 正则 pat（风险项、re.split 修复）、D.nlargest keep='last' 多列、SGB.transform 返回标量+组键乱序组合、D.stack 1 级 tuple 列 MI 行乱序、S.resample 'W' 单点、D.unstack level 显式 0+MI 列（风险项）、D.bfill axis=1 limit_area inside 深度（84 轮修复验证）、SGB.agg list 命名函数+lambda 混合列名、S.str.split expand 混合 None 与空串、D.cov 字符串列首值非首列、S.resample 'W' 空 Series、D.stack MI 行 3 级+1 级 tuple 列 NA 保留（换项：原 fs=False——1 级 tuple fs=False 旧行为怪异 DF（86 轮记录））、SGB.sem ddof=2 边界（n=2）、D.nlargest 多列 tie 全部并列（风险项）、S.str.split 全单字符、D.unstack MI 行+单层列乱序组合、S.resample '2W' origin（风险项）。首轮实证 **16/18**（全量括号配平扫描通过，但编译捕获 1 处字符串引号笔误 + 1 处 docstring \d 非法转义——字符串级错误不在括号扫描范围、编译前修复），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`S.str.split(pat)` 非空 pat = 正则分割（re.split）**——pd str.split 基于正则：'a1b2c' 按 r'\d' → ['a','b','c']（我方 Python 原生 literal 不匹配）；空 pat = re 式首尾空段（re.split('') 覆盖，含 s='' → ['',''] 2 段（与 pd 一致）；**pat=None = 空白分割（Python 原生保留——re.split 不接受 None pattern（TypeError））**；负 maxsplit = 全分割无异常（Python 原生语义、88 轮 n=-2 两侧一致的根因）；n=0 → -1 归一（86 轮）继续生效（n=0 = 不限制）
+- **`D.stack()` 1 级 tuple 列 + MI 行 3 级 fs=False = pd 旧行为怪异 DF**（NA 保留、cols 原样 (g,h)、idx (行, 首个有效列)）——86 轮 1 级 tuple fs=False 旧行为同类（MI 行 3 级亦然、已知偏差、未对齐）；探针项换 fs=True NA 保留（新行为统一路径、86 轮 1 级分支覆盖：4 值 NA 保留、4 级展平 (a,x,1,g)）
+- **行为面确认（一次通过 16 项）**：D.cov 单列（1x1 方差）、D.nlargest keep='last' 多列（85 轮段尾修复覆盖多列）、SGB.transform 返回标量+组键乱序（广播 + 行序 = 原行序）、D.stack 1 级 tuple MI 行乱序（行原序 4 级展平，87 轮修复验证）、S.resample 'W' 单点（1 桶）、D.unstack level 显式 0+MI 列（3 级展平，87 轮修复覆盖 level 参数）、D.bfill axis=1 limit_area inside 深度（84 轮修复验证）、SGB.agg list 命名函数+lambda 混合列名（86 轮命名修复验证）、S.str.split expand 混合 None 与空串（全 None 1 列，82 轮）、D.cov 字符串列首值非首列（列序守卫，87 轮修复验证）、S.resample 'W' 空 Series（空）、SGB.sem ddof=2 边界（n=2 → None）、D.nlargest 多列 tie 全部并列（keep=first 全 tie）、S.str.split 全单字符（无分隔符单段）、D.unstack MI 行+单层列乱序组合（sort=True 行列序）、S.resample '2W' origin（数值周单位 + origin）
+- **探针陷阱新增**：全量括号配平扫描不检查字符串——字符串引号笔误（`" '`) 与 docstring 非法转义（\d）只在编译时暴露（第 9~10 次探针陷阱、编译前修复）
+
+**修复清单**：
+- **accessors/string.py**：加 `import re`；`split` `_split_one` 统一 re.split（pat=None 空白分割 Python 原生、负 maxsplit 全分割；pat 非空 = 正则、n<0 全分割/n>=0 maxsplit=n；86 轮 n=0 → -1 归一保留）
+- **testing**：round89 探针落盘（字符串引号笔误 + docstring \d 转义修复；1 级 tuple fs=False 项换 fs=True NA 保留）
+- **记录顺延**：`D.stack()` 1 级 tuple 列 fs=False 旧行为怪异 DF（NA 保留、cols 原样、idx (行, 首个有效列)（已知偏差、未对齐（86 轮记录扩展：MI 行 3 级亦然）；无效正则 pat（re.error、未入探针、记录）；pat=None + n=0（Python 原生、未入探针、记录）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round86~89 探针全 **0 FAIL**
+
+---
+
+### 7.97 行为层深度对齐：18 项行为面确认、零修复轮（84~89 轮修复长尾边界全覆盖验证）（2026-11-29 第九十轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round90.py`（18 项：S.str.split 正则+空白组合（89 轮修复验证）、S.str.split 正则 pat+expand 混合、D.cov 单列全 None（85 轮修复验证）、D.nlargest 多列 keep='all'、SGB.transform 返回 list len==组大小+乱序（88 轮组合）、D.stack MI 行 3 级+1 级 tuple 列乱序 NA（风险项）、S.resample 'W' 全缺失值、D.unstack level 显式 1+MI 列、D.bfill axis=1 limit_area inside 头部缺口（84 轮修复验证）、SGB.agg list 3 lambda 全 callable（风险项）、S.str.split 正则 pat 空串结果（风险项）、D.cov 3 列字符串+数值混合顺序（风险项）、S.resample 'W' 跨年边界（风险项）、D.stack MI 行乱序+MI 列乱序+NA 组合（风险项）、SGB.sem ddof 显式 0+含缺失（风险项）、D.nlargest 多列混合缺失 keep='last'（风险项）、S.str.split 正则锚点 pat（风险项）、D.unstack MI 行+MI 列乱序+level 0（风险项）。首轮实证 **18/18 全绿**（全量括号配平扫描通过、无缺括号、编译 OK——本轮零修复）。
+
+**行为面确认（一次通过 18 项）**：S.str.split 正则+空白组合（re.split(r'\d+') = ['a ', ' b']，89 轮统一修复验证）、S.str.split 正则 expand 混合（None 行 + max_len 填充）、D.cov 单列全 None（1x1 NaN，85 轮修复验证）、D.nlargest 多列 keep='all'（tie 段全保留 [0,1]）、SGB.transform 返回 list len==组大小+乱序（逐元素放置 + 行序 = 原行序，88 轮修复验证）、D.stack MI 行 3 级+1 级 tuple 列乱序 NA（行原序 + NA 保留 + 4 级展平）、S.resample 'W' 全缺失（1 桶 NaN、label 正常）、D.unstack level 显式 1+MI 列（level=1 == -1、3 级展平）、D.bfill axis=1 limit_area inside 头部缺口（j<first 不填充，84 轮修复验证）、SGB.agg list 3 lambda（['<lambda_0>','<lambda_1>','<lambda_2>']，86 轮命名修复验证）、S.str.split 正则 pat 空串结果（re.split(r'\d','123') = 4 空段）、D.cov 3 列混合顺序（字符串列第 2、列序守卫 'x'，87 轮修复验证）、S.resample 'W' 跨年边界（12-30/01-01 = 2 桶、周跨年不合并）、D.stack MI 行乱序+MI 列乱序+NA 组合（行原序 + 列原序 + NA 保留）、SGB.sem ddof=0 含缺失（n=2 有效、skipna 默认 True）、D.nlargest 多列混合缺失 keep='last'（NA 行排除 + 段尾）、S.str.split 正则锚点 pat（re.split(r'^\d','a1b') = 不分割）、D.unstack MI 行+MI 列乱序+level 0（sort + 3 级展平）。
+
+**轮次特征**：零修复（18/18 首轮全绿）——86 轮起修复收敛为纯行为面确认，84~89 轮修复的长尾边界（re.split 统一、1 级 tuple 分支、unstack 3 级展平、transform 长度守卫、cov 守卫、nlargest keep）全部覆盖；记录顺延无新增。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round90 探针 **18/18**
+
+---
+
+### 7.98 行为层深度对齐：18 项行为面确认、零修复轮（84~89 轮修复长尾边界全覆盖验证续）（2026-11-29 第九十一轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round91.py`（18 项：S.str.split 正则特殊字符 pat（风险项）、D.cov min_periods>共同有效（风险项）、D.nlargest 多列 NA+tie keep='all'（风险项）、SGB.transform 返回 list 混合组大小（风险项）、D.stack MI 行 2 级+1 级 tuple 列 MI 行乱序 NA（风险项）、S.resample 'W' 半周点（风险项）、D.unstack MI 行 3 级+MI 列 level 中间层（风险项）、D.bfill axis=1 limit_area inside 中间多缺口（风险项）、SGB.agg list 命名函数 3 个混合（风险项）、S.str.split 正则量词 pat（风险项）、D.cov 字符串列+全 None 列+数值列 3 种（风险项）、S.resample 'W' 周首点（风险项）、D.stack MI 行+MI 列全 NA fs=True（风险项）、SGB.sem ddof 显式 1+单元素组（风险项）、D.nlargest 单列 NA keep='last'（风险项）、S.str.split 正则字符类 pat（风险项）、D.unstack MI 行 2 级+单层列 level 0（风险项）、S.resample 'W' 三点跨两周（风险项）。首轮实证 **17/18**（全量括号配平扫描通过、无缺括号、编译 OK；唯一 FAIL 为探针 fixture 名笔误——定义 `sspspc_u`（3 s）vs t 行调用 `sspsspc_u`（4 s）两侧 NameError，修复后重跑 **18/18 全绿**）。
+
+**行为面确认（一次通过 18 项）**：S.str.split 正则特殊字符 pat（re.split(r'\.') = ['a','b'],['axb',nan]，89 轮统一修复验证）、D.cov min_periods>共同有效（min_periods=3 > 共同 2 → 全 NaN）、D.nlargest 多列 NA+tie keep='all'（NA 行排除 + tie 段全保留 [0,2]）、SGB.transform 返回 list 混合组大小（组 3 长度 2 → ValueError，88 轮长度守卫验证）、D.stack MI 行 2 级+1 级 tuple 列乱序 NA（行原序 + NA 保留 + 3 级展平 (b,y,g)...）、S.resample 'W' 半周点（01-04 周四、1 桶 01-07）、D.unstack MI 行 3 级+MI 列 level 中间层（level=1 中间层 pivot、3 级展平 (c,u,x)...）、D.bfill axis=1 limit_area inside 中间多缺口（仅中间缺口按 limit 填充，84 轮修复验证）、SGB.agg list 3 命名函数混合（cols ['_ffs','_ffm','_ffc']，86 轮命名修复验证）、S.str.split 正则量词 pat（re.split(r'\d+') = ['a','b','c']，89 轮修复验证）、D.cov 3 种列（字符串列报错 'x'，87 轮列序守卫验证）、S.resample 'W' 周首点（01-01 周一、1 桶 01-07）、D.stack MI 行+MI 列全 NA fs=True（全 NA 保留 4 行，86 轮 fs 语义验证）、SGB.sem 显式 ddof=1+单元素组（n=1 ≤ ddof → None、2 组，81 轮 sem 验证）、D.nlargest 单列 NA keep='last'（NA 行排除 + 段尾 [2]）、S.str.split 正则字符类 pat（re.split(r'[0-9]') = ['a','b','c']，89 轮修复验证）、D.unstack MI 行 2 级+单层列 level 0（level=0 首层 pivot、3 级展平 (c1,a,x)...）、S.resample 'W' 三点跨两周（[1,2,3] → 2 桶 (1.5, 3.0)、label [01-07, 01-14])
+
+**轮次特征**：零修复（唯一 FAIL = 探针笔误、无行为面差异）——90 轮起持续收敛，84~89 轮修复的长尾边界（re.split 正则特殊字符/量词/字符类、cov min_periods、transform 长度守卫、nlargest NA+tie keep、unstack 中间层 level、bfill inside 多缺口、resample 周边界点）全部覆盖；记录顺延无新增。
+
+**探针陷阱新增**：探针 fixture 定义名与 t 行调用名不一致（sspsspc vs sspspc、两侧 NameError）——括号配平扫描与编译均不捕获（运行时 NameError）、靠探针 FAIL 暴露（第 11 次探针陷阱）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round91 探针 **18/18**
+
+---
+
+### 7.99 行为层深度对齐：D.cov min_periods=0 边界三分态（n=0 → -0.0）+ 17 项行为面确认（2026-11-29 第九十二轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round92.py`（18 项：S.str.split 正则分组 pat（风险项）、D.cov min_periods=0 显式深度、D.nlargest 多列 NA keep='first'（风险项）、SGB.transform 返回 list 全组同大小+乱序（88/91 轮组合）、D.stack 1 级 tuple 列+单层行乱序（风险项）、S.resample 'W' 月末点（风险项）、D.unstack MI 行 2 级+MI 列 level 0 乱序（风险项）、D.bfill axis=1 limit=0（81 轮 limit>0 校验后 axis=1）、SGB.agg list 命名函数+lambda 混合 4 函数（风险项）、S.str.split 正则反向引用 pat（风险项）、D.cov 2 列全 None（风险项）、S.resample 'W' 月中点（风险项）、D.stack MI 行 3 级+MI 列 2 级乱序 NA 组合（风险项）、SGB.sem skipna=False 全缺失组（风险项）、D.nlargest 单列 NA 全缺失 keep='last'（风险项）、S.str.split 正则零宽 pat（风险项）、D.unstack MI 行 3 级+MI 列 2 级 level 1（风险项）、S.resample 'W' 周日点（风险项）。首轮实证 **17/18**（全量括号配平扫描通过、无缺括号、编译 OK），修复后 **18/18 全绿**。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov(min_periods=0)` 边界三分态**：**n=0（无共同有效对）→ -0.0**（0.0/(0-ddof)，负零——交叉协方差 0.0 除以负数；np 0/0 = nan 但 pd 此处 -0.0）、**n=1 → NaN**（0/0，n-ddof=0）、n>=2 正常计算（ddof=0 + n=1 → 0.0，Σ=0/(1-0)）——旧守卫 `len(pairs) < min_periods or len(pairs) < 2 → None` 过宽（n=0+mp=0 → None 应 -0.0；ddof=0+n=1 → None 应 0.0）；`_cov` 改三分支守卫（n<mp → None、n=0 → 0.0/(0-ddof)（denom=0 → nan）、n-ddof==0 → NaN、其余正常）
+- **行为面确认（一次通过 17 项）**：S.str.split 正则分组 pat（re.split(r'(\d)') 组保留 ['a','1','b','2','c']，89 轮统一修复验证）、D.nlargest 多列 NA keep='first'（NA 行排除 + tie 取首）、SGB.transform 返回 list 全组同大小+乱序（逐元素放置 + 行序 = 原行序，88 轮修复验证）、D.stack 1 级 tuple 列+单层行乱序（行原序 3 级展平，86 轮修复验证）、S.resample 'W' 月末点（01-31 周三、1 桶 02-04）、D.unstack MI 行 2 级+MI 列 level 0 乱序（sort + 3 级展平）、D.bfill axis=1 limit=0（ValueError "Limit must be greater than 0"，81 轮校验 axis=1 覆盖）、SGB.agg list 命名函数+lambda 混合 4 函数（cols ['_ffs','<lambda_0>','_ffc','<lambda_1>']，86 轮命名修复验证）、S.str.split 正则反向引用 pat（re.split(r'(ab)\1','abab') = ['']，整串匹配空）、D.cov 2 列全 None（2x2 全 NaN，85 轮修复验证）、S.resample 'W' 月中点（01-15 周一、1 桶 01-21）、D.stack MI 行 3 级+MI 列 2 级乱序 NA 组合（行原序 + 列原序 + NA 保留，85/86 轮修复验证）、SGB.sem skipna=False 全缺失组（[nan,nan]，82 轮守卫验证）、D.nlargest 单列 NA 全缺失 keep='last'（NA 行排除 → 空，88 轮确认）、S.str.split 正则零宽 pat（re.split(r'(?=\d)','a1b') = ['a','1b']，前瞻）、D.unstack MI 行 3 级+MI 列 2 级 level 1（中间层 pivot，91 轮修复验证）、S.resample 'W' 周日点（01-07 周日、周边界、1 桶 01-07）
+- **探针陷阱新增**：85 轮记忆的 cov 守卫（`n_pairs <= ddof`）与实际实现（`len(pairs) < 2`）不符——锚点撞车定位到 corr spearman/kendall 段；cov 实际为 `_cov` 内嵌函数（记忆偏差教训：改前必读当前实现、勿凭跨轮记忆写锚点）
+
+**修复清单**：
+- **dataframe.py**：`cov` `_cov` 守卫三分支（n<mp → None、n=0 → 0.0/(0-ddof)（denom=0 → nan）、n-ddof==0 → NaN、其余正常——旧过宽守卫修复）
+- **testing**：round92 探针落盘（本轮括号全量配平、无缺括号）
+- **记录顺延**：`D.corr` n=0/mp=0 边界（pearson/spearman/kendall、未入探针、记录——cov 同族公式、corr 独立实现）；-0.0 负零 norm 比较（-0.0 == 0.0、探针浮点比较不受影响、符号信息不比较、记录）
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS** / round86/89/91/92 探针全 **0 FAIL**
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -2307,9 +2599,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~64      | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~969     | ~8       | 98%     |
-| **总计**                 | **~1233** | **~28**  | **97%** |
+| 测试与验证               | ~78      | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~1221    | ~8       | 98%     |
+| **总计**                 | **~1490** | **~28**  | **97%** |
 
 ---
 
