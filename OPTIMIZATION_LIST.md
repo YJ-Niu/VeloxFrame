@@ -3918,18 +3918,55 @@ veloxframe/
 
 ---
 
+### 8.66 性能优化：DataFrame 构造单遍检测 + all_basic 快路径 + 内联 Series 转换（2026-11-30）
+
+**动机**：用户指令"继续"（承接 round 157 性能优化）。profiling（157 轮后基线 2450 万 calls / 3.475s）热点：DataFrame `__init__` cum 1.093s（`_convert_to_basic` 350 万 + non_null 列表 + all(datetime)/all(timedelta)/混合循环**多遍扫描**）；Series 构造 `_conv` 900 万闭包调用（cum 1.136s）；`_filter_with_mask` 0.536s（含 DataFrame 重建）。
+
+**优化项（纯 Python 层）**：
+1. **S1：`_to_python_list_with_dt` 逐元素转换内联**（`_internal/_series_helpers.py`）：闭包列表推导 `[_conv(v) for v in raw_list]` → 内联 for 循环（900 万次闭包函数调用消除；常见基础类型 `type` identity + `is` 比较直接 append，仅 datetime/timedelta 走转换，子类 isinstance 回落，语义逐项对齐）。
+2. **S2：DataFrame 构造单遍检测 + all_basic 快路径**（`dataframe.py __init__`）：原每列 `non_null` 列表（1M 扫描+分配）+ `all(isinstance datetime)` + `all(isinstance timedelta)` + 混合类型循环（纯数值列需全扫 1M）**4 遍** → **单遍扫描**同时判定 all_dt/all_td/has_numeric/has_other/all_basic（各判定定型即 break）；新增 **all_basic** 跟踪（条件与 `_convert_to_basic` 原样返回条件逐字一致：None 或 int/float/str/bool 及子类）→ 纯基础类型列**跳过** `_convert_list_to_basic` 的 1M 逐元素调用。显式 dtype 路径（bool/int/float/object/特殊 dtype）行为保持不变。
+
+**顺带修复 2 个预存 bug（对齐 pandas）**：
+3. **DataFrame timedelta 列 `.dt` 访问器失效**：`_get_column_as_series` 有 datetime64[us] 还原分支但**缺 timedelta64[us] 分支**——td 列走通用分支，`_td_values` 未设置 → `df['t'].dt.days/seconds/components` 全 None（直接构造 Series 正常）。补分支：将存储的格式化字符串（`"N days HH:MM:SS[.ffffff]"`，兼容零值 `"0 days"`/负值/微秒/`_format_timedelta` 无天前缀变体）解析回 timedelta 对象填入 `_td_values`；存储保持原字符串（repr 显示不变）。
+4. **直接构造 td Series（含 None）`_td_values` 位置失配**：`_to_python_list_with_dt` 的 td_items 只收非 None 元素 → `_td_values` 长度 < Series 长度，`s.dt.days` 丢位（10 元素含 2 None 只返回 8 个）。改为**位置对齐**（None 占位 + 首个 td 出现时回填前导；纯数值列表零开销）。访问器侧本就 None 容忍（`td.days if td is not None else None`）。
+
+**行为验证**：DataFrame 构造 20 项对照（int/float/str/bool/int+None/dt/td/混合/混合-float/显式 int64/float64/object/空列/无列/全 None/dt+None/多列混合 dtypes+vals）+ td 边界（零/负/微秒/大值/None 的 days/seconds/components 9 列）全 PASS；3 个 DIFF 均为对照脚本自身笔误（单侧 replace/断言写错）或已知架构差异（显式 `dtype='object'` 字符串化、`_col_object_values` 仅缓存"检测到"的混合列）。
+
+**性能对比（perf_hotspots.py，同一 workload）**：
+
+| 指标 | 优化前（157 轮）| 优化后 | 变化 |
+|---|---|---|---|
+| **总 workload** | 3.475s | **2.620s** | **-24.6%** |
+| 函数调用总数 | 2450 万 | **1400 万** | -43% |
+| `DataFrame.__init__`（cum）| 1.093s | **0.253s** | **-76.9%**（S2）|
+| `_convert_to_basic`（350 万）| 0.190s | **消失** | -100%（all_basic 跳过）|
+| `_filter_with_mask`（cum）| 0.536s | **0.180s** | -66.4%（重建走 all_basic）|
+| `_to_python_list_with_dt`（cum）| 1.136s | 1.151s | 持平（闭包→append，S1 转入 P3）|
+| `_is_missing`（400 万）| 0.131s | 0.131s | 不变（散布各方法局部闭包）|
+
+- 累计（自 155 轮前 10.535s 基线）：**10.535s → 2.620s（-75.1%）**。
+
+**已知残余热点（后续候选）**：
+- **P3：Series 构造 `_to_python_list_with_dt` 下推 Rust**（cum 1.151s，现最大单项）——需 Rust 端接受 datetime/timedelta 对象 + 推断 + 回传 dt/td 信息，风险高。
+- `_is_missing` 400 万（0.131s）：调用方散布 compare/arithmetic/fillna/apply/describe/sum(axis=1)/std/var/combine 各自局部闭包，单点收益小。
+- sum/mean/min/max 聚合各 ~0.1s（Rust 调用，Python 侧 `list(values)` 转回开销）；apply 0.315s（workload 固有 lambda 调用）；`_infer_dtype` 0.113s。
+
+**回归**：parity **864 passed + 10 skipped** + api **129 passed**（合并 993 passed）/ probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T）/ smoke **0 FAILS** / verify 8 文件全绿。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~152     | ~3       | 98%     |
+| Python 循环优化          | ~154     | ~3       | 98%     |
 | Rust 层高性能 + 内存安全 | ~35      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~142     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2305    | ~8       | 98%     |
-| **总计**                 | **~2582** | **~28**  | **98%** |
+| pandas 3.1.1 对齐        | ~2307    | ~8       | 98%     |
+| **总计**                 | **~2586** | **~28**  | **98%** |
 
 ---
 
