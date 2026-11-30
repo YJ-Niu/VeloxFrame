@@ -7,6 +7,7 @@ from .veloxframe import _DataFrame as veloxframe_DataFrame
 from .veloxframe import _Series as veloxframe_Series  # type: ignore
 from typing import Any, Dict, List, Optional, Tuple
 
+
 class _Series:
     name: Optional[str]
     dtype: str
@@ -43,6 +44,7 @@ class _Series:
     def value_counts(self) -> tuple: ...
     def to_string_vec(self) -> List[str]: ...
     def values(self) -> list: ...
+
 
 class _DataFrame:
     shape: Tuple[int, int]

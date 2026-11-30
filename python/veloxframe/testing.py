@@ -35,12 +35,12 @@ def assert_index_equal(
     :param check_exact: 数值是否要求完全相等 (False 时容忍 1e-5 误差)
     :param check_order: 是否要求顺序一致
     """
-    l = _as_list(left)
-    r = _as_list(right)
+    l_ = _as_list(left)
+    r_ = _as_list(right)
     if check_order:
-        if len(l) != len(r):
-            raise AssertionError(f"Index length mismatch: {len(l)} != {len(r)}")
-        for i, (a, b) in enumerate(zip(l, r)):
+        if len(l_) != len(r_):
+            raise AssertionError(f"Index length mismatch: {len(l_)} != {len(r_)}")
+        for i, (a, b) in enumerate(zip(l_, r_)):
             if a == b:
                 continue
             if not check_exact and a is not None and b is not None:
@@ -51,8 +51,8 @@ def assert_index_equal(
                     pass
             raise AssertionError(f"Index mismatch at position {i}: {a!r} != {b!r}")
     else:
-        if sorted(map(str, l)) != sorted(map(str, r)):
-            raise AssertionError(f"Index content mismatch: {l!r} != {r!r}")
+        if sorted(map(str, l_)) != sorted(map(str, r_)):
+            raise AssertionError(f"Index content mismatch: {l_!r} != {r_!r}")
     if check_names:
         ln = getattr(left, "name", None)
         rn = getattr(right, "name", None)
