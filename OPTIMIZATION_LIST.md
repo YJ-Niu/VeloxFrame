@@ -3825,18 +3825,66 @@ veloxframe/
 
 ---
 
+### 8.64 性能优化：Series+标量算术下推 Rust 层 + 合并构造 double any() 扫描（2026-11-30）
+
+**动机**：用户指令"优化性能，不限于 Python 层 for 循环转生成器/枚举遍历、下推 Rust 层"。用 cProfile 定位热点（新增 `testing/perf/perf_hotspots.py`，workload = 100 万 int Series + DataFrame 构造/标量算术/比较/filter/apply/聚合）。
+
+**profiling 热点（优化前，1.21 亿 calls / 10.535s）**：
+- **构造路径**（cum 5.592s）：`_to_python_list` 逐元素 `_convert_value`（1100 万 isinstance）+ `__init__` 两个 `any(isinstance(...))` 全扫描（各 1100 万，series.py:170/188 genexpr）。
+- **算术路径**（cum 3.264s）：Series+**标量**算术走 Python 路径（`can_use_rust` 只认 Series+Series），单次 `+标量` 有 **6~7 次全扫描**（逐元素 `_is_missing`×2 + `nums` + `has_none` + `self_has_float` + `other_has_float` + `any(float)` + `all(float)`），`_is_missing` 800 万。
+- `isinstance` 5650 万（2.087s）。
+
+**优化项（Rust + Python）**：
+1. **P1：Series+标量算术下推 Rust**（`rust/src/core/series/ops.rs` 新增 `elementwise_arith_scalar` + `pymethods.rs` 暴露）：
+   - 逐元素 self op scalar 向量化（rayon 并行），标量侧恒存在（无长度/索引对齐）。
+   - **标量类型决定结果 dtype**（实证 `s+1`→int64、`s+1.0`→float64，同 pandas）：传 `scalar_is_int`（pymethods `!is_instance_of::<PyFloat>()`，bool 视为 int）+ self dtype 共判 `both_int`。
+   - **truediv 恒 float**（对齐 Python 真除 `x/2`→float）；**floordiv 按两侧皆整判定**（int//int→int、int//float→float）；**mod 对齐 Python Euclidean 取模**（结果符号与除数一致，`r!=0 && 符号不同 → r+y`；实证 `-7%2=1`、`-7%-2=-1` 同 pandas）。
+   - **pow 排除快路径**（f64 溢出边界如 `10**400`→inf，回退 Python 保证精确）。
+   - Python `_arith` 的 else（标量）分支顶部插入 Rust 路由（add/sub/mul/truediv/floordiv/mod + self 数值 dtype + other int/float → 试 Rust，失败回退 Python）。
+2. **P2：合并 `Series.__init__` 两个 `any()` 扫描**（`series.py`）：原 `any(isinstance(v,(datetime,date)))` 与 `any(isinstance(v,timedelta))` 各全扫描 raw_iter（全 int 数据 200 万 isinstance）。改**单次扫描**同时检测 datetime/date 与 timedelta（顺带收集 td 列表），`_dt_values`/`_td_values` 语义不变。
+
+**语义验证**：P1 标量算术 dtype/值/mod/floordiv 边界全同 pandas（冒烟 `s+1`→int64[2,3,4]、`s+1.0`→float64、`s//2`→int64[0,1,1]、`s/2`→float64[0.5,1.0,1.5]、`-7%2=1`、`7%-2=-1`、`7//-2=-4`、`2/s`→float64 反向）；P2 的 dt/td 缓存完好、int 列无误缓存。
+
+**构建与竞态教训**：`maturin build --release`（增量 24.82s）+ `uv pip install --reinstall --no-deps`（.venv 无 pip，须用 uv）。**竞态**：构建打包 Python 源时读到了 P1/P2 编辑**之前**的内容（.so 新但 site-packages 的 Python 旧、`elementwise_arith_scalar` 未生效、profiling 与优化前相同）——用 **rsync 把新 Python 源同步进 site-packages** 修复（.so 已新、无需重建）。**教训：Python+Rust 同改后须核对 site-packages 的 .py 与 source 一致（grep 标记/行数），不可只信"构建成功"。**
+
+**性能对比（perf_hotspots.py，cProfile，同一 workload）**：
+
+| 指标 | 优化前 | 优化后 | 变化 |
+|---|---|---|---|
+| **总 workload** | 10.535s | **6.363s** | **-39.6%** |
+| `_arith`（cum）| 3.264s | **0.074s** | **-97.7%** |
+| genexpr :170/:188 | 2200 万 | **消失** | -100%（P2）|
+| `_is_missing`(833) | 800 万 | **消失** | -100%（P1）|
+| `isinstance` | 5650 万 | 4250 万 | -24.8% |
+| `__init__`（cum）| 5.592s | 3.739s | -33.1% |
+
+- `elementwise_arith_scalar` 被调 2 次（s+1、s*2）证实走 Rust 路径。
+
+**已知残余热点（记录、后续候选）**：
+- **P3 候选：构造 `_to_python_list`/`_convert_value` 下推 Rust**（仍 900 万逐元素 isinstance，P1/P2 后最大残余热点）——涉 Series 构造核心路径、风险高，后续轮。
+- **P1 重包装开销**：`Series(result_inner)` 把 Rust 结果转回 Python list 再重包装（`_to_python_list`+`_infer_dtype`+`_PySeries`），二次优化（现有 Series+Series 路径同模式）。
+- 标量比较（gt/lt 等）已有 Rust `gt_scalar` 等；DataFrame 构造 `_convert_to_basic`（350 万）为下一热点。
+
+**rsync + 安装**：Rust 改动编译进 .so（uv 安装）；Python 改动（series.py）rsync 进 site-packages（修竞态）。
+
+**回归**：parity **864 passed + 10 skipped** / api **129 passed** / probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T [vf异常] KeyError: 0、非本轮引入） / smoke **0 FAILS** / 构建测试阶段（smoke_test + verify_*.py 6 文件）全绿（均以新 Python P1+P2 验证）。
+
+**新增 profiling 脚本**：`testing/perf/perf_hotspots.py`（cProfile tottime 定位 Python 层热点，可复用于后续性能轮）。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~146     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
+| Python 循环优化          | ~147     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~35      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~141     | ~2       | 95%     |
+| 测试与验证               | ~142     | ~2       | 95%     |
 | pandas 3.1.1 对齐        | ~2304    | ~8       | 98%     |
-| **总计**                 | **~2573** | **~28**  | **97%** |
+| **总计**                 | **~2576** | **~28**  | **97%** |
 
 ---
 

@@ -822,6 +822,31 @@ impl PySeries {
         result.map(|inner| PySeries { inner })
     }
 
+    /// 逐元素算术运算：Series vs 标量（标量广播）。
+    /// 仅支持 self 为 Int64/Float64 且标量为 int/float；不满足时返回 None，Python 层回退。
+    fn elementwise_arith_scalar(
+        &self,
+        py: Python<'_>,
+        scalar: &Bound<'_, PyAny>,
+        op: &str,
+        reverse: bool,
+        fill_value: Option<f64>,
+    ) -> Option<Self> {
+        // 提取标量为 f64；失败（非数值）返回 None，Python 层回退
+        let scalar_f64: f64 = match scalar.extract::<f64>() {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        // 标量是否为 int 类型（bool 视为 int）；决定结果能否保留 Int
+        let scalar_is_int = !scalar.is_instance_of::<PyFloat>();
+        let op_owned = op.to_string();
+        let result = py.detach(|| {
+            self.inner
+                .elementwise_arith_scalar(scalar_f64, scalar_is_int, &op_owned, reverse, fill_value)
+        });
+        result.map(|inner| PySeries { inner })
+    }
+
     // ---------- 字符串方法 ----------
 
     fn str_upper(&self, py: Python<'_>) -> Self {

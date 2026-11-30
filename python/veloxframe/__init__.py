@@ -658,7 +658,7 @@ def value_counts(
     raise TypeError("value_counts requires Series or list")
 
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __all__ = [
     "Series",
     "DataFrame",

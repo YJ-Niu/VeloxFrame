@@ -166,35 +166,26 @@ class Series:
                 elif hasattr(data, "__iter__") and not hasattr(data, "tolist"):
                     raw_iter = list(data)
                 values = _to_python_list(data)
-                # 如果原始数据含 datetime/date，则保留对象缓存（用于 to_numpy dtype=object）
-                if raw_iter is not None and any(
-                    isinstance(v, (datetime, date)) and not isinstance(v, bool)
-                    for v in raw_iter
-                ):
-                    self._dt_values = [
-                        v
-                        for v in (
-                            raw_iter if isinstance(raw_iter, list) else list(raw_iter)
-                        )
-                    ]
-                    tz_infos = {
-                        v.tzinfo
-                        for v in self._dt_values
-                        if isinstance(v, datetime) and v.tzinfo is not None
-                    }
-                    if len(tz_infos) == 1:
-                        self._dt_tz = next(iter(tz_infos))
-                # 如果原始数据含 timedelta，则保留对象缓存
-                if raw_iter is not None and any(
-                    isinstance(v, timedelta) for v in raw_iter
-                ):
-                    self._td_values = [
-                        v
-                        for v in (
-                            raw_iter if isinstance(raw_iter, list) else list(raw_iter)
-                        )
-                        if isinstance(v, timedelta)
-                    ]
+                # 单次扫描检测 datetime/date 与 timedelta（合并原两次 any 全扫描）
+                if raw_iter is not None:
+                    has_dt = False
+                    td_items: list = []
+                    for v in raw_iter:
+                        if isinstance(v, timedelta):
+                            td_items.append(v)
+                        elif isinstance(v, (datetime, date)) and not isinstance(v, bool):
+                            has_dt = True
+                    if has_dt:
+                        self._dt_values = list(raw_iter)
+                        tz_infos = {
+                            v.tzinfo
+                            for v in self._dt_values
+                            if isinstance(v, datetime) and v.tzinfo is not None
+                        }
+                        if len(tz_infos) == 1:
+                            self._dt_tz = next(iter(tz_infos))
+                    if td_items:
+                        self._td_values = td_items
 
         # 推断 dtype
         if dtype is None:
@@ -913,6 +904,33 @@ class Series:
             other_vals = [other_map.get(idx) for idx in union_index]
         else:
             # 标量广播
+            # Series + 标量: 优先尝试 Rust 加速路径（self 数值 dtype + 标量 int/float）
+            if (
+                op in ("add", "sub", "mul", "truediv", "floordiv", "mod")
+                and self._inner.dtype in ("int64", "float64")
+                and isinstance(other, (int, float))
+            ):
+                try:
+                    result_inner = self._inner.elementwise_arith_scalar(
+                        other, op, reverse, fill_value
+                    )
+                    if result_inner is not None:
+                        rust_dtype = result_inner.dtype
+                        new_dtype = "int64" if rust_dtype == "int64" else "float64"
+                        union_index = (
+                            list(self._index)
+                            if self._index is not None
+                            else list(range(len(self)))
+                        )
+                        return Series(
+                            result_inner,
+                            name=self.name,
+                            dtype=new_dtype,
+                            index=union_index,
+                        )
+                except Exception:
+                    # Rust 路径失败，回退到 Python 实现
+                    pass
             self_vals = list(self.values)
             other_vals = [other] * len(self)
             union_index = (
