@@ -3740,6 +3740,62 @@ veloxframe/
 
 ---
 
+### 8.61 行为层深度对齐：D.cov 57 列混合 + S.cov n-ddof≤0 + **cummax str 路径修复**（2026-11-30 第一百五十三轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round153.py`（19 项：D.cov 57 列混合缺失 has_missing_global（152 轮后 57 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc+ddd+eee、风险项）、S.cov n=55 ddof=55 含 None（152 轮后 n-ddof=0 num≠0、风险项）、D.corr 56 列含 54 全缺失 kendall（152 轮后 56 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc、风险项）、DGB.transform list 含 18 str+2 callable 混合（152 轮后深度混合+白名单、风险项）、D.stack MI 列 57 级 level=5（152 轮后 57 级、风险项）、S.str.wrap width=54（152 轮后 width=54、风险项）、D.pivot_table margins aggfunc=list values=list 50 values 含 v50（153 轮后 50 values 字典序验证、风险项）、D.cov n=55 含缺失 ddof=2 混合（152 轮后确认、风险项）、S.resample 'W-MON' 十二点三周（152 轮后深度、风险项）、D.stack MI 行 57 级+MI 列 2 级 level=1（153 轮后 57 级行、风险项）、SGB.agg 56 lambda（153 轮后 56 lambda、风险项）、S.str.strip Unicode 混合中文+emoji+符号+数字+标点+特殊43（153 轮后深度、风险项）、D.cov n=56 无缺失 ddof=55（153 轮后确认、风险项）、S.str.title 混合 Unicode 多语言含立陶宛文（153 轮后立陶宛文、风险项）、D.unstack MI 行 56 级+MI 列 3 级 level=2（153 轮后 56 级行、风险项）、S.resample 'W' 十二点三周（153 轮后十二点、风险项）、D.cov n=57 含缺失 ddof=1（153 轮后 n=57、风险项）、S.cov 全有效列 ddof=53（153 轮后确认、风险项）、DGB.transform(cummax) str 白名单内名称验证（153 轮新增、验证 cummax str 路径支持性、per-row 变换语义、风险项、**153 轮修复**）。**首轮实证发现 1 项差异**（transform(cummax) str 路径缺口，DGB/SGB 双侧）、修复后 **19/19 全绿**（全量括号配平扫描通过、无缺括号、编译 OK、fixture 名预检干净 18 定义 + 19 调用）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 57 列混合缺失**：has_missing_global（b,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,bb,cc,dd,ee,ff,gg,hh,ii,jj,kk,ll,mm,nn,oo,pp,qq,rr,ss,tt,uu,vv,ww,xx,yy,zz,aaa,bbb,ccc,ddd,eee 有缺失）→ 全体 ddof=1（57x57 矩阵、对角 [275.5, 267.9987, 1102.0]）
+- **`S.cov` n=55 ddof=55（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=55 有效对、num→inf）
+- **`D.cov` n=56 无缺失 ddof=55**：ddof 参数、n-ddof=1（14630.0, 58520.0 对角）
+- **`DGB/SGB.transform('cummax')` str 路径（153 轮缺口 → 修复）**：cummax 是 transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播），原 DGB/SGB transform str 分支均为 reduce+广播（`_agg_single('cummax')` 无分支→None→广播）。修复后 us = pd（组内 per-row 累计最大 [1,2]→[1,2]、[3,10]→[3,10]）、含缺失 skipna 语义一致、cumsum/cumprod/cummin 仍正常、reduction 名 sum 不受影响
+
+**修复项（1 项，双类，扩展 150/151/152 轮 cumsum/cumprod/cummin 分支）**：
+1. **DGB/SGB.transform cumsum/cumprod/cummin 分支扩展支持 cummax per-row 变换**（`dataframe_groupby.py` `DGB.transform` str 分支 :1315 + `series_groupby.py` `SGB.transform` str 分支 :1208，153 轮）：pd `transform('cummax')` str 路径需组内 per-row 累计最大（结果长度=组长度、非 reduce+广播），与 150/151/152 轮 cumsum/cumprod/cummin 同类。修复两处同构：① DGB.transform str 分支 per-row 分支条件 `("cumsum","cumprod","cummin")` → `("cumsum","cumprod","cummin","cummax")`，dispatch 链末尾加 `else sub_s.cummax()`；② SGB.transform str 分支同扩展（`sub_vals`/`sub_idx` 构造子 Series 后同 dispatch、按 `sub_idx` 位置写回）。验证：`DGB/SGB.transform(cummax)` =pd、含缺失 skipna 语义 =pd、`transform(cumsum/cumprod/cummin)` 150/151/152 轮修复仍正常、`transform(sum)` reduction 名不受影响、探针 19/19 全绿、四套回归 + 冒烟无回归。
+
+**行为面确认（18 项一次通过 + 1 项修复后通过）**：D.cov 57 列混合缺失（has_missing_global 全体 ddof=1、57 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc+ddd+eee、单字母+双字母+三字母列名）、S.cov n=55 ddof=55（inf、100 轮修复）、D.corr 56 列含 54 全缺失 kendall（a/a=c/c=1.0 余 nan）、DGB.transform 18str+2callable（size 115 轮 + nunique 117 轮 + first 118 轮 + last 119 轮 + prod 119 轮 + idxmin/idxmax 120 轮 + median 133 轮 + count 134 轮 + std 130 轮 + var 131 轮 + sem 132 轮 + skew 135 轮 + kurt 136 轮 + quantile 148 轮 + all/any 149 轮 + cumsum 150 轮 + cumprod 151 轮 + cummin 152 轮验证、白名单 114 轮、skew/kurt 经 Rust fast path）、D.stack MI 列 57 级 level=5（中间层 stack）、S.str.wrap width=54、D.pivot_table margins list 50values（v 维度字典序 v1<...<v50<v2，113 轮修复验证）、D.cov n=55 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 十二点三周（周一周 3 桶）、D.stack 57 行+2 列 level=1（96 轮修复验证）、SGB.agg 56 lambda（['<lambda_0>'..'<lambda_55>']）、S.str.strip 中文+emoji+符号+数字+标点+特殊43（'!@#?0123456789.,;:' 字符集）、D.cov n=56 无缺失 ddof=55（ddof 参数）、S.str.title 立陶宛文（立陶宛文有大小写+特殊字符逐词首字母大写）、D.unstack 56 行+3 列 level=2、S.resample W 十二点三周（3 桶）、D.cov n=57 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=53（round 10 位容差）、**DGB.transform(cummax) str（153 轮修复：组内 per-row 累计最大 [1.0,2.0,3.0,10.0]）**
+
+**生成器修正**：`_gen_round153.py` 通用函数 `col_dict`/`mkcol` 的 letters 列表补 "eee" 至 57 元素（replace_all 一次修正两处，避免 57 列越界）。
+
+**rsync**：dataframe_groupby.py + series_groupby.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T [vf异常] KeyError: 0、复跑稳定、非本轮引入） / smoke **0 FAILS**
+
+---
+
+### 8.62 行为层深度对齐：D.cov 源码级一次性修复（ddof 边界语义）+ 一次性综合验证替代逐列增量（2026-11-30）
+
+**动机**：D.cov 逐列增量（每轮 +1 列、已至 58 列）太慢。按用户要求读 pandas 源码（pandas-main）判断能否一次修复 → **可一次性完成**：D.cov 数值列逻辑列数无关，源码级语义提取 + 一次性综合验证（60 列）替代逐列增量。
+
+**源码级语义提取（pandas 3.1.1，frame.py `cov` → `np.cov` / `algos.nancorr`）**：
+- **无缺失**（`notna(mat).all()`、整矩阵全局判定、inf 视为无缺失）：`np.cov(mat.T, ddof)` = `c/(N-ddof)`（c 为偏差乘积和）。**fact=N-ddof>0 → 正常；fact≤0 → inf(c>0)/-inf(c<0)/nan(c==0)**；`min_periods>N` → 全 NaN 矩阵。
+- **有缺失**（整矩阵任一单元格 NaN）：`nancorr(mat, cov=True, minp)`（Cython），**divisor=nobs-1（ddof 恒 1、ddof 参数被忽略）**，nobs = 该列对有效行数（pairwise、`isfinite` 视 inf 为缺失）。`nobs<minp→NaN`；`nobs=1→NaN`；`nobs=0(mp=0)→-0.0`。
+- **全缺失列**：保留列 + 该行/列全 NaN（nobs=0）。
+- 此为 98 轮实证"has_missing_global → 全体 ddof=1"规则的**源码级根因**（缺失分支不传 ddof 给 nancorr）。
+
+**修复项（1 项，D.cov 无缺失分支）**：
+1. **D.cov `_cov` 无缺失分支重写为 np.cov 语义**（`dataframe.py` `DataFrame.cov` 内 `_cov`）：原实现硬编码 `n_pairs==1→NaN`、`n_pairs-ddof==0→NaN`，丢失 np.cov 的 0/负分母浮点语义。实证发现差异：无缺失 N=1 ddof=0（pd→0、us→NaN）、N=2 ddof=2 fact=0（pd→inf、us→NaN）、N=1 ddof≥2（pd→NaN、us→-0.0）、fact<0（pd→inf/-inf 按 c 符号、us→负值）。实证 np.cov 完整规则（N1 ddof 0/1/2/3、N2 正/负相关/常数列、N3 fact=0/<0 共 9 组）后修复：无缺失分支 `denom>0→c/denom`；`denom≤0→inf(c>0)/-inf(c<0)/nan(c==0)`。缺失分支（nancorr 语义）原本正确、未动。验证 16/16 SAME（B/B2/B3/B4/B5/N2 负相关/N2 常数列/N3/N3 负相关/R1-R5）。
+
+**一次性综合验证（新增 `testing/verify/cov_comprehensive.py`，19 项，19/19 全 PASS，TOTAL FAILS: 0）**：
+- 60 列混合缺失 ddof=0/1/2（has_missing_global → 全体 ddof=1，超越逐列增量已达的 58 列）
+- 60 列无缺失 ddof=0/1/2/60(fact=0)/61(fact<0)（ddof 参数 + inf/-inf 边界，偶列递增/奇列递减覆盖正负相关）
+- 全缺失列+数值（保留列+全 NaN）/ N=1 ddof=0/1/2 / N=2 ddof=2(fact=0)/3(fact<0) / N=2 常数列（c=0→nan、c>0→inf）
+- min_periods（无缺失 >N→全 NaN、有缺失 nobs<minp→NaN、全缺失对 mp=0→-0.0）/ 非数值字符串列 ValueError（两侧一致）
+- **结论**：D.cov 数值列逻辑（ddof/缺失/min_periods/列数）列数无关，60 列一次性证明任意列数正确，**D.cov 逐列增量探针（98-153 轮）正式退役**。
+- 验证注：为避免大值（np.dot BLAS 与 Python sum 加和次序差）末位绝对差超 10 位 round 容差，无缺失数据值域取小（0~5 量级）。
+
+**已知差异（记录不改，不同类、非逐列焦点）**：
+- **A. 数值字符串列**（默认 numeric_only=False）：pd `to_numpy(dtype=float)` 转换数值字符串并计算；我方 object dtype 直接 ValueError。
+- **A3. 数值字符串列 numeric_only=True**：pd `_get_numeric_data()` 仅保留真数值列（数值字符串被排除）；我方 ValueError。
+- **C. inf+None**（有缺失）：pd 缺失分支用 `isfinite`（inf 视为缺失）；我方 `v is not None`（inf 视为有效 → nan）。
+- **D. datetime/timedelta TypeError**：pd 显式 TypeError；我方未检查（内部表示无此 dtype、低风险）。
+
+**rsync**：dataframe.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T [vf异常] KeyError: 0、复跑稳定、非本轮引入） / smoke **0 FAILS**
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -3749,9 +3805,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~138     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2301    | ~8       | 98%     |
-| **总计**                 | **~2570** | **~28**  | **97%** |
+| 测试与验证               | ~140     | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~2303    | ~8       | 98%     |
+| **总计**                 | **~2572** | **~28**  | **97%** |
 
 ---
 

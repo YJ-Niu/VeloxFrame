@@ -3368,11 +3368,13 @@ class DataFrame:
         # 预取所有数值列的值，避免循环内重复取值
         col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
 
-        def _cov(a_vals, b_vals, ddof_eff):
-            """计算两列之间的协方差（ddof 由调用点按全局缺失情况定）。
+        def _cov(a_vals, b_vals, ddof_eff, has_missing):
+            """计算两列之间的协方差（pandas 3.1.1 双分支语义）。
 
-            pandas 3.1.1: numeric_cols 任一根有缺失 → ddof 固定 = 1（全体对）；
-            无缺失 → ddof = ddof 参数；n_pairs = 1 → NaN；n_pairs = 0 → -0.0（mp=0）。
+            整矩阵有缺失 → nancorr(cov=True)：divisor = nobs-1（ddof≡1），
+            nobs=1 → NaN、nobs=0 (mp=0) → -0.0；
+            无缺失 → np.cov(mat.T, ddof)：c / (N-ddof)，0 分母 → inf/nan（视 c 符号）、
+            负分母 → 负值。
             """
             pairs = [
                 (a, b)
@@ -3382,18 +3384,28 @@ class DataFrame:
             n_pairs = len(pairs)
             if n_pairs < min_periods:
                 return None
-            if n_pairs == 0:
-                # pandas 3.1.1: min_periods=0 且无共同有效对 → -0.0（与 ddof 无关）
-                return -0.0
-            if n_pairs == 1:
-                # pandas 3.1.1: n_pairs=1 → NaN（与 ddof 无关，对角与交叉同）
-                return None
-            if n_pairs - ddof_eff == 0:
-                # pandas 3.1.1: 0/0 → NaN
-                return float("nan")
+            if has_missing:
+                # pandas 3.1.1 nancorr(cov=True)：divisor = nobs - 1（ddof≡1）
+                if n_pairs == 0:
+                    return -0.0
+                if n_pairs == 1:
+                    return None
+                ma = sum(a for a, _ in pairs) / n_pairs
+                mb = sum(b for _, b in pairs) / n_pairs
+                return sum((a - ma) * (b - mb) for a, b in pairs) / (n_pairs - 1)
+            # 无缺失：pandas 3.1.1 np.cov(mat.T, ddof) → c / (N - ddof)
             ma = sum(a for a, _ in pairs) / n_pairs
             mb = sum(b for _, b in pairs) / n_pairs
-            return sum((a - ma) * (b - mb) for a, b in pairs) / (n_pairs - ddof_eff)
+            c = sum((a - ma) * (b - mb) for a, b in pairs)
+            denom = n_pairs - ddof_eff
+            if denom > 0:
+                return c / denom
+            # denom <= 0: pandas np.cov → inf (c>0) / -inf (c<0) / nan (c==0)
+            if c > 0:
+                return float("inf")
+            if c < 0:
+                return float("-inf")
+            return float("nan")
 
         # 使用字典推导式 + 列表推导式替代嵌套 for 循环
         # pandas 3.1.1: numeric_cols 任一根有缺失（n_valid < n_total）→ 全体 ddof=1；
@@ -3410,6 +3422,7 @@ class DataFrame:
                     col_values[numeric_cols[i]],
                     col_values[numeric_cols[j]],
                     ddof_eff_global,
+                    has_missing_global,
                 )
                 for j in range(n)
             ]

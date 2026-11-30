@@ -1205,6 +1205,13 @@ class SeriesGroupBy:
                 raise ValueError(
                     f"'{func}' is not a valid function name for transform(name)"
                 )
+            if func == "cumcount":
+                # pandas 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行）
+                result = [None] * len(self._s)
+                for key, items in self._groups.items():
+                    for j, (pos, v) in enumerate(items):
+                        result[pos] = j
+                return Series(result, name=self._s.name, index=self._s._index)
             if func in ("cumsum", "cumprod", "cummin", "cummax"):
                 # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 result = [None] * len(self._s)

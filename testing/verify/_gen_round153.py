@@ -497,54 +497,54 @@ def main():
 
     # ---------- t lines ----------
     tlines = '''
-# ---------- D.cov 56列混合 / S.cov n=54 ddof=54 ----------
+# ---------- D.cov 57列混合 / S.cov n=55 ddof=55 ----------
 
-t("D.cov 56列混合 ddof=0", lambda: drep_n(dc56mix_u().cov(ddof=0)), lambda: drep_n(dc56mix_p().cov(ddof=0)))
-t("S.cov n=54 ddof=54", lambda: norm(scov5454_u()[0].cov(scov5454_u()[1], ddof=54)), lambda: norm(scov5454_p()[0].cov(scov5454_p()[1], ddof=54)))
+t("D.cov 57列混合 ddof=0", lambda: drep_n(dc57mix_u().cov(ddof=0)), lambda: drep_n(dc57mix_p().cov(ddof=0)))
+t("S.cov n=55 ddof=55", lambda: norm(scov5555_u()[0].cov(scov5555_u()[1], ddof=55)), lambda: norm(scov5555_p()[0].cov(scov5555_p()[1], ddof=55)))
 
-# ---------- D.corr 55列53全缺失 / DGB.transform 18str+2callable ----------
+# ---------- D.corr 56列54全缺失 / DGB.transform 18str+2callable ----------
 
-t("D.corr 55列53全缺失 kendall", lambda: drep_n(dckend5553_u().corr(method="kendall")), lambda: drep_n(dckend5553_p().corr(method="kendall")))
-t("DGB.transform 18str+2callable", lambda: drep_n(dgbtscs50_u().groupby("g").transform(["sum", _lam1_s3c, "mean", _lam2_s3c, "min", "prod", "count", "std", "var", "sem", "skew", "kurt", "median", "size", "nunique", "max", "first", "last", "idxmin", "idxmax"])), lambda: drep_n(dgbtscs50_p().groupby("g").transform(["sum", _lam1_s3c, "mean", _lam2_s3c, "min", "prod", "count", "std", "var", "sem", "skew", "kurt", "median", "size", "nunique", "max", "first", "last", "idxmin", "idxmax"])))
+t("D.corr 56列54全缺失 kendall", lambda: drep_n(dckend5654_u().corr(method="kendall")), lambda: drep_n(dckend5654_p().corr(method="kendall")))
+t("DGB.transform 18str+2callable", lambda: drep_n(dgbtscs51_u().groupby("g").transform(["sum", _lam1_s3c, "mean", _lam2_s3c, "min", "prod", "count", "std", "var", "sem", "skew", "kurt", "median", "size", "nunique", "max", "first", "last", "idxmin", "idxmax"])), lambda: drep_n(dgbtscs51_p().groupby("g").transform(["sum", _lam1_s3c, "mean", _lam2_s3c, "min", "prod", "count", "std", "var", "sem", "skew", "kurt", "median", "size", "nunique", "max", "first", "last", "idxmin", "idxmax"])))
 
-# ---------- D.stack MI列56级 level=5 / S.str.wrap width=53 ----------
+# ---------- D.stack MI列57级 level=5 / S.str.wrap width=54 ----------
 
-t("D.stack MI列56级 level=5", lambda: drep_n(dst565_u().stack(level=5)), lambda: drep_n(dst565_p().stack(level=5)))
-t("S.str.wrap width=53", lambda: srep(sswr53_u().str.wrap(53)), lambda: srep(sswr53_p().str.wrap(53)))
+t("D.stack MI列57级 level=5", lambda: drep_n(dst575_u().stack(level=5)), lambda: drep_n(dst575_p().stack(level=5)))
+t("S.str.wrap width=54", lambda: srep(sswr54_u().str.wrap(54)), lambda: srep(sswr54_p().str.wrap(54)))
 
-# ---------- D.pivot_table margins list 49values / D.cov n=54含缺失 ddof=2 ----------
+# ---------- D.pivot_table margins list 50values / D.cov n=55含缺失 ddof=2 ----------
 
-t("D.pivot_table margins list 49values", lambda: drep_n(dpivvv50_u().pivot_table(values=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", "v48", "v49"], index="A", columns="B", aggfunc=["sum", "mean"], margins=True)), lambda: drep_n(dpivvv50_p().pivot_table(values=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", "v48", "v49"], index="A", columns="B", aggfunc=["sum", "mean"], margins=True)))
-t("D.cov n=54含缺失 ddof=2", lambda: drep_n(dcmixn54d2_u().cov(ddof=2)), lambda: drep_n(dcmixn54d2_p().cov(ddof=2)))
+t("D.pivot_table margins list 50values", lambda: drep_n(dpivvv51_u().pivot_table(values=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", "v48", "v49", "v50"], index="A", columns="B", aggfunc=["sum", "mean"], margins=True)), lambda: drep_n(dpivvv51_p().pivot_table(values=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39", "v40", "v41", "v42", "v43", "v44", "v45", "v46", "v47", "v48", "v49", "v50"], index="A", columns="B", aggfunc=["sum", "mean"], margins=True)))
+t("D.cov n=55含缺失 ddof=2", lambda: drep_n(dcmixn55d2_u().cov(ddof=2)), lambda: drep_n(dcmixn55d2_p().cov(ddof=2)))
 
-# ---------- S.resample W-MON 十二点三周 / D.stack 56行+2列 level=1 ----------
+# ---------- S.resample W-MON 十二点三周 / D.stack 57行+2列 level=1 ----------
 
 t("S.resample W-MON 十二点三周", lambda: srep_r(srwmon12_u().resample("W-MON").mean()), lambda: srep_r(srwmon12_p().resample("W-MON").mean()))
-t("D.stack 56行+2列 level=1", lambda: drep_n(dst5621_u().stack(level=1)), lambda: drep_n(dst5621_p().stack(level=1)))
+t("D.stack 57行+2列 level=1", lambda: drep_n(dst5721_u().stack(level=1)), lambda: drep_n(dst5721_p().stack(level=1)))
 
-# ---------- SGB.agg 55 lambda / S.str.strip 中文+emoji+符号+数字+标点+特殊42 ----------
+# ---------- SGB.agg 56 lambda / S.str.strip 中文+emoji+符号+数字+标点+特殊43 ----------
 
-t("SGB.agg 55 lambda", lambda: drep_n(sgag55l_u().groupby([0, 0, 1, 1]).agg([lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.median(), lambda x: x.sem(), lambda x: x.prod(), lambda x: x.count(), lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.var(), lambda x: x.skew(), lambda x: x.kurt(), lambda x: x.nunique(), lambda x: x.size(), lambda x: x.max() - x.min(), lambda x: x.sum() / x.count(), lambda x: x.min() + x.max(), lambda x: x.std() + x.mean(), lambda x: x.max() * 2, lambda x: x.min() * 2, lambda x: x.mean() * 2, lambda x: x.count() + 1, lambda x: x.max() + 1, lambda x: x.min() + 1, lambda x: x.median() * 2, lambda x: x.prod() + 1, lambda x: x.count() * 2, lambda x: x.mean() + 1, lambda x: x.std() + 1, lambda x: x.var() + 1, lambda x: x.sem() + 1, lambda x: x.max() - x.min() + 1, lambda x: x.sum() * 2, lambda x: x.mean() * 3, lambda x: x.count() * 3, lambda x: x.size() + 1, lambda x: x.nunique() * 2, lambda x: x.std() * 2, lambda x: x.var() * 2, lambda x: x.sem() * 2, lambda x: x.prod() * 2, lambda x: x.count() * 3, lambda x: x.max() + 2, lambda x: x.min() + 2, lambda x: x.mean() + 2, lambda x: x.max() + 3, lambda x: x.min() + 3, lambda x: x.sum() + 4, lambda x: x.max() + 4, lambda x: x.min() + 4])), lambda: drep_n(sgag55l_p().groupby([0, 0, 1, 1]).agg([lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.median(), lambda x: x.sem(), lambda x: x.prod(), lambda x: x.count(), lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.var(), lambda x: x.skew(), lambda x: x.kurt(), lambda x: x.nunique(), lambda x: x.size(), lambda x: x.max() - x.min(), lambda x: x.sum() / x.count(), lambda x: x.min() + x.max(), lambda x: x.std() + x.mean(), lambda x: x.max() * 2, lambda x: x.min() * 2, lambda x: x.mean() * 2, lambda x: x.count() + 1, lambda x: x.max() + 1, lambda x: x.min() + 1, lambda x: x.median() * 2, lambda x: x.prod() + 1, lambda x: x.count() * 2, lambda x: x.mean() + 1, lambda x: x.std() + 1, lambda x: x.var() + 1, lambda x: x.sem() + 1, lambda x: x.max() - x.min() + 1, lambda x: x.sum() * 2, lambda x: x.mean() * 3, lambda x: x.count() * 3, lambda x: x.size() + 1, lambda x: x.nunique() * 2, lambda x: x.std() * 2, lambda x: x.var() * 2, lambda x: x.sem() * 2, lambda x: x.prod() * 2, lambda x: x.count() * 3, lambda x: x.max() + 2, lambda x: x.min() + 2, lambda x: x.mean() + 2, lambda x: x.max() + 3, lambda x: x.min() + 3, lambda x: x.sum() + 4, lambda x: x.max() + 4, lambda x: x.min() + 4])))
-t("S.str.strip 中文+emoji+符号+数字+标点+特殊42", lambda: srep(ssshcs43_u().str.strip("!@#?0123456789.,;:")), lambda: srep(ssshcs43_p().str.strip("!@#?0123456789.,;:")))
+t("SGB.agg 56 lambda", lambda: drep_n(sgag56l_u().groupby([0, 0, 1, 1]).agg([lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.median(), lambda x: x.sem(), lambda x: x.prod(), lambda x: x.count(), lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.var(), lambda x: x.skew(), lambda x: x.kurt(), lambda x: x.nunique(), lambda x: x.size(), lambda x: x.max() - x.min(), lambda x: x.sum() / x.count(), lambda x: x.min() + x.max(), lambda x: x.std() + x.mean(), lambda x: x.max() * 2, lambda x: x.min() * 2, lambda x: x.mean() * 2, lambda x: x.count() + 1, lambda x: x.max() + 1, lambda x: x.min() + 1, lambda x: x.median() * 2, lambda x: x.prod() + 1, lambda x: x.count() * 2, lambda x: x.mean() + 1, lambda x: x.std() + 1, lambda x: x.var() + 1, lambda x: x.sem() + 1, lambda x: x.max() - x.min() + 1, lambda x: x.sum() * 2, lambda x: x.mean() * 3, lambda x: x.count() * 3, lambda x: x.size() + 1, lambda x: x.nunique() * 2, lambda x: x.std() * 2, lambda x: x.var() * 2, lambda x: x.sem() * 2, lambda x: x.prod() * 2, lambda x: x.count() * 3, lambda x: x.max() + 2, lambda x: x.min() + 2, lambda x: x.mean() + 2, lambda x: x.max() + 3, lambda x: x.min() + 3, lambda x: x.sum() + 4, lambda x: x.max() + 4, lambda x: x.min() + 4, lambda x: x.mean() + 4])), lambda: drep_n(sgag56l_p().groupby([0, 0, 1, 1]).agg([lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.median(), lambda x: x.sem(), lambda x: x.prod(), lambda x: x.count(), lambda x: x.sum(), lambda x: x.max(), lambda x: x.min(), lambda x: x.mean(), lambda x: x.std(), lambda x: x.var(), lambda x: x.skew(), lambda x: x.kurt(), lambda x: x.nunique(), lambda x: x.size(), lambda x: x.max() - x.min(), lambda x: x.sum() / x.count(), lambda x: x.min() + x.max(), lambda x: x.std() + x.mean(), lambda x: x.max() * 2, lambda x: x.min() * 2, lambda x: x.mean() * 2, lambda x: x.count() + 1, lambda x: x.max() + 1, lambda x: x.min() + 1, lambda x: x.median() * 2, lambda x: x.prod() + 1, lambda x: x.count() * 2, lambda x: x.mean() + 1, lambda x: x.std() + 1, lambda x: x.var() + 1, lambda x: x.sem() + 1, lambda x: x.max() - x.min() + 1, lambda x: x.sum() * 2, lambda x: x.mean() * 3, lambda x: x.count() * 3, lambda x: x.size() + 1, lambda x: x.nunique() * 2, lambda x: x.std() * 2, lambda x: x.var() * 2, lambda x: x.sem() * 2, lambda x: x.prod() * 2, lambda x: x.count() * 3, lambda x: x.max() + 2, lambda x: x.min() + 2, lambda x: x.mean() + 2, lambda x: x.max() + 3, lambda x: x.min() + 3, lambda x: x.sum() + 4, lambda x: x.max() + 4, lambda x: x.min() + 4, lambda x: x.mean() + 4])))
+t("S.str.strip 中文+emoji+符号+数字+标点+特殊43", lambda: srep(ssshcs44_u().str.strip("!@#?0123456789.,;:")), lambda: srep(ssshcs44_p().str.strip("!@#?0123456789.,;:")))
 
-# ---------- D.cov n=55 无缺失 ddof=54 / S.str.title 拉脱维亚文 ----------
+# ---------- D.cov n=56 无缺失 ddof=55 / S.str.title 立陶宛文 ----------
 
-t("D.cov n=55 无缺失 ddof=54", lambda: drep_n(dcn55d54_u().cov(ddof=54)), lambda: drep_n(dcn55d54_p().cov(ddof=54)))
-t("S.str.title 拉脱维亚文", lambda: srep(stlv_u().str.title()), lambda: srep(stlv_p().str.title()))
+t("D.cov n=56 无缺失 ddof=55", lambda: drep_n(dcn56d55_u().cov(ddof=55)), lambda: drep_n(dcn56d55_p().cov(ddof=55)))
+t("S.str.title 立陶宛文", lambda: srep(stlt_u().str.title()), lambda: srep(stlt_p().str.title()))
 
-# ---------- D.unstack 55行+3列 level=2 / S.resample W 十二点三周 ----------
+# ---------- D.unstack 56行+3列 level=2 / S.resample W 十二点三周 ----------
 
-t("D.unstack 55行+3列 level=2", lambda: drep_n(duns553l2_u().unstack(level=2)), lambda: drep_n(duns553l2_p().unstack(level=2)))
+t("D.unstack 56行+3列 level=2", lambda: drep_n(duns563l2_u().unstack(level=2)), lambda: drep_n(duns563l2_p().unstack(level=2)))
 t("S.resample W 十二点三周", lambda: srep_r(srw12wk_u().resample("W").mean()), lambda: srep_r(srw12wk_p().resample("W").mean()))
 
-# ---------- D.cov n=56 含缺失 ddof=1 / S.cov 全有效列 ddof=52 ----------
+# ---------- D.cov n=57 含缺失 ddof=1 / S.cov 全有效列 ddof=53 ----------
 
-t("D.cov n=56 含缺失 ddof=1", lambda: drep_n(dcmixn56d1_u().cov(ddof=1)), lambda: drep_n(dcmixn56d1_p().cov(ddof=1)))
-t("S.cov 全有效列 ddof=52", lambda: round(norm(scovall52_u()[0].cov(scovall52_u()[1], ddof=52)), 10), lambda: round(norm(scovall52_p()[0].cov(scovall52_p()[1], ddof=52)), 10))
+t("D.cov n=57 含缺失 ddof=1", lambda: drep_n(dcmixn57d1_u().cov(ddof=1)), lambda: drep_n(dcmixn57d1_p().cov(ddof=1)))
+t("S.cov 全有效列 ddof=53", lambda: round(norm(scovall53_u()[0].cov(scovall53_u()[1], ddof=53)), 10), lambda: round(norm(scovall53_p()[0].cov(scovall53_p()[1], ddof=53)), 10))
 
-# ---------- DGB.transform(cummin) str 白名单内名称验证 ----------
+# ---------- DGB.transform(cummax) str 白名单内名称验证 ----------
 
-t("DGB.transform(cummin) str", lambda: drep_n(dgbtscs50_u().groupby("g").transform("cummin")), lambda: drep_n(dgbtscs50_p().groupby("g").transform("cummin")))
+t("DGB.transform(cummax) str", lambda: drep_n(dgbtscs51_u().groupby("g").transform("cummax")), lambda: drep_n(dgbtscs51_p().groupby("g").transform("cummax")))
 
 print()
 print(f"TOTAL FAILS: {len(FAILS)}")
@@ -552,9 +552,9 @@ print(f"FAIL 清单: {FAILS}")
 '''
     parts.append(tlines)
 
-    with open("testing/verify/behavior_probe_round152.py", "w", encoding="utf-8") as f:
+    with open("testing/verify/behavior_probe_round153.py", "w", encoding="utf-8") as f:
         f.write("".join(parts))
-    print("written behavior_probe_round152.py")
+    print("written behavior_probe_round153.py")
 
 
 if __name__ == "__main__":

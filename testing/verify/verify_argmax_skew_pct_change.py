@@ -261,11 +261,11 @@ def test_pct_change_correctness():
         assert v == 0.0 or (isinstance(v, float) and abs(v) < 1e-9), f"位置 {i} 应为 0.0, got {v!r}"
     print("  periods=0 → 全 0.0 ✓")
 
-    # 前值为 0 → None
+    # 前值为 0 → inf（5/0=inf，pandas numpy 浮点除语义一致）
     s_zero = Series([0, 5, 10], name="x", dtype="int64")
     r_zero = s_zero.pct_change(1)
     assert r_zero.values[0] is None
-    assert r_zero.values[1] is None  # 前值为 0
+    assert r_zero.values[1] == float("inf")  # 前值为 0 → 5/0 = inf（与 pandas 一致）
     assert r_zero.values[2] == 1.0  # (10-5)/5
     print(f"  前值为 0: {r_zero.values} ✓")
 

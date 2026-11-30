@@ -1308,6 +1308,13 @@ class DataFrameGroupBy:
                 raise ValueError(
                     f"'{func}' is not a valid function name for transform(name)"
                 )
+            if func == "cumcount":
+                # pandas 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行），非 DataFrame
+                vals = [None] * self._df._nrows
+                for key, idxs in self._groups.items():
+                    for j, idx in enumerate(idxs):
+                        vals[idx] = j
+                return Series(vals, index=list(self._df._index))
             other_cols = [c for c in self._df._columns if c not in self._by]
             result: Dict[str, list] = {
                 c: [None] * self._df._nrows for c in other_cols
