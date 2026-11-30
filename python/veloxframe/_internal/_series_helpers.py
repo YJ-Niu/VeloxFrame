@@ -393,36 +393,39 @@ def _to_python_list_with_dt(data: Any):
     if not hasattr(data, "__iter__"):
         raise TypeError(f"Cannot convert {type(data).__name__} to Series")
 
+    raw_list = data if isinstance(data, (list, tuple)) else list(data)
+    # 内联逐元素转换（消除闭包列表推导的逐元素函数调用开销）：
+    # 常见基础类型直接 append，仅 datetime/timedelta 走转换，子类经 isinstance 回落
+    out = []
+    append = out.append
     has_dt = False
-    td_items: list = []
+    has_td = False
+    td_items: list = []  # 位置对齐（None 占位），首个 timedelta 出现时回填前导
     tz_infos: set = set()
-
-    def _conv(v):
-        nonlocal has_dt
+    for v in raw_list:
         t = type(v)
         if v is None or t is int or t is float or t is str or t is bool:
-            return v
-        if t is timedelta:
+            append(v)
+            if has_td:
+                td_items.append(None)
+        elif t is timedelta or isinstance(v, timedelta):
+            if not has_td:
+                has_td = True
+                td_items = [None] * len(out)  # 回填前导占位
             td_items.append(v)
-            return _format_timedelta(v)
-        if t is datetime or t is date:
-            has_dt = True
-            if t is datetime and v.tzinfo is not None:
-                tz_infos.add(v.tzinfo)
-            return _to_iso(v)
-        if isinstance(v, (datetime, date, timedelta)):
-            # datetime/date/timedelta 子类
-            if isinstance(v, timedelta):
-                td_items.append(v)
-                return _format_timedelta(v)
+            append(_format_timedelta(v))
+        elif t is datetime or t is date or isinstance(v, (datetime, date)):
             has_dt = True
             if isinstance(v, datetime) and v.tzinfo is not None:
                 tz_infos.add(v.tzinfo)
-            return _to_iso(v)
-        return v
-
-    raw_list = data if isinstance(data, (list, tuple)) else list(data)
-    return [_conv(v) for v in raw_list], has_dt, td_items, tz_infos, raw_list
+            if has_td:
+                td_items.append(None)
+            append(_to_iso(v))
+        else:
+            append(v)
+            if has_td:
+                td_items.append(None)
+    return out, has_dt, td_items, tz_infos, raw_list
 
 
 def _to_python_list_and_index(data: Any, index=None):

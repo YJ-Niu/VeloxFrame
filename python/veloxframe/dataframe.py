@@ -264,40 +264,63 @@ class DataFrame:
                         col_dtype_overrides[str(k)] = "timedelta64[us]"
         self._col_object_values: Dict[str, list] = {}  # 混合类型列的原始值缓存
         for c, vs in zip(str_col_names, col_values):
-            # 检测 datetime 列（在 _convert_to_basic 转换前）
+            # 检测列级 dtype（单遍扫描：all-datetime / all-timedelta / 混合 / 全基础类型），
+            # 替代原 non_null 列表 + 多次 all() / 循环的多遍扫描
             col_dtype = norm_dtype
+            all_basic = True  # 与 _convert_to_basic 原样返回条件一致（None 或 int/float/str/bool 及子类）
             if col_dtype is None:
-                # 自动检测 datetime 列
-                non_null = [v for v in vs if v is not None]
-                if non_null and all(
-                    isinstance(v, datetime) and not isinstance(v, bool)
-                    for v in non_null
-                ):
+                has_non_null = False
+                all_dt = True
+                all_td = True
+                has_numeric = False
+                has_other = False
+                for v in vs:
+                    if v is None:
+                        continue
+                    has_non_null = True
+                    t = type(v)
+                    if all_dt and not (t is datetime or isinstance(v, datetime)):
+                        all_dt = False
+                    if all_td and not (t is timedelta or isinstance(v, timedelta)):
+                        all_td = False
+                    if all_basic and not (
+                        t is int
+                        or t is float
+                        or t is str
+                        or t is bool
+                        or isinstance(v, (int, float, str, bool))
+                    ):
+                        all_basic = False
+                    if t is bool:
+                        has_other = True
+                    elif t is int or t is float:
+                        has_numeric = True
+                    elif isinstance(v, bool):
+                        has_other = True
+                    elif isinstance(v, (int, float)):
+                        has_numeric = True
+                    else:
+                        has_other = True
+                    if (
+                        not all_dt
+                        and not all_td
+                        and has_numeric
+                        and has_other
+                        and not all_basic
+                    ):
+                        # 各判定均已定型，无需继续扫描
+                        break
+                if has_non_null and all_dt:
                     col_dtype = "datetime64[us]"
                     col_dtype_overrides[c] = "datetime64[us]"
-                elif non_null and all(isinstance(v, timedelta) for v in non_null):
+                elif has_non_null and all_td:
                     col_dtype = "timedelta64[us]"
                     col_dtype_overrides[c] = "timedelta64[us]"
-                elif non_null:
-                    # 检测混合类型列（int/float + str），缓存原始值以便后续还原
-                    has_numeric = False
-                    has_other = False
-                    for v in non_null:
-                        if isinstance(v, bool):
-                            has_other = True
-                        elif isinstance(v, (int, float)):
-                            has_numeric = True
-                        elif isinstance(v, str):
-                            has_other = True
-                        else:
-                            has_other = True
-                        if has_numeric and has_other:
-                            # 已确定为混合列，无需继续扫描
-                            break
-                    if has_numeric and has_other:
-                        self._col_object_values[c] = list(vs)
-                        col_dtype = "object"
-                        col_dtype_overrides[c] = "object"
+                elif has_numeric and has_other:
+                    # 混合类型列（int/float + 其他），缓存原始值以便后续还原
+                    self._col_object_values[c] = list(vs)
+                    col_dtype = "object"
+                    col_dtype_overrides[c] = "object"
             # 根据 dtype 预转换值，避免 Rust 端类型不匹配
             if col_dtype == "bool":
                 vs = [bool(v) if v is not None else None for v in vs]
@@ -308,13 +331,11 @@ class DataFrame:
             elif col_dtype == "object":
                 # 混合类型列：转换为字符串供 Rust 层存储，原始值保留在 _col_object_values
                 vs = [str(v) if v is not None else None for v in vs]
-            elif col_dtype and col_dtype.startswith("datetime64"):
-                # datetime 列：转换为 ISO 字符串供 Rust 层存储，
-                # 同时保留 datetime 对象供 Series 构造函数检测 dtype
-                vs = _convert_list_to_basic(vs)
-            elif col_dtype and col_dtype.startswith("timedelta64"):
-                vs = _convert_list_to_basic(vs)
+            elif col_dtype is None and all_basic:
+                # 元素皆基础类型（或 None）：Rust 端可直接接受，跳过逐元素转换
+                pass
             else:
+                # datetime/timedelta/非基础类型（或用户指定特殊 dtype）→ 转基础类型
                 vs = _convert_list_to_basic(vs)
             converted_vs = vs
             rust_series_list.append(_PySeries(converted_vs, c, dtype=col_dtype))
@@ -1836,6 +1857,41 @@ class DataFrame:
                 s._dtype_str = "datetime64[us]"
                 # 同步 _dt_values 缓存以支持 .dt 访问器
                 s._dt_values = list(restored)
+                return s
+            if override == "timedelta64[us]":
+                # timedelta 列在 Rust 层以格式化字符串存储（"N days HH:MM:SS[.ffffff]"），
+                # 这里还原为 timedelta 对象以支持 .dt 访问器；存储保持原字符串（显示不变）
+                from datetime import timedelta as _td_cls
+
+                def _parse_td_str(s):
+                    d = 0
+                    if " days " in s:
+                        dpart, s = s.split(" days ", 1)
+                        d = int(dpart)
+                    elif s.endswith(" days"):
+                        return _td_cls(days=int(s[:-5].strip()))
+                    us = 0
+                    if "." in s:
+                        s, usec = s.split(".", 1)
+                        us = int(usec)
+                    h, m, sec = (int(x) for x in s.split(":"))
+                    return _td_cls(days=d, hours=h, minutes=m, seconds=sec, microseconds=us)
+
+                restored = []
+                for v in vals:
+                    if v is None:
+                        restored.append(None)
+                    elif isinstance(v, _td_cls):
+                        restored.append(v)
+                    else:
+                        try:
+                            restored.append(_parse_td_str(str(v)))
+                        except (ValueError, TypeError):
+                            restored.append(v)
+                s = Series(vals, name=name, dtype="object", index=self._index)
+                s._dtype_str = "timedelta64[us]"
+                # 同步 _td_values 缓存以支持 .dt 访问器
+                s._td_values = restored
                 return s
             s = Series(vals, name=name, dtype="object", index=self._index)
             s._dtype_str = override
