@@ -166,10 +166,7 @@ impl Series {
         reverse: bool,
         fill_value: Option<f64>,
     ) -> Option<Series> {
-        if !matches!(
-            op,
-            "add" | "sub" | "mul" | "truediv" | "floordiv" | "mod"
-        ) {
+        if !matches!(op, "add" | "sub" | "mul" | "truediv" | "floordiv" | "mod") {
             return None;
         }
         let n = self.len();
@@ -247,8 +244,10 @@ impl Series {
             });
 
         let data = if can_be_int {
-            let int_vec: Vec<Option<i64>> =
-                float_result.par_iter().map(|opt| opt.map(|v| v as i64)).collect();
+            let int_vec: Vec<Option<i64>> = float_result
+                .par_iter()
+                .map(|opt| opt.map(|v| v as i64))
+                .collect();
             ColumnData::Int(int_vec)
         } else {
             ColumnData::Float(float_result)

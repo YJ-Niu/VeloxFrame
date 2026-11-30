@@ -841,8 +841,13 @@ impl PySeries {
         let scalar_is_int = !scalar.is_instance_of::<PyFloat>();
         let op_owned = op.to_string();
         let result = py.detach(|| {
-            self.inner
-                .elementwise_arith_scalar(scalar_f64, scalar_is_int, &op_owned, reverse, fill_value)
+            self.inner.elementwise_arith_scalar(
+                scalar_f64,
+                scalar_is_int,
+                &op_owned,
+                reverse,
+                fill_value,
+            )
         });
         result.map(|inner| PySeries { inner })
     }
