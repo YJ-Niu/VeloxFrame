@@ -3671,6 +3671,75 @@ veloxframe/
 
 ---
 
+### 8.58 行为层深度对齐：D.cov 54 列混合 + S.cov n-ddof≤0 + **cumsum str 路径修复**（2026-11-30 第一百五十轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round150.py`（19 项：D.cov 54 列混合缺失 has_missing_global（149 轮后 54 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb、风险项）、S.cov n=52 ddof=52 含 None（149 轮后 n-ddof=0 num≠0、风险项）、D.corr 53 列含 51 全缺失 kendall（149 轮后 53 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa、风险项）、DGB.transform list 含 18 str+2 callable 混合（149 轮后深度混合+白名单、风险项）、D.stack MI 列 54 级 level=5（149 轮后 54 级、风险项）、S.str.wrap width=51（149 轮后 width=51、风险项）、D.pivot_table margins aggfunc=list values=list 47 values 含 v47（150 轮后 47 values 字典序验证、风险项）、D.cov n=52 含缺失 ddof=2 混合（149 轮后确认、风险项）、S.resample 'W-MON' 十二点三周（149 轮后深度、风险项）、D.stack MI 行 54 级+MI 列 2 级 level=1（150 轮后 54 级行、风险项）、SGB.agg 53 lambda（150 轮后 53 lambda、风险项）、S.str.strip Unicode 混合中文+emoji+符号+数字+标点+特殊40（150 轮后深度、风险项）、D.cov n=53 无缺失 ddof=52（150 轮后确认、风险项）、S.str.title 混合 Unicode 多语言含爱沙尼亚文（150 轮后爱沙尼亚文、风险项）、D.unstack MI 行 53 级+MI 列 3 级 level=2（150 轮后 53 级行、风险项）、S.resample 'W' 十二点三周（150 轮后十二点、风险项）、D.cov n=54 含缺失 ddof=1（150 轮后 n=54、风险项）、S.cov 全有效列 ddof=50（150 轮后确认、风险项）、DGB.transform(cumsum) str 白名单内名称验证（150 轮新增、验证 cumsum str 路径支持性、per-row 变换语义、风险项、**150 轮修复**）。**首轮实证发现 1 项差异**（transform(cumsum) str 路径缺口，DGB/SGB 双侧）、修复后 **19/19 全绿**（全量括号配平扫描通过、无缺括号、编译 OK、fixture 名预检干净 18 定义 + 19 调用）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 54 列混合缺失**：has_missing_global（b,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,bb,cc,dd,ee,ff,gg,hh,ii,jj,kk,ll,mm,nn,oo,pp,qq,rr,ss,tt,uu,vv,ww,xx,yy,zz,aaa,bbb 有缺失）→ 全体 ddof=1（54x54 矩阵、对角 [247.5, 240.4985, 990.0]）
+- **`S.cov` n=52 ddof=52（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=52 有效对 [1..52]/[2..104]、num=2652→inf）
+- **`D.cov` n=53 无缺失 ddof=52**：[[12402.0, 24804.0], [24804.0, 49608.0]]（ddof 参数、n-ddof=1、a,a=12402.0、b,b=49608.0）
+- **`DGB/SGB.transform('cumsum')` str 路径（150 轮缺口 → 修复）**：原 us `[None,None,None,None]` vs pd `[1.0,3.0,3.0,13.0]`（组内 per-row 累计和 [1,2]→[1,3]、[3,10]→[3,13]）；cumsum 是 transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播），原 DGB/SGB transform str 分支均为 reduce+广播（`_agg_single('cumsum')` 无分支→None→广播）。修复后 us= pd `[1.0,3.0,3.0,13.0]`、含缺失 skipna 语义 `[1.0,None,3.0,13.0]`=pd、reduction 名 sum/mean 不受影响
+
+**修复项（1 项，双类）**：
+1. **DGB/SGB.transform str 分支加 cumsum per-row 变换**（`dataframe_groupby.py` :1258 `DGB.transform` + `series_groupby.py` :1186 `SGB.transform`，150 轮）：pd `transform('cumsum')` str 路径需组内 per-row 累计和（结果长度=组长度、非 reduce+广播），原 DGB/SGB transform str 分支均为 reduce+广播（`_agg_single('cumsum')` 无 cumsum 分支落入 else→None、全组广播 None）。修复两处同构：① DGB.transform str 分支加 `if func in ("cumsum",)` 分支（per-row：`sub_s=self._df.iloc[idxs][c]`、`rvals=sub_s.cumsum().values`、`result[c][idx]=rvals[j]` 逐行写回），else 保留 reduce+广播；② SGB.transform str 分支同加 cumsum 分支（per-row：`sub_vals=[v for _,v in items]`、`sub_idx=[pos for pos,_ in items]`、`sub_s=Series(sub_vals,index=sub_idx)`、`rvals=sub_s.cumsum().values`、`result[pos]=rvals[j]` 逐行写回、early return），reduce 分支保留。验证：`DGB/SGB.transform(cumsum)` [1.0,3.0,3.0,13.0]=pd、含缺失 [1.0,None,3.0,13.0]=pd、`transform(sum/mean)` reduction 名不受影响、探针 19/19 全绿、四套回归 + 冒烟无回归。
+
+**行为面确认（18 项一次通过 + 1 项修复后通过）**：D.cov 54 列混合缺失（has_missing_global 全体 ddof=1、54 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb、单字母+双字母+三字母列名）、S.cov n=52 ddof=52（inf、100 轮修复）、D.corr 53 列含 51 全缺失 kendall（a/a=c/c=1.0 余 nan）、DGB.transform 18str+2callable（size 115 轮 + nunique 117 轮 + first 118 轮 + last 119 轮 + prod 119 轮 + idxmin/idxmax 120 轮 + median 133 轮 + count 134 轮 + std 130 轮 + var 131 轮 + sem 132 轮 + skew 135 轮 + kurt 136 轮 + quantile 148 轮 + all/any 149 轮验证、白名单 114 轮、skew/kurt 经 Rust fast path）、D.stack MI 列 54 级 level=5（中间层 stack）、S.str.wrap width=51、D.pivot_table margins list 47values（v 维度字典序 v1<v10<v11<v12<v13<v14<v15<v16<v17<v18<v19<v20<v21<v22<v23<v24<v25<v26<v27<v28<v29<v30<v31<v32<v33<v34<v35<v36<v37<v38<v39<v40<v41<v42<v43<v44<v45<v46<v47<v2，113 轮修复验证）、D.cov n=52 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 十二点三周（周一周 3 桶）、D.stack 54 行+2 列 level=1（96 轮修复验证）、SGB.agg 53 lambda（['<lambda_0>'..'<lambda_52>']，含 nunique/size callable + max-min range + sum/count inline mean + min+max + std+mean + max*2 + min*2 + mean*2 + count+1 + max+1 + min+1 + median*2 + prod+1 + count*2 + mean+1 + std+1 + var+1 + sem+1 + max-min+1 + sum*2 + mean*3 + count*3 + size+1 + nunique*2 + std*2 + var*2 + sem*2 + prod*2 + count*3 + max+2 + min+2 + mean+2 + max+3 + min+3 + sum+4）、S.str.strip 中文+emoji+符号+数字+标点+特殊40（'!@#?0123456789.,;:' 字符集+中文+emoji 🌩+数字+标点）、D.cov n=53 无缺失 ddof=52（12402.0,24804.0,49608.0）、S.str.title 爱沙尼亚文（tere maailm hello world → Tere Maailm Hello World 爱沙尼亚文有大小写逐词首字母大写、café latte → Café Latte）、D.unstack 53 行+3 列 level=2、S.resample W 十二点三周（3 桶）、D.cov n=54 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=50（round 10 位容差）、**DGB.transform(cumsum) str（150 轮修复：组内 per-row 累计和 [1.0,3.0,3.0,13.0]）**
+
+**生成器修正**：`_gen_round150.py` 通用函数 `col_dict`/`mkcol` 的 letters 列表补 "bbb" 至 54 元素（replace_all 一次修正两处，避免 54 列越界）。
+
+**rsync**：dataframe_groupby.py + series_groupby.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
+### 8.59 行为层深度对齐：D.cov 55 列混合 + S.cov n-ddof≤0 + **cumprod str 路径修复**（2026-11-30 第一百五十一轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round151.py`（19 项：D.cov 55 列混合缺失 has_missing_global（150 轮后 55 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc、风险项）、S.cov n=53 ddof=53 含 None（150 轮后 n-ddof=0 num≠0、风险项）、D.corr 54 列含 52 全缺失 kendall（150 轮后 54 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb、风险项）、DGB.transform list 含 18 str+2 callable 混合（150 轮后深度混合+白名单、风险项）、D.stack MI 列 55 级 level=5（150 轮后 55 级、风险项）、S.str.wrap width=52（150 轮后 width=52、风险项）、D.pivot_table margins aggfunc=list values=list 48 values 含 v48（151 轮后 48 values 字典序验证、风险项）、D.cov n=53 含缺失 ddof=2 混合（150 轮后确认、风险项）、S.resample 'W-MON' 十二点三周（150 轮后深度、风险项）、D.stack MI 行 55 级+MI 列 2 级 level=1（151 轮后 55 级行、风险项）、SGB.agg 54 lambda（151 轮后 54 lambda、风险项）、S.str.strip Unicode 混合中文+emoji+符号+数字+标点+特殊41（151 轮后深度、风险项）、D.cov n=54 无缺失 ddof=53（151 轮后确认、风险项）、S.str.title 混合 Unicode 多语言含斯洛文尼亚文（151 轮后斯洛文尼亚文、风险项）、D.unstack MI 行 54 级+MI 列 3 级 level=2（151 轮后 54 级行、风险项）、S.resample 'W' 十二点三周（151 轮后十二点、风险项）、D.cov n=55 含缺失 ddof=1（151 轮后 n=55、风险项）、S.cov 全有效列 ddof=51（151 轮后确认、风险项）、DGB.transform(cumprod) str 白名单内名称验证（151 轮新增、验证 cumprod str 路径支持性、per-row 变换语义、风险项、**151 轮修复**）。**首轮实证发现 1 项差异**（transform(cumprod) str 路径缺口，DGB/SGB 双侧）、修复后 **19/19 全绿**（全量括号配平扫描通过、无缺括号、编译 OK、fixture 名预检干净 18 定义 + 19 调用）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 55 列混合缺失**：has_missing_global（b,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,bb,cc,dd,ee,ff,gg,hh,ii,jj,kk,ll,mm,nn,oo,pp,qq,rr,ss,tt,uu,vv,ww,xx,yy,zz,aaa,bbb,ccc 有缺失）→ 全体 ddof=1（55x55 矩阵、对角 [256.6667, 249.4986, 1026.6667]）
+- **`S.cov` n=53 ddof=53（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=53 有效对 [1..53]/[2..106]、num=2756→inf）
+- **`D.cov` n=54 无缺失 ddof=53**：[[13117.5, 26235.0], [26235.0, 52470.0]]（ddof 参数、n-ddof=1、a,a=13117.5、b,b=52470.0）
+- **`DGB/SGB.transform('cumprod')` str 路径（151 轮缺口 → 修复）**：原 us `[None,None,None,None]` vs pd `[1.0,2.0,3.0,30.0]`（组内 per-row 累计积 [1,2]→[1,2]、[3,10]→[3,30]）；cumprod 是 transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播），原 DGB/SGB transform str 分支均为 reduce+广播（`_agg_single('cumprod')` 无分支→None→广播）。修复后 us= pd `[1.0,2.0,3.0,30.0]`、含缺失 skipna 语义 `[1.0,None,3.0,30.0]`=pd、cumsum 仍正常、reduction 名 sum 不受影响
+
+**修复项（1 项，双类，扩展 150 轮 cumsum 分支）**：
+1. **DGB/SGB.transform cumsum 分支扩展支持 cumprod per-row 变换**（`dataframe_groupby.py` :1258 `DGB.transform` + `series_groupby.py` :1186 `SGB.transform`，151 轮）：pd `transform('cumprod')` str 路径需组内 per-row 累计积（结果长度=组长度、非 reduce+广播），与 150 轮 cumsum 同类。修复两处同构：① DGB.transform str 分支 cumsum 分支条件 `("cumsum",)` → `("cumsum","cumprod")`，`sub_s.cumsum().values` → `(sub_s.cumsum() if func == "cumsum" else sub_s.cumprod()).values`；② SGB.transform str 分支同扩展（`(sub_s.cumsum() if func == "cumsum" else sub_s.cumprod()).values`），per-row 写回逻辑不变。验证：`DGB/SGB.transform(cumprod)` [1.0,2.0,3.0,30.0]=pd、含缺失 [1.0,None,3.0,30.0]=pd、`transform(cumsum)` 150 轮修复仍正常、`transform(sum)` reduction 名不受影响、探针 19/19 全绿、四套回归 + 冒烟无回归。
+
+**行为面确认（18 项一次通过 + 1 项修复后通过）**：D.cov 55 列混合缺失（has_missing_global 全体 ddof=1、55 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc、单字母+双字母+三字母列名）、S.cov n=53 ddof=53（inf、100 轮修复）、D.corr 54 列含 52 全缺失 kendall（a/a=c/c=1.0 余 nan）、DGB.transform 18str+2callable（size 115 轮 + nunique 117 轮 + first 118 轮 + last 119 轮 + prod 119 轮 + idxmin/idxmax 120 轮 + median 133 轮 + count 134 轮 + std 130 轮 + var 131 轮 + sem 132 轮 + skew 135 轮 + kurt 136 轮 + quantile 148 轮 + all/any 149 轮 + cumsum 150 轮验证、白名单 114 轮、skew/kurt 经 Rust fast path）、D.stack MI 列 55 级 level=5（中间层 stack）、S.str.wrap width=52、D.pivot_table margins list 48values（v 维度字典序 v1<v10<v11<v12<v13<v14<v15<v16<v17<v18<v19<v20<v21<v22<v23<v24<v25<v26<v27<v28<v29<v30<v31<v32<v33<v34<v35<v36<v37<v38<v39<v40<v41<v42<v43<v44<v45<v46<v47<v48<v2，113 轮修复验证）、D.cov n=53 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 十二点三周（周一周 3 桶）、D.stack 55 行+2 列 level=1（96 轮修复验证）、SGB.agg 54 lambda（['<lambda_0>'..'<lambda_53>']，含 nunique/size callable + max-min range + sum/count inline mean + min+max + std+mean + max*2 + min*2 + mean*2 + count+1 + max+1 + min+1 + median*2 + prod+1 + count*2 + mean+1 + std+1 + var+1 + sem+1 + max-min+1 + sum*2 + mean*3 + count*3 + size+1 + nunique*2 + std*2 + var*2 + sem*2 + prod*2 + count*3 + max+2 + min+2 + mean+2 + max+3 + min+3 + sum+4 + max+4）、S.str.strip 中文+emoji+符号+数字+标点+特殊41（'!@#?0123456789.,;:' 字符集+中文+emoji 🌪+数字+标点）、D.cov n=54 无缺失 ddof=53（13117.5,26235.0,52470.0）、S.str.title 斯洛文尼亚文（pozdravljen svet hello world → Pozdravljen Svet Hello World 斯洛文尼亚文有大小写逐词首字母大写、café latte → Café Latte）、D.unstack 54 行+3 列 level=2、S.resample W 十二点三周（3 桶）、D.cov n=55 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=51（round 10 位容差）、**DGB.transform(cumprod) str（151 轮修复：组内 per-row 累计积 [1.0,2.0,3.0,30.0]）**
+
+**生成器修正**：`_gen_round151.py` 通用函数 `col_dict`/`mkcol` 的 letters 列表补 "ccc" 至 55 元素（replace_all 一次修正两处，避免 55 列越界）。
+
+**rsync**：dataframe_groupby.py + series_groupby.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
+### 8.60 行为层深度对齐：D.cov 56 列混合 + S.cov n-ddof≤0 + **cummin str 路径修复**（2026-11-30 第一百五十二轮）
+
+**新行为探针**：`testing/verify/behavior_probe_round152.py`（19 项：D.cov 56 列混合缺失 has_missing_global（151 轮后 56 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc+ddd、风险项）、S.cov n=54 ddof=54 含 None（151 轮后 n-ddof=0 num≠0、风险项）、D.corr 55 列含 53 全缺失 kendall（151 轮后 55 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc、风险项）、DGB.transform list 含 18 str+2 callable 混合（151 轮后深度混合+白名单、风险项）、D.stack MI 列 56 级 level=5（151 轮后 56 级、风险项）、S.str.wrap width=53（151 轮后 width=53、风险项）、D.pivot_table margins aggfunc=list values=list 49 values 含 v49（152 轮后 49 values 字典序验证、风险项）、D.cov n=54 含缺失 ddof=2 混合（151 轮后确认、风险项）、S.resample 'W-MON' 十二点三周（151 轮后深度、风险项）、D.stack MI 行 56 级+MI 列 2 级 level=1（152 轮后 56 级行、风险项）、SGB.agg 55 lambda（152 轮后 55 lambda、风险项）、S.str.strip Unicode 混合中文+emoji+符号+数字+标点+特殊42（152 轮后深度、风险项）、D.cov n=55 无缺失 ddof=54（152 轮后确认、风险项）、S.str.title 混合 Unicode 多语言含拉脱维亚文（152 轮后拉脱维亚文、风险项）、D.unstack MI 行 55 级+MI 列 3 级 level=2（152 轮后 55 级行、风险项）、S.resample 'W' 十二点三周（152 轮后十二点、风险项）、D.cov n=56 含缺失 ddof=1（152 轮后 n=56、风险项）、S.cov 全有效列 ddof=52（152 轮后确认、风险项）、DGB.transform(cummin) str 白名单内名称验证（152 轮新增、验证 cummin str 路径支持性、per-row 变换语义、风险项、**152 轮修复**）。**首轮实证发现 1 项差异**（transform(cummin) str 路径缺口，DGB/SGB 双侧）、修复后 **19/19 全绿**（全量括号配平扫描通过、无缺括号、编译 OK、fixture 名预检干净 18 定义 + 19 调用）。
+
+**关键语义真值（pandas 3.1.1 实证）**：
+- **`D.cov` 56 列混合缺失**：has_missing_global（b,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,bb,cc,dd,ee,ff,gg,hh,ii,jj,kk,ll,mm,nn,oo,pp,qq,rr,ss,tt,uu,vv,ww,xx,yy,zz,aaa,bbb,ccc,ddd 有缺失）→ 全体 ddof=1（56x56 矩阵、对角 [266.0, 258.6653, 1064.0]）
+- **`S.cov` n=54 ddof=54（n-ddof=0）**：num≠0 → inf（100 轮修复验证、n=54 有效对 [1..54]/[2..108]、num=2860→inf）
+- **`D.cov` n=55 无缺失 ddof=54**：[[13860.0, 27720.0], [27720.0, 55440.0]]（ddof 参数、n-ddof=1、a,a=13860.0、b,b=55440.0）
+- **`DGB/SGB.transform('cummin')` str 路径（152 轮缺口 → 修复）**：原 us `[None,None,None,None]` vs pd `[1.0,1.0,3.0,3.0]`（组内 per-row 累计最小 [1,2]→[1,1]、[3,10]→[3,3]）；cummin 是 transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播），原 DGB/SGB transform str 分支均为 reduce+广播（`_agg_single('cummin')` 无分支→None→广播）。修复后 us= pd `[1.0,1.0,3.0,3.0]`、含缺失 skipna 语义 `[1.0,None,3.0,3.0]`=pd、cumsum/cumprod 仍正常、reduction 名 sum 不受影响
+
+**修复项（1 项，双类，扩展 150/151 轮 cumsum/cumprod 分支）**：
+1. **DGB/SGB.transform cumsum/cumprod 分支扩展支持 cummin per-row 变换**（`dataframe_groupby.py` :1258 `DGB.transform` + `series_groupby.py` :1186 `SGB.transform`，152 轮）：pd `transform('cummin')` str 路径需组内 per-row 累计最小（结果长度=组长度、非 reduce+广播），与 150/151 轮 cumsum/cumprod 同类。修复两处同构：① DGB.transform str 分支 cumsum/cumprod 分支条件 `("cumsum","cumprod")` → `("cumsum","cumprod","cummin")`，dispatch 加 `if func == "cumprod" else sub_s.cummin()`；② SGB.transform str 分支同扩展，per-row 写回逻辑不变。验证：`DGB/SGB.transform(cummin)` [1.0,1.0,3.0,3.0]=pd、含缺失 [1.0,None,3.0,3.0]=pd、`transform(cumsum/cumprod)` 150/151 轮修复仍正常、`transform(sum)` reduction 名不受影响、探针 19/19 全绿、四套回归 + 冒烟无回归。
+
+**行为面确认（18 项一次通过 + 1 项修复后通过）**：D.cov 56 列混合缺失（has_missing_global 全体 ddof=1、56 列 a..z+aa+bb+cc+dd+ee+ff+gg+hh+ii+jj+kk+ll+mm+nn+oo+pp+qq+rr+ss+tt+uu+vv+ww+xx+yy+zz+aaa+bbb+ccc+ddd、单字母+双字母+三字母列名）、S.cov n=54 ddof=54（inf、100 轮修复）、D.corr 55 列含 53 全缺失 kendall（a/a=c/c=1.0 余 nan）、DGB.transform 18str+2callable（size 115 轮 + nunique 117 轮 + first 118 轮 + last 119 轮 + prod 119 轮 + idxmin/idxmax 120 轮 + median 133 轮 + count 134 轮 + std 130 轮 + var 131 轮 + sem 132 轮 + skew 135 轮 + kurt 136 轮 + quantile 148 轮 + all/any 149 轮 + cumsum 150 轮 + cumprod 151 轮验证、白名单 114 轮、skew/kurt 经 Rust fast path）、D.stack MI 列 56 级 level=5（中间层 stack）、S.str.wrap width=53、D.pivot_table margins list 49values（v 维度字典序 v1<v10<v11<v12<v13<v14<v15<v16<v17<v18<v19<v20<v21<v22<v23<v24<v25<v26<v27<v28<v29<v30<v31<v32<v33<v34<v35<v36<v37<v38<v39<v40<v41<v42<v43<v44<v45<v46<v47<v48<v49<v2，113 轮修复验证）、D.cov n=54 含缺失 ddof=2（has_missing_global → ddof=1）、S.resample W-MON 十二点三周（周一周 3 桶）、D.stack 56 行+2 列 level=1（96 轮修复验证）、SGB.agg 55 lambda（['<lambda_0>'..'<lambda_54>']，含 nunique/size callable + max-min range + sum/count inline mean + min+max + std+mean + max*2 + min*2 + mean*2 + count+1 + max+1 + min+1 + median*2 + prod+1 + count*2 + mean+1 + std+1 + var+1 + sem+1 + max-min+1 + sum*2 + mean*3 + count*3 + size+1 + nunique*2 + std*2 + var*2 + sem*2 + prod*2 + count*3 + max+2 + min+2 + mean+2 + max+3 + min+3 + sum+4 + max+4 + min+4）、S.str.strip 中文+emoji+符号+数字+标点+特殊42（'!@#?0123456789.,;:' 字符集+中文+emoji 🌫+数字+标点）、D.cov n=55 无缺失 ddof=54（13860.0,27720.0,55440.0）、S.str.title 拉脱维亚文（labrītu pasaule hello world → Labrītu Pasaule Hello World 拉脱维亚文有大小写+特殊字符逐词首字母大写、café latte → Café Latte）、D.unstack 55 行+3 列 level=2、S.resample W 十二点三周（3 桶）、D.cov n=56 含缺失 ddof=1（has_missing_global → ddof=1）、S.cov 全有效列 ddof=52（round 10 位容差）、**DGB.transform(cummin) str（152 轮修复：组内 per-row 累计最小 [1.0,1.0,3.0,3.0]）**
+
+**生成器修正**：`_gen_round152.py` 通用函数 `col_dict`/`mkcol` 的 letters 列表补 "ddd" 至 56 元素（replace_all 一次修正两处，避免 56 列越界）。
+
+**rsync**：dataframe_groupby.py + series_groupby.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed** / probe **133/133** / smoke **0 FAILS**
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -3680,9 +3749,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~135     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2247    | ~8       | 98%     |
-| **总计**                 | **~2516** | **~28**  | **97%** |
+| 测试与验证               | ~138     | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~2301    | ~8       | 98%     |
+| **总计**                 | **~2570** | **~28**  | **97%** |
 
 ---
 

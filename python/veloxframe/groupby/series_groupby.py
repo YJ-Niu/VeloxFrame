@@ -1205,6 +1205,17 @@ class SeriesGroupBy:
                 raise ValueError(
                     f"'{func}' is not a valid function name for transform(name)"
                 )
+            if func in ("cumsum", "cumprod", "cummin", "cummax"):
+                # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                result = [None] * len(self._s)
+                for key, items in self._groups.items():
+                    sub_vals = [v for _, v in items]
+                    sub_idx = [pos for pos, _ in items]
+                    sub_s = Series(sub_vals, index=sub_idx, name=self._s.name)
+                    rvals = (sub_s.cumsum() if func == "cumsum" else sub_s.cumprod() if func == "cumprod" else sub_s.cummin() if func == "cummin" else sub_s.cummax()).values
+                    for j, pos in enumerate(sub_idx):
+                        result[pos] = rvals[j] if j < len(rvals) else None
+                return Series(result, name=self._s.name, index=self._s._index)
             agg_result = self._agg_single(func, *args, **kwargs)
             agg_map = dict(zip(agg_result._index or [], agg_result.values))
             result = [None] * len(self._s)

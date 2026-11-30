@@ -1312,12 +1312,12 @@ class DataFrameGroupBy:
             result: Dict[str, list] = {
                 c: [None] * self._df._nrows for c in other_cols
             }
-            if func in ("cumsum",):
+            if func in ("cumsum", "cumprod", "cummin", "cummax"):
                 # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 for c in other_cols:
                     for key, idxs in self._groups.items():
                         sub_s = self._df.iloc[idxs][c]
-                        rvals = sub_s.cumsum().values
+                        rvals = (sub_s.cumsum() if func == "cumsum" else sub_s.cumprod() if func == "cumprod" else sub_s.cummin() if func == "cummin" else sub_s.cummax()).values
                         for j, idx in enumerate(idxs):
                             result[c][idx] = rvals[j] if j < len(rvals) else None
             else:
