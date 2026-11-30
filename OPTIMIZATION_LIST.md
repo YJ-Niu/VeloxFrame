@@ -3796,6 +3796,35 @@ veloxframe/
 
 ---
 
+### 8.63 行为层深度对齐：transform transformation_kernel（diff/shift/pct_change）组内变换修复 + SGB 签名去 axis（2026-11-30）
+
+**动机**：延续持续任务（与 pandas 对齐、源码级对照 + 一次性综合验证）。**用户战略澄清（本轮）**：不要求与 pandas 逐类型 100% 相同（类型/内部表示可不同、可做得更好），核心是保证 **pandas 的用法在 veloxframe 也能用**（API/用法兼容 + 值正确）。
+
+**现状调研**：`diff`/`shift`/`pct_change` 在 `_TRANSFORM_KERNEL_ALLOWLIST` 34 名白名单内（不会 ValueError），但 DGB/SGB.transform 的 str 分支 per-row 变换只处理 `cum*`，diff/shift/pct_change 落入 **else（聚合+广播）**——语义错误（transform('diff') 返回全 None，非组内变换）。
+
+**语义实证（pandas 3.1.1）**：transform('diff'/'shift'/'pct_change') = **组内变换**（每组独立计算、每组首元素 nan），**支持参数透传**（transform('diff', 2) = 组内 diff(periods=2)、关键字 periods=2 同样），含 NaN 时组内参与。
+
+**修复项（2 文件 3 处）**：
+1. **DGB.transform per-row 分支补 diff/shift/pct_change**（`dataframe_groupby.py`）：条件从 `cum*` 扩到 `cum*+diff+shift+pct_change`，diff/shift/pct_change 调 `sub_s.diff/shift/pct_change(*args, **kwargs)`（透传参数）。
+2. **SGB.transform per-row 分支补 diff/shift/pct_change**（`series_groupby.py`）：同构（sub_vals→sub_s→调方法→按 sub_idx 写回）。
+3. **SGB.transform 签名去 axis**（`series_groupby.py`）：原 `transform(self, func, axis=0, *args, **kwargs)` 的多余 axis（pandas 无 axis）吞位置参数（transform('diff', 2) 的 2 进 axis 丢失）。改为 `transform(self, func, *args, **kwargs)`（对齐 pandas、支持位置参数）。grep 确认现有 transform 调用无一传位置 axis（全是 transform(func)/[list]/[dict]/lambda），去 axis 安全。
+
+**已知差异（记录不改、表示差异）**：我方 diff/shift 保留原 int 类型 + None（缺失），pandas 为 float + nan——属我方内部表示（缺失=None、保留 int），**pandas 用法可用且值正确**（norm 归一吸收），无需修复（符合"可不同、可更好"战略）。
+
+**一次性综合验证（新增 `testing/verify/transform_comprehensive.py`，22 项，22/22 全 PASS，TOTAL FAILS: 0）**：
+- SGB diff/shift/pct_change × 无参/位置参(2)/关键字参(periods=2)/负 periods(-1)（8 项）
+- SGB 含 NaN（diff/shift/pct_change，3 项）
+- SGB 多组（3 组，diff/shift/pct_change，3 项）
+- DGB 多列（diff/shift/pct_change × 无参/位置参/负 periods，5 项）
+- DGB 含 NaN（diff/shift/pct_change，3 项）
+- **结论**：pandas 的 transform('diff'/'shift'/'pct_change', N) 用法在 veloxframe 全部可用、组内变换值正确；逻辑组数/列数无关，一次性证明。
+
+**rsync**：dataframe_groupby.py / series_groupby.py 改动已 rsync 至 site-packages（保留 .so）。
+
+**回归**：parity **864 passed + 10 skipped** / api 套件 **129 passed**（SGB 去 axis 无影响） / probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T [vf异常] KeyError: 0、复跑稳定、非本轮引入） / smoke **0 FAILS** / 构建测试阶段（smoke_test + verify_*.py 6 文件）全绿。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
@@ -3805,9 +3834,9 @@ veloxframe/
 | Rust 层高性能 + 内存安全 | ~34      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~140     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2303    | ~8       | 98%     |
-| **总计**                 | **~2572** | **~28**  | **97%** |
+| 测试与验证               | ~141     | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~2304    | ~8       | 98%     |
+| **总计**                 | **~2573** | **~28**  | **97%** |
 
 ---
 

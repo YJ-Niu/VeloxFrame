@@ -1319,12 +1319,25 @@ class DataFrameGroupBy:
             result: Dict[str, list] = {
                 c: [None] * self._df._nrows for c in other_cols
             }
-            if func in ("cumsum", "cumprod", "cummin", "cummax"):
+            if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
                 # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 for c in other_cols:
                     for key, idxs in self._groups.items():
                         sub_s = self._df.iloc[idxs][c]
-                        rvals = (sub_s.cumsum() if func == "cumsum" else sub_s.cumprod() if func == "cumprod" else sub_s.cummin() if func == "cummin" else sub_s.cummax()).values
+                        if func == "cumsum":
+                            rvals = sub_s.cumsum().values
+                        elif func == "cumprod":
+                            rvals = sub_s.cumprod().values
+                        elif func == "cummin":
+                            rvals = sub_s.cummin().values
+                        elif func == "cummax":
+                            rvals = sub_s.cummax().values
+                        elif func == "diff":
+                            rvals = sub_s.diff(*args, **kwargs).values
+                        elif func == "shift":
+                            rvals = sub_s.shift(*args, **kwargs).values
+                        else:  # pct_change
+                            rvals = sub_s.pct_change(*args, **kwargs).values
                         for j, idx in enumerate(idxs):
                             result[c][idx] = rvals[j] if j < len(rvals) else None
             else:

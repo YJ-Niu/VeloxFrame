@@ -1183,13 +1183,12 @@ class SeriesGroupBy:
         """分组计数。"""
         return self._agg_single("count")
 
-    def transform(self, func, axis: int = 0, *args, **kwargs) -> Series:
-        """对每个分组应用函数并返回原始长度的 Series。
+    def transform(self, func, *args, **kwargs) -> Series:
+        """对每个分组应用函数并返回原始长度的 Series (pandas 3.1.1 签名，无 axis)。
 
         :param func: 可调用函数，或聚合函数名字符串 ('sum'/'mean' 等)
-        :param axis: 轴 (未使用，保持兼容性)
-        :param args: 传递给 func 的额外位置参数
-        :param kwargs: 传递给 func 的关键字参数
+        :param args: 传递给 func 的额外位置参数 (如 transform('diff', 2))
+        :param kwargs: 传递给 func 的额外关键字参数
         """
         if isinstance(func, (list, tuple)):
             # pandas 3.1.1: SeriesGroupBy.transform 尚不支持 list
@@ -1212,14 +1211,27 @@ class SeriesGroupBy:
                     for j, (pos, v) in enumerate(items):
                         result[pos] = j
                 return Series(result, name=self._s.name, index=self._s._index)
-            if func in ("cumsum", "cumprod", "cummin", "cummax"):
+            if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
                 # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 result = [None] * len(self._s)
                 for key, items in self._groups.items():
                     sub_vals = [v for _, v in items]
                     sub_idx = [pos for pos, _ in items]
                     sub_s = Series(sub_vals, index=sub_idx, name=self._s.name)
-                    rvals = (sub_s.cumsum() if func == "cumsum" else sub_s.cumprod() if func == "cumprod" else sub_s.cummin() if func == "cummin" else sub_s.cummax()).values
+                    if func == "cumsum":
+                        rvals = sub_s.cumsum().values
+                    elif func == "cumprod":
+                        rvals = sub_s.cumprod().values
+                    elif func == "cummin":
+                        rvals = sub_s.cummin().values
+                    elif func == "cummax":
+                        rvals = sub_s.cummax().values
+                    elif func == "diff":
+                        rvals = sub_s.diff(*args, **kwargs).values
+                    elif func == "shift":
+                        rvals = sub_s.shift(*args, **kwargs).values
+                    else:  # pct_change
+                        rvals = sub_s.pct_change(*args, **kwargs).values
                     for j, pos in enumerate(sub_idx):
                         result[pos] = rvals[j] if j < len(rvals) else None
                 return Series(result, name=self._s.name, index=self._s._index)
