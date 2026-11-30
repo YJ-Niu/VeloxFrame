@@ -1427,12 +1427,13 @@ class DataFrame:
     def _filter_with_mask(self, mask: list) -> "DataFrame":
         if len(mask) != self._nrows:
             raise ValueError(f"mask length {len(mask)} != nrows {self._nrows}")
+        mask_bool = [bool(x) for x in mask]
         cols = self._columns
         new_data = {}
         for c in cols:
             ser = self._inner.get_column(c)
-            new_data[c] = list(ser.filter([bool(x) for x in mask]).values)
-        new_index = [self._index[i] for i in range(self._nrows) if mask[i]]
+            new_data[c] = list(ser.filter(mask_bool).values)
+        new_index = [i for i, m in zip(self._index, mask_bool) if m]
         return DataFrame(new_data, index=new_index)
 
     def _cache_columns(self, columns: Optional[List[str]] = None) -> Dict[str, list]:
@@ -5265,12 +5266,9 @@ class DataFrame:
         )
 
         if orient == "dict":
-            # 使用嵌套字典推导式替代显式 for 循环
+            # 使用嵌套字典推导式替代显式 for 循环；内层 zip 为 C 级迭代
             return into(
-                (
-                    c,
-                    into((idx_list[i], col_vals[i]) for i in range(self._nrows)),
-                )
+                (c, into(zip(idx_list, col_vals)))
                 for c, col_vals in cols_values.items()
             )
         elif orient == "list":

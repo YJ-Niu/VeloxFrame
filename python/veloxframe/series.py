@@ -21,8 +21,8 @@ from ._internal._series_helpers import (  # noqa: F401
     _infer_dtype,
     _is_missing,
     _is_range_index,
-    _to_python_list,
     _to_python_list_and_index,
+    _to_python_list_with_dt,
 )
 
 
@@ -159,33 +159,16 @@ class Series:
                 )
                 values = [data] * index_len
             else:
-                # 检测原始数据是否含 datetime/timedelta（在转换前先保留缓存）
-                raw_iter = None
-                if isinstance(data, (list, tuple)):
-                    raw_iter = data
-                elif hasattr(data, "__iter__") and not hasattr(data, "tolist"):
-                    raw_iter = list(data)
-                values = _to_python_list(data)
-                # 单次扫描检测 datetime/date 与 timedelta（合并原两次 any 全扫描）
-                if raw_iter is not None:
-                    has_dt = False
-                    td_items: list = []
-                    for v in raw_iter:
-                        if isinstance(v, timedelta):
-                            td_items.append(v)
-                        elif isinstance(v, (datetime, date)) and not isinstance(v, bool):
-                            has_dt = True
-                    if has_dt:
-                        self._dt_values = list(raw_iter)
-                        tz_infos = {
-                            v.tzinfo
-                            for v in self._dt_values
-                            if isinstance(v, datetime) and v.tzinfo is not None
-                        }
-                        if len(tz_infos) == 1:
-                            self._dt_tz = next(iter(tz_infos))
-                    if td_items:
-                        self._td_values = td_items
+                # 单遍完成转换 + datetime/timedelta 检测（替代原两次全扫描）
+                values, has_dt, td_items, tz_infos, raw_list = _to_python_list_with_dt(
+                    data
+                )
+                if has_dt and raw_list is not None:
+                    self._dt_values = list(raw_list)
+                    if len(tz_infos) == 1:
+                        self._dt_tz = next(iter(tz_infos))
+                if td_items:
+                    self._td_values = td_items
 
         # 推断 dtype
         if dtype is None:

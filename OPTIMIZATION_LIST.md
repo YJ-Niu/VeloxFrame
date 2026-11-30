@@ -3873,18 +3873,63 @@ veloxframe/
 
 ---
 
+### 8.65 性能优化：构造路径单遍合并 + type-identity 快路径 + to_dict/过滤 zip（2026-11-30）
+
+**动机**：用户指令"重新检查整个项目，有需要优化的继续优化，提升性能"；并查 Python 层空 `core` 目录是否需要完善。
+
+**core 空目录结论**：`python/veloxframe/core/` 为孤立残留空目录——无 git 历史、未被跟踪，全项目零引用（Python 52 文件 grep `\bcore\b` 无匹配、构建脚本/pyproject/README/文档均无提及）。Rust 侧真正的核心在 `rust/src/core/`（series/dataframe/dtype/io），Python 层已按功能分包（groupby/window/accessors/io/indexes/_internal/_datetime），无需照搬 pandas 的 `pandas/core` 布局。判定**无需完善**，`rmdir` 移除。
+
+**profiling 热点（156 轮后基线 6.363s，cProfile 2450 万 calls 口径）**：
+- 构造路径：`_to_python_list` cum 1.762s（`_convert_value` 900 万 calls tottime 0.707s）+ `__init__` raw_iter 二次全扫描（900 万×2 isinstance）+ `_infer_dtype` cum 0.354s——**每个元素被扫 3 遍**。
+- `isinstance` 4250 万（1.770s）；`_convert_to_basic` 350 万（0.276s）；to_dict genexpr 400 万+300 万（0.298s）；`_filter_with_mask` cum 0.701s（mask 布尔化在列循环内重算）。
+
+**优化项（纯 Python 层，5 处）**：
+1. **C1：`_to_python_list_with_dt` 单遍合并**（`_internal/_series_helpers.py` 新增）：转换 + datetime/timedelta/tz 检测合并为单遍（消除 `__init__` 二次全扫描 1800 万 isinstance）；per-element **type identity 快路径**（`t is int/float/str/bool` + `v is None` 直接返回，子类回落 isinstance 保语义）；`has_dt` 命中才 `list(raw_list)` 建 `_dt_values` 缓存（等长全列表语义不变、tz_infos 单遍收集）；仅 list/tuple 与 `__iter__`（无 tolist）执行检测，与旧行为逐路径对齐。
+2. **C2：`_infer_dtype` type-identity 快路径**：kind 映射（0=bool/1=int/2=float/3=str）+ 非常见类型 isinstance 回落，分支语义与原实现一致。
+3. **C3：`_convert_to_basic` type-identity 快路径**：identity 判定优先，isinstance 兜底保留 np 标量等子类原行为。
+4. **C4：`to_dict(orient='dict')` 内层 genexpr→zip**（C 级迭代，消除 300 万×2 索引查找）。
+5. **C5：`_filter_with_mask` mask 布尔化提到列循环外**（原每列重算 `[bool(x) for x in mask]`）+ index 重建改 zip。
+
+**顺带修复 bug**：**`Series(生成器)` 返回空 Series**——旧代码先 `raw_iter = list(data)` 耗尽生成器、`_to_python_list(data)` 再迭代已耗尽对象得 `[]`（pandas 返回正常值）。C1 单遍化后修复：`Series(x*2 for x in range(5))` → `[0,2,4,6,8]` 同 pandas；生成器含 datetime 时 dtype/缓存亦正确。
+
+**行为验证**：24/24 PASS（纯 int / float+None / datetime / tz-aware / date / timedelta / int-str 混合 / 全 None / 生成器 / 生成器+dt / tuple / dict / 标量广播 / 空列表 / to_dict / mask 过滤 / bool 列表 / 生成器+index），全部对照 pandas 3.1.1。
+
+**性能对比（perf_hotspots.py，同一 workload）**：
+
+| 指标 | 优化前（156 轮）| 优化后 | 变化 |
+|---|---|---|---|
+| **总 workload** | 6.363s | **3.475s** | **-45.4%** |
+| `isinstance` | 4250 万 | **700 万** | **-83.5%** |
+| `Series.__init__`（cum）| 3.739s | **1.298s** | **-65.3%** |
+| `_to_python_list` 路径（cum）| 1.762s+raw 扫描 | **1.136s**（含检测）| **-35.5%+** |
+| `_infer_dtype`（cum）| 0.354s | **0.111s** | **-68.6%** |
+| `_convert_to_basic`（350 万）| 0.276s | **0.190s** | -31.2% |
+| to_dict genexpr | 700 万 0.298s | **4 calls 0.053s** | -98.2% |
+| `_filter_with_mask`（cum）| 0.701s | **0.536s** | -23.5% |
+
+- 累计（自 155 轮前 10.535s 基线）：**10.535s → 3.475s（-67.0%）**。
+
+**已知残余热点（后续候选）**：
+- `_conv` 900 万 Python 函数调用开销（tottime 0.525s）——**P3 下推 Rust 构造路径**仍是最大单项（风险高，构造核心）。
+- `dataframe.py __init__` cum 1.093s（DataFrame 构造，含 350 万 `_convert_to_basic` + dict 解析）。
+- `_is_missing` 400 万（0.131s，调用方待定位）；`_filter_with_mask` 0.536s（主体为 Rust filter + DataFrame 重建）；apply 0.314s（workload 固有 lambda 调用）。
+
+**回归**：parity **864 passed + 10 skipped** + api **129 passed**（合并 993 passed）/ probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T [vf异常] KeyError: 0）/ smoke **0 FAILS** / verify 8 文件全绿（argmax_skew_pct_change/astype_isin/dot/duplicated_mode_where_mask/rust_ops/typed_read/cov_comprehensive/transform_comprehensive）。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~147     | ~3       | 98%     |
+| Python 循环优化          | ~152     | ~3       | 98%     |
 | Rust 层高性能 + 内存安全 | ~35      | ~9       | 79%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~142     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2304    | ~8       | 98%     |
-| **总计**                 | **~2576** | **~28**  | **97%** |
+| pandas 3.1.1 对齐        | ~2305    | ~8       | 98%     |
+| **总计**                 | **~2582** | **~28**  | **98%** |
 
 ---
 

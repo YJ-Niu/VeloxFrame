@@ -240,31 +240,43 @@ def _infer_dtype(values: list) -> str:
         if v is None:
             continue
         has_non_null = True
-        # bool 优先于 int（True/False is int in Python）
-        if isinstance(v, bool):
-            all_int = False
-            all_float_or_int = False
-            all_str = False
+        # type identity 快路径覆盖常见标量，非常见类型回落 isinstance
+        t = type(v)
+        if t is bool:
+            kind = 0
+        elif t is int:
+            kind = 1
+        elif t is float:
+            kind = 2
+        elif t is str:
+            kind = 3
+        elif isinstance(v, bool):
+            kind = 0
         elif isinstance(v, int):
-            all_bool = False
-            all_str = False
-            # all_int 保持 True，但 all_float_or_int 也保持 True（int 可被 float 兼容）
+            kind = 1
         elif isinstance(v, float):
-            all_bool = False
-            all_int = False
-            all_str = False
-            # all_float_or_int 保持 True
+            kind = 2
         elif isinstance(v, str):
-            all_bool = False
-            all_int = False
-            all_float_or_int = False
+            kind = 3
         else:
             # 不支持类型 -> object
-            all_bool = False
+            return "object"
+        if kind == 0:
             all_int = False
             all_float_or_int = False
             all_str = False
-            return "object"
+        elif kind == 1:
+            all_bool = False
+            all_str = False
+            # all_int / all_float_or_int 保持 True（int 可被 float 兼容）
+        elif kind == 2:
+            all_bool = False
+            all_int = False
+            all_str = False
+        else:
+            all_bool = False
+            all_int = False
+            all_float_or_int = False
 
     # 全 None -> object
     if not has_non_null:
@@ -340,6 +352,77 @@ def _to_python_list(data: Any) -> list:
         out = list(data)
         return [_convert_value(v) for v in out]
     raise TypeError(f"Cannot convert {type(data).__name__} to Series")
+
+
+def _to_python_list_with_dt(data: Any):
+    """将输入标准化为 Python list，单遍完成 datetime/timedelta 检测。
+
+    返回 (values, has_dt, td_items, tz_infos, raw_list)：
+    - values: 转换后列表 (datetime/date -> ISO 字符串, timedelta -> 格式化字符串)
+    - has_dt: 是否含 datetime/date 元素
+    - td_items: timedelta 对象列表（按出现顺序）
+    - tz_infos: tz-aware datetime 元素的 tzinfo 集合
+    - raw_list: 执行检测时的原始列表 (list/tuple/其他可迭代)，否则 None
+
+    仅 list/tuple 与 __iter__（无 tolist）输入执行检测，与 Series.__init__ 原行为一致；
+    numpy 数组等 tolist 对象不执行检测。
+    """
+    from .._datetime import DatetimeSeries, _to_iso
+
+    def _conv_plain(v):
+        """单值转换（不检测），常见类型走 type identity 快路径。"""
+        t = type(v)
+        if v is None or t is int or t is float or t is str or t is bool:
+            return v
+        if isinstance(v, (datetime, date, timedelta)):
+            if isinstance(v, timedelta):
+                return _format_timedelta(v)
+            return _to_iso(v)
+        return v
+
+    if isinstance(data, DatetimeSeries):
+        return list(data._inner.values), False, [], set(), None
+    if isinstance(data, _PySeries):
+        return list(data.values), False, [], set(), None
+    if isinstance(data, dict):
+        return list(data.values()), False, [], set(), None
+    if hasattr(data, "tolist"):
+        return [_conv_plain(v) for v in data.tolist()], False, [], set(), None
+    if data is None:
+        return [], False, [], set(), None
+    if not hasattr(data, "__iter__"):
+        raise TypeError(f"Cannot convert {type(data).__name__} to Series")
+
+    has_dt = False
+    td_items: list = []
+    tz_infos: set = set()
+
+    def _conv(v):
+        nonlocal has_dt
+        t = type(v)
+        if v is None or t is int or t is float or t is str or t is bool:
+            return v
+        if t is timedelta:
+            td_items.append(v)
+            return _format_timedelta(v)
+        if t is datetime or t is date:
+            has_dt = True
+            if t is datetime and v.tzinfo is not None:
+                tz_infos.add(v.tzinfo)
+            return _to_iso(v)
+        if isinstance(v, (datetime, date, timedelta)):
+            # datetime/date/timedelta 子类
+            if isinstance(v, timedelta):
+                td_items.append(v)
+                return _format_timedelta(v)
+            has_dt = True
+            if isinstance(v, datetime) and v.tzinfo is not None:
+                tz_infos.add(v.tzinfo)
+            return _to_iso(v)
+        return v
+
+    raw_list = data if isinstance(data, (list, tuple)) else list(data)
+    return [_conv(v) for v in raw_list], has_dt, td_items, tz_infos, raw_list
 
 
 def _to_python_list_and_index(data: Any, index=None):
