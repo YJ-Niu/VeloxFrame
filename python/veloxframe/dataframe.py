@@ -11197,17 +11197,16 @@ class DataFrame:
 
         :param decimals: 小数位数
         """
-        # pandas 3.1.1: 基于十进制字符串的银行家舍入（与 S.round 一致）
-        from decimal import Decimal, ROUND_HALF_EVEN
-
-        q = Decimal(1).scaleb(-decimals) if decimals >= 0 else Decimal(1)
+        # pandas 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even（与 S.round 一致）
 
         def _r(v):
             if not isinstance(v, (int, float)):
                 return v
             if decimals >= 0:
-                return float(Decimal(repr(v)).quantize(q, rounding=ROUND_HALF_EVEN))
-            return round(v, decimals)
+                scale = 10.0 ** decimals
+                return round(v * scale, 0) / scale
+            scale = 10.0 ** (-decimals)
+            return round(v / scale, 0) * scale
 
         new_data = {}
         for c in self._columns:

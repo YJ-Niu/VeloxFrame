@@ -61,6 +61,12 @@ impl Series {
                 let s: f64 = filtered.into_par_iter().sum();
                 (s, cnt)
             }
+            ColumnData::Bool(v) => {
+                let filtered: Vec<bool> = v.par_iter().filter_map(|x| *x).collect();
+                let cnt = filtered.len();
+                let s: f64 = filtered.into_par_iter().filter(|x| *x).count() as f64;
+                (s, cnt)
+            }
             _ => return None,
         };
         if cnt == 0 {
@@ -117,6 +123,20 @@ impl Series {
             None
         }
     }
+    pub fn min_bool(&self) -> Option<bool> {
+        if let ColumnData::Bool(v) = &self.data {
+            v.par_iter().filter_map(|x| *x).min()
+        } else {
+            None
+        }
+    }
+    pub fn max_bool(&self) -> Option<bool> {
+        if let ColumnData::Bool(v) = &self.data {
+            v.par_iter().filter_map(|x| *x).max()
+        } else {
+            None
+        }
+    }
 
     pub fn std(&self) -> Option<f64> {
         self.var().map(|v| v.sqrt())
@@ -157,6 +177,11 @@ impl Series {
             ColumnData::Float(v) => v
                 .par_iter()
                 .filter_map(|x| x.filter(|v| !v.is_nan()))
+                .collect(),
+            ColumnData::Bool(v) => v
+                .par_iter()
+                .filter_map(|x| *x)
+                .map(|x| x as i64 as f64)
                 .collect(),
             _ => return None,
         };

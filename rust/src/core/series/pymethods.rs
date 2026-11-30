@@ -525,6 +525,11 @@ impl PySeries {
                 .min_str()
                 .map(AggResult::Str)
                 .unwrap_or(AggResult::None),
+            DType::Bool => self
+                .inner
+                .min_bool()
+                .map(AggResult::Bool)
+                .unwrap_or(AggResult::None),
             _ => AggResult::None,
         });
         match result {
@@ -554,6 +559,11 @@ impl PySeries {
                 .inner
                 .max_str()
                 .map(AggResult::Str)
+                .unwrap_or(AggResult::None),
+            DType::Bool => self
+                .inner
+                .max_bool()
+                .map(AggResult::Bool)
                 .unwrap_or(AggResult::None),
             _ => AggResult::None,
         });

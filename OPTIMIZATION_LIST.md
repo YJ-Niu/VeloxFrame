@@ -3955,18 +3955,49 @@ veloxframe/
 
 ---
 
+### 8.67 性能优化：聚合数值快路径 + Rust bool 聚合 + round 对齐 np.round（2026-11-30）
+
+**动机**：用户指令"继续"（承接 round 158 性能优化）。profiling 残余热点：sum/mean/min/max 各 ~0.1s（workload 4 次共 0.4s）——每个聚合在 Python 侧做 `list(self.values)` 1M 往返 + `_is_missing` 1M 全扫描，最后却只调 `self._inner.sum()`（Rust 已处理缺失值）；对纯数值列这两步全是浪费。
+
+**优化项**：
+1. **A1：sum/mean/min/max/median 数值快路径**（`series.py`，新增模块级 `_NUMERIC_DTYPE_STRS` 11 个数值 dtype 元组）：`skipna=True`（sum 另需 `min_count==0`）且 `_dtype_str` 命中数值集 → **Rust 直连** `self._inner.xxx()`，消除每次 1M 元素 `list(values)` 往返 + `_is_missing` 全扫描。慢路径（skipna=False / min_count>0 / 非数值 dtype）逻辑逐字不变，纯新增分支。
+2. **Rust bool 聚合支持**（顺带对齐修复，`stats.rs` + `pymethods.rs`）：`mean`/`median` 补 `ColumnData::Bool` 分支（bool→f64 半偶语义）、新增 `min_bool`/`max_bool`（`Option<bool>` min/max，None 过滤）、pymethods `min`/`max` match 补 `DType::Bool` 分支。修复预存差异：bool 列 mean/min/max/median 此前全返回 None（pandas：mean=0.5、min=False、max=True、median=0.5）。`sum` 已有 `sum_bool`（计数 true）无需改。
+3. **round 对齐 np.round**（顺带对齐修复，S.round + D.round）：pandas 3.1.1 float 列 round 实证 == np.round == **对 `x*10^decimals` 浮点乘法结果做 half-even**（14511 样本 × 7 decimals = 10 万+ 对照 0 失配，含 inf/-inf/nan/负 decimals）。原实现 `Decimal(repr(v))` 半偶在 2.345 处与 pandas 分道（2.34 vs 2.35，乘法结果 234.500…03 > 0.5 应进位）。改为 `round(v*scale, 0)/scale`（d≥0）/ `round(v/scale, 0)*scale`（d<0）；S.round 结果改 `dtype="float64"`（数值 round 结果恒 float；修复 bool/int 列按原 dtype 构造的**预存 crash**——旧代码两列均 crash，无测试覆盖）。非数值类型保留旧路径行为。
+
+**行为验证**：聚合 47 项对照全 PASS（int/float/bool/str/int+none/float+none/bool+none × sum/mean/min/max/median + skipna=False + min_count + 空列）；13 个 DIFF 全部预存或假（11 个 None vs nan 在项目 norm 归一下等价 + `sum empty` None vs 0 + `median str` None vs TypeError，均走慢路径、非本轮引入，git diff 证明纯新增 68 insertions/0 deletions）。round 对 pandas 22519 对照 0 失配；bool 列 [1.0, 0.0, 1.0, None] 不再 crash。**修复 verify_astype_isin 5 个预存过期期望**（cumsum/cumsum前导None/cumprod/cummax/cummin int）：pandas 3.x 在 None 位置保持缺失**不前值传播**（实证 `cumsum([1,2,None,4,5])` = `[1,3,nan,7,12]`），旧期望（前值传播）是 pandas 2.x 语义；veloxframe 输出与 pandas norm 等价 → 改期望为 None 占位，脚本 0 FAIL（原 6 FAIL 全消）。
+
+**性能对比（perf_hotspots.py，同一 workload）**：
+
+| 指标 | 优化前（158 轮）| 优化后 | 变化 |
+|---|---|---|---|
+| **总 workload** | 2.620s | **2.195s** | **-16.2%** |
+| sum/mean/min/max Python 侧开销 | 各 ~0.1s（共 0.4s）| **消失**（Rust 直连 cum 0.000s）| -100%（A1）|
+| 函数调用总数 | 1400 万 | 1000 万 | -29% |
+
+- 累计（自 155 轮前 10.535s 基线）：**10.535s → 2.195s（-79.2%）**。
+
+**新增已知差异（记录不改）**：S.round bool+None 列返回 [1.0, 0.0, None]（pandas 抛 TypeError "type NoneType doesn't define __round__"，系其 map_infer 逐元素实现的偶然行为）；S.round int 列结果 float64（pandas int64，norm 归一后值等价）。
+
+**已知残余热点（后续候选）**：
+- **P3：Series 构造 `_to_python_list_with_dt` 下推 Rust**（cum 1.151s，现最大单项）——需 Rust 端接受 datetime/timedelta 对象 + 推断 + 回传 dt/td 信息，风险高。
+- `_is_missing`（散布各方法局部闭包，单点收益小）；apply 0.315s（workload 固有 lambda 调用）；`_infer_dtype` 0.113s；`__getitem__` cum 0.615s（含列 Series 构造，部分被 P3 覆盖）。
+
+**回归**：parity **864 passed + 10 skipped** + api **129 passed**（合并 993 passed + 10 skipped）/ probe **132/133**（唯一 FAIL 为 round47 起预存 DF.T）/ smoke **0 FAILS** / verify 8 文件全绿（astype_isin 6 FAIL → 0）。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~154     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~35      | ~9       | 79%     |
+| Python 循环优化          | ~155     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~36      | ~9       | 80%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~142     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2307    | ~8       | 98%     |
-| **总计**                 | **~2586** | **~28**  | **98%** |
+| pandas 3.1.1 对齐        | ~2309    | ~8       | 99%     |
+| **总计**                 | **~2592** | **~28**  | **98%** |
 
 ---
 

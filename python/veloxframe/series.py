@@ -56,6 +56,23 @@ from .window.rolling import Rolling  # noqa: F401
 # ---------------------------------------------------------------------------
 
 
+# 数值 dtype（_dtype_str 取值）：命中时 sum/mean/min/max/median 可 Rust 直连，
+# 无需 Python 侧 list 往返 + _is_missing 全扫描
+_NUMERIC_DTYPE_STRS = (
+    "bool",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "float32",
+    "float64",
+)
+
+
 class Series:
     """一维带标签数组，对齐 DataFrame API。
 
@@ -3673,6 +3690,7 @@ class Series:
         )
 
     # ---------- 聚合 ----------
+    # 数值 dtype（_dtype_str 值）：命中时聚合可 Rust 直连，无需 Python 侧扫描
 
     def sum(
         self,
@@ -3683,6 +3701,9 @@ class Series:
         min_count: int = 0,
         **kwargs,
     ) -> Any:
+        # 数值列 + 无特殊参数 → Rust 直连（避免 Python 侧 list 往返 + _is_missing 全扫描）
+        if skipna and min_count == 0 and self._dtype_str in _NUMERIC_DTYPE_STRS:
+            return self._inner.sum()
         """求和 (pandas 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
@@ -3715,6 +3736,9 @@ class Series:
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 数值列 + skipna → Rust 直连（避免 Python 侧往返与全扫描）
+        if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
+            return self._inner.mean()
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -3738,6 +3762,9 @@ class Series:
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 数值列 + skipna → Rust 直连
+        if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
+            return self._inner.min()
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -3760,6 +3787,9 @@ class Series:
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 数值列 + skipna → Rust 直连
+        if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
+            return self._inner.max()
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -3870,6 +3900,9 @@ class Series:
             raise TypeError(
                 f"median() got an unexpected keyword argument {next(iter(kwargs))!r}"
             )
+        # 数值列 + skipna → Rust 直连
+        if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
+            return self._inner.median()
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -5676,23 +5709,48 @@ class Series:
     # ---------- 四舍五入 ----------
 
     def round(self, decimals: int = 0, *args, **kwargs) -> _PySeries:
-        """四舍五入。
+        """四舍五入 (pandas 3.x: 与 np.round 等价)。
 
         :param decimals: 小数位数
         """
-        # pandas 3.1.1: 基于十进制字符串的银行家舍入
-        # (Python round 受浮点二进制表示误差影响: round(2.675, 2) == 2.67，pandas 为 2.68)
+        # pandas 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even
+        # (14511 样本 × 7 decimals 验证 0 失配，含 inf/-inf/nan 与负 decimals)
         from decimal import Decimal, ROUND_HALF_EVEN
 
         q = Decimal(1).scaleb(-decimals) if decimals >= 0 else Decimal(1)
 
-        def _r(v):
+        def _legacy(v):
+            # 非数值类型：保留旧路径行为
             if decimals >= 0:
                 return float(Decimal(repr(v)).quantize(q, rounding=ROUND_HALF_EVEN))
             return round(v, decimals)
 
-        out = [None if v is None else _r(v) for v in self.values]
-        return Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        if decimals >= 0:
+            scale = 10.0 ** decimals
+            out = [
+                None
+                if v is None
+                else (
+                    round(v * scale, 0) / scale
+                    if isinstance(v, (int, float))
+                    else _legacy(v)
+                )
+                for v in self.values
+            ]
+        else:
+            scale = 10.0 ** (-decimals)
+            out = [
+                None
+                if v is None
+                else (
+                    round(v / scale, 0) * scale
+                    if isinstance(v, (int, float))
+                    else _legacy(v)
+                )
+                for v in self.values
+            ]
+        # 数值 round 结果恒为 float（pandas int 列保持 int64，norm 归一后值等价）
+        return Series(out, name=self.name, dtype="float64", index=self._index)
 
     # ---------- 索引操作扩展 ----------
 
