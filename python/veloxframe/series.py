@@ -348,6 +348,27 @@ class Series:
         strings = [str(v) if v is not None else None for v in values]
         return cls._from_object_parts(values, strings, name, index)
 
+    @classmethod
+    def _from_inner(cls, inner, index, dtype_str: Optional[str] = None) -> "Series":
+        """从 Rust 层已构造好的 Series 快速包装（跳过类型推断 / dt-td 检测扫描）。
+
+        name 取自 inner（Rust 内核保留原列名）；``dtype_str`` 缺省用 inner.dtype
+        （str 列结果 inner.dtype 为 "object"，调用方应显式传 "str"）。
+        """
+        s = cls.__new__(cls)
+        s._inner = inner
+        s._dtype_str = dtype_str if dtype_str is not None else inner.dtype
+        s._dt_values = None
+        s._dt_tz = None
+        s._period_freq = None
+        s._td_values = None
+        s._object_values = None
+        s._index = list(index) if index is not None else list(range(len(inner)))
+        s._cached_index_ref = None
+        s._index_name = getattr(index, "name", None) if index is not None else None
+        s._freq = getattr(index, "_freq", None) if index is not None else None
+        return s
+
     # ---------- 属性 ----------
 
     @property
@@ -2313,25 +2334,16 @@ class Series:
         :param keep: 'first' / 'last' / False
         """
         if keep == "first":
-            # 首次出现返回 False，后续返回 True
-            seen: set = set()
-            out = [v in seen or (seen.add(v), False)[1] for v in self.values]
+            keep_str = "first"
         elif keep == "last":
-            # 最后一次出现返回 False，之前的返回 True
-            seen = set()
-            rev_out = [
-                v in seen or (seen.add(v), False)[1] for v in reversed(self.values)
-            ]
-            out = list(reversed(rev_out))
+            keep_str = "last"
         elif keep is False:
-            from collections import Counter
-
-            c = Counter(self.values)
-            dup = {k for k, n in c.items() if n > 1}
-            out = [v in dup for v in self.values]
+            keep_str = "false"
         else:
             raise ValueError("keep must be 'first', 'last', or False")
-        return Series(out, name=self.name, index=self._index, dtype="bool")
+        return Series._from_inner(
+            self._inner.duplicated_series(keep_str), self._index, "bool"
+        )
 
     def drop_duplicates(
         self,
@@ -2344,41 +2356,26 @@ class Series:
         keep=False 删除所有重复值，仅保留只出现一次的元素 (pandas 语义)。
         ignore_index=True 时新索引为 RangeIndex (pandas 3.x)。
         """
-        src_index = self._index if self._index else range(len(self))
+        # Rust 内核一次完成去重 + 保留位置索引（升序，对齐 pandas 原序输出）
         if keep == "last":
-            # 反向遍历，保留最后一次出现
-            seen: set = set()
-            rev_pairs = [
-                (v, i)
-                for v, i in zip(reversed(self.values), reversed(src_index))
-                if v not in seen and not seen.add(v)
-            ]
-            pairs = list(reversed(rev_pairs))
+            keep_str = "last"
         elif keep is False:
-            # 删除所有重复值，仅保留只出现一次的元素
-            counts: dict = {}
-            for v in self.values:
-                counts[v] = counts.get(v, 0) + 1
-            pairs = [(v, i) for v, i in zip(self.values, src_index) if counts[v] == 1]
+            keep_str = "false"
         else:
-            # 默认 keep="first"，保留首次出现
-            seen = set()
-            pairs = [
-                (v, i)
-                for v, i in zip(self.values, src_index)
-                if v not in seen and not seen.add(v)
-            ]
-        out = [v for v, _ in pairs]
-        out_idx = [i for _, i in pairs]
+            # 默认 keep="first"
+            keep_str = "first"
+        inner, indices = self._inner.drop_duplicates_with_index(keep_str)
         if ignore_index:
-            new_index = list(range(len(out)))
+            new_index = list(range(len(indices)))
         else:
-            new_index = out_idx if self._index is not None else None
+            new_index = (
+                [self._index[i] for i in indices] if self._index is not None else None
+            )
         if inplace:
-            self._inner = _PySeries(out, self.name)
+            self._inner = inner
             self._index = new_index
             return self
-        return Series(out, name=self.name, index=new_index)
+        return Series._from_inner(inner, new_index, self._dtype_str)
 
     def where(
         self, cond, other=no_default, *, inplace: bool = False, axis=None, level=None
@@ -2392,6 +2389,21 @@ class Series:
         """
         if other is no_default:
             other = float("nan")
+        # 快路径：cond 为等长 bool Series 且 self 为类型化列 → Rust 内核（零边界穿越）
+        if (
+            self._dtype_str in ("int64", "float64", "bool", "str")
+            and isinstance(cond, Series)
+            and cond._dtype_str == "bool"
+            and len(cond) == len(self)
+        ):
+            if isinstance(other, Series) and len(other) == len(self):
+                r = self._inner.where_series(cond._inner, other._inner)
+            elif isinstance(other, (bool, int, float, str)):
+                r = self._inner.where_scalar(cond._inner, other)
+            else:
+                r = None
+            if r is not None:
+                return Series._from_inner(r, self._index, self._dtype_str)
         if isinstance(cond, Series):
             cond = cond.values
         other_seq = other.values if isinstance(other, Series) else None
@@ -2417,6 +2429,21 @@ class Series:
         """
         if other is no_default:
             other = float("nan")
+        # 快路径：与 where 相同条件 → Rust mask 内核（零边界穿越）
+        if (
+            self._dtype_str in ("int64", "float64", "bool", "str")
+            and isinstance(cond, Series)
+            and cond._dtype_str == "bool"
+            and len(cond) == len(self)
+        ):
+            if isinstance(other, Series) and len(other) == len(self):
+                r = self._inner.mask_series(cond._inner, other._inner)
+            elif isinstance(other, (bool, int, float, str)):
+                r = self._inner.mask_scalar(cond._inner, other)
+            else:
+                r = None
+            if r is not None:
+                return Series._from_inner(r, self._index, self._dtype_str)
         if isinstance(cond, Series):
             cond = cond.values
         other_seq = other.values if isinstance(other, Series) else None
@@ -2487,11 +2514,26 @@ class Series:
 
     def abs(self) -> _PySeries:
         """返回绝对值 Series。"""
-        out = [None if v is None else abs(v) for v in self.values]
+        # 快路径：Rust 内核（无 values 物化）；None → bool/str 等回退
+        if self._dtype_str in ("int64", "float64"):
+            r = self._inner.abs()
+            if r is not None:
+                return Series._from_inner(r, self._index, self._dtype_str)
+        # bool 列：内置 abs(True) 返回 int 1 → 必须 bool() 转回，否则
+        # Series([1,0], dtype='bool') 类型校验崩溃
+        out = [
+            None if v is None else (bool(v) if self._dtype_str == "bool" else abs(v))
+            for v in self.values
+        ]
         return Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
 
     def sqrt(self) -> _PySeries:
         """逐元素求平方根。"""
+        # 快路径：Rust 内核（无 values 物化）；None → bool/str 等回退
+        if self._dtype_str in ("int64", "float64"):
+            r = self._inner.sqrt()
+            if r is not None:
+                return Series._from_inner(r, self._index, "float64")
         import math
 
         def _sqrt(v):
@@ -4050,6 +4092,10 @@ class Series:
 
     def argmax(self, axis=None, skipna: bool = True, *args, **kwargs) -> int:
         """返回最大值的位置索引 (整数位置)。"""
+        # 快路径：Rust 内核（无 values 物化）；None → 全空或 Categorical 回退
+        r = self._inner.argmax()
+        if r is not None:
+            return r
         values = self.values
         # 使用列表推导式收集非空索引，再用 max + key 查找最大值索引
         non_null_indices = [i for i, v in enumerate(values) if v is not None]
@@ -4059,6 +4105,10 @@ class Series:
 
     def argmin(self, axis=None, skipna: bool = True, *args, **kwargs) -> int:
         """返回最小值的位置索引 (整数位置)。"""
+        # 快路径：Rust 内核（无 values 物化）；None → 全空或 Categorical 回退
+        r = self._inner.argmin()
+        if r is not None:
+            return r
         values = self.values
         # 使用列表推导式收集非空索引，再用 min + key 查找最小值索引
         non_null_indices = [i for i, v in enumerate(values) if v is not None]
@@ -4415,6 +4465,12 @@ class Series:
 
     def mode(self, dropna: bool = True) -> _PySeries:
         """返回众数。"""
+        # 快路径：类型化列 + dropna → Rust 内核（HashMap 计数，无 values 物化）
+        if dropna and self._dtype_str in ("int64", "float64", "bool", "str"):
+            inner = self._inner.mode()
+            if inner is None:
+                return Series([])
+            return Series(inner.values, name=self.name)
         from collections import Counter
 
         values = self.values
@@ -4446,6 +4502,11 @@ class Series:
             raise TypeError(
                 f"skew() got an unexpected keyword argument {next(iter(kwargs))!r}"
             )
+        # 快路径：Rust 内核（无偏修正，无 values 物化）；None → n<3/非数值 回退
+        if skipna:
+            r = self._inner.skew(False)
+            if r is not None:
+                return r
         values = list(self.values)
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -4987,6 +5048,17 @@ class Series:
         # pandas 3.1.1: 额外参数透传 shift（如 limit → NDFrame.shift() TypeError）
         if kwargs:
             self.shift(periods, **kwargs)
+        # 快路径：数值列 + 无 freq → Rust 内核（kernel 处理 periods=0/abs>=n；
+        # 空列与 freq 分支走 Python）
+        if (
+            freq is None
+            and isinstance(periods, int)
+            and len(self) > 0
+            and self._dtype_str in ("int64", "float64")
+        ):
+            r = self._inner.pct_change(periods)
+            if r is not None:
+                return Series._from_inner(r, self._index, "float64")
         values = self.values
         n = len(values)
         # pandas 3.1.1: freq 参数 → 按 freq shift（datetime 索引标签查找，
@@ -5652,6 +5724,11 @@ class Series:
         :param numeric_only: 是否仅计算数值 (占位)
         :param min_count: 最少非空值数 (默认 0)
         """
+        # 快路径：Rust 内核（Int64/Float64，无 values 物化）；None → 非数值列回退
+        if skipna and min_count == 0:
+            r = self._inner.prod()
+            if r is not None:
+                return r
         import math
 
         values = list(self.values)
@@ -5671,6 +5748,25 @@ class Series:
 
         :param other: Series 或 list
         """
+        # 快路径：Rust 零边界穿越内核（int/bool 列，无 NaN 语义歧义）
+        if (
+            isinstance(other, Series)
+            and len(self) == len(other)
+            and self._dtype_str in ("int64", "bool")
+            and other._dtype_str in ("int64", "float64", "bool")
+        ):
+            r = self._inner.dot_series(other._inner)
+            if r is not None:
+                return r
+        elif isinstance(other, (list, tuple)):
+            if len(self) == len(other) and self._dtype_str in ("int64", "bool"):
+                # dot_list 直接从 PyList 提取融合计算（None 跳过；str/complex 等
+                # 非数值元素返回 None → 回退，与旧行为一致），免中间 Series 构造
+                r = self._inner.dot_list(
+                    list(other) if isinstance(other, tuple) else other
+                )
+                if r is not None:
+                    return r
         if isinstance(other, Series):
             other_vals = other.values
         elif isinstance(other, (list, tuple)):
@@ -5691,6 +5787,11 @@ class Series:
 
         :param lag: 滞后阶数
         """
+        # 快路径：Rust 内核（无 values 物化）；None → n<=lag/非数值/零方差 回退
+        if isinstance(lag, int) and lag >= 1:
+            r = self._inner.autocorr(lag)
+            if r is not None:
+                return r
         values = [v for v in self.values if v is not None]
         n = len(values)
         if n <= lag:
@@ -5921,6 +6022,10 @@ class Series:
 
     def mad(self) -> float:
         """平均绝对偏差。"""
+        # 快路径：Rust 内核（无 values 物化）；None → 非数值/空列 回退
+        r = self._inner.mad()
+        if r is not None:
+            return r
         vals = [v for v in self.values if v is not None]
         if not vals:
             return None
@@ -6029,6 +6134,11 @@ class Series:
         :param order: 结构体字段 (占位)
         :param stable: 是否稳定排序 (占位)
         """
+        # 快路径：Rust 稳定 argsort（None/NaN 排末尾，无 values 物化）
+        if self._dtype_str in ("int64", "float64", "bool"):
+            order = self._inner.argsort(True)
+            if order is not None:
+                return Series(order, name=self.name, dtype="int64")
         indexed = list(enumerate(self.values))
         non_none = [(i, v) for i, v in indexed if v is not None]
         none_items = [(i, v) for i, v in indexed if v is None]

@@ -1670,6 +1670,12 @@ impl PySeries {
         result.map(|inner| PySeries { inner })
     }
 
+    /// 逐元素平方根（负数 → NaN，NaN 视为缺失 → None）。仅 Int64/Float64 加速。
+    fn sqrt(&self, py: Python<'_>) -> Option<Self> {
+        let result = py.detach(|| self.inner.sqrt());
+        result.map(|inner| PySeries { inner })
+    }
+
     /// 逐元素四舍五入到 ``decimals`` 位小数。
     fn round(&self, py: Python<'_>, decimals: i32) -> Option<Self> {
         let result = py.detach(|| self.inner.round(decimals));
@@ -1740,6 +1746,120 @@ impl PySeries {
     fn where_cond(&self, py: Python<'_>, cond: Vec<bool>, other: &Self) -> Option<Self> {
         let result = py.detach(|| self.inner.where_cond(&cond, &other.inner));
         result.map(|inner| PySeries { inner })
+    }
+
+    /// 零边界穿越 where：cond/other 直接以 Rust Series 传入（避免 500k list 穿越）。
+    fn where_series(&self, py: Python<'_>, cond: &Self, other: &Self) -> Option<Self> {
+        let result = py.detach(|| self.inner.where_series(&cond.inner, &other.inner, false));
+        result.map(|inner| PySeries { inner })
+    }
+
+    /// 零边界穿越 mask（where 的取反）。
+    fn mask_series(&self, py: Python<'_>, cond: &Self, other: &Self) -> Option<Self> {
+        let result = py.detach(|| self.inner.where_series(&cond.inner, &other.inner, true));
+        result.map(|inner| PySeries { inner })
+    }
+
+    /// 零边界穿越 where（标量 other）：按 self.dtype 提取标量，不匹配返回 None。
+    fn where_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &Self,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        use crate::core::series::numeric_ops::WhereScalar;
+        let scalar = match self.inner.dtype() {
+            DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
+            DType::Float64 => other.extract::<f64>().ok().map(WhereScalar::F64),
+            DType::Bool => other.extract::<bool>().ok().map(WhereScalar::B),
+            _ => other.extract::<String>().ok().map(WhereScalar::S),
+        }?;
+        let result = py.detach(|| self.inner.where_scalar(&cond.inner, scalar, false));
+        result.map(|inner| PySeries { inner })
+    }
+
+    /// 零边界穿越 mask（标量 other）。
+    fn mask_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &Self,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        use crate::core::series::numeric_ops::WhereScalar;
+        let scalar = match self.inner.dtype() {
+            DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
+            DType::Float64 => other.extract::<f64>().ok().map(WhereScalar::F64),
+            DType::Bool => other.extract::<bool>().ok().map(WhereScalar::B),
+            _ => other.extract::<String>().ok().map(WhereScalar::S),
+        }?;
+        let result = py.detach(|| self.inner.where_scalar(&cond.inner, scalar, true));
+        result.map(|inner| PySeries { inner })
+    }
+
+    /// 点积（零边界穿越）：other 以 Rust Series 传入；Int/Float/Bool 组合加速。
+    fn dot_series(&self, py: Python<'_>, other: &Self) -> Option<f64> {
+        py.detach(|| self.inner.dot_series(&other.inner))
+    }
+
+    /// 点积（list 版）：直接从 Python list 逐元素提取 int/float 融合计算，
+    /// 避免构造中间 Series（500k list 的完整构造 ≈ 25ms，此处 ≈ 5ms）。
+    /// self 须为 Int64/Float64/Bool 列；长度不匹配返回 None。
+    fn dot_list(&self, _py: Python<'_>, other: &Bound<'_, PyList>) -> Option<f64> {
+        if self.inner.len() != other.len() {
+            return None;
+        }
+        let n = self.inner.len();
+        if n == 0 {
+            return Some(0.0);
+        }
+        // 逐元素提取：None 跳过（与旧行为一致）；非数值非 None（str/complex 等）
+        // 返回 None 让 Python 回退（回退循环对 str 抛 TypeError / 对 complex 正常计算）
+        let mut vals: Vec<Option<f64>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let item = match other.get_item(i) {
+                Ok(v) => v,
+                Err(_) => return None,
+            };
+            if item.is_none() {
+                vals.push(None);
+                continue;
+            }
+            match item
+                .extract::<f64>()
+                .or_else(|_| item.extract::<i64>().map(|x| x as f64))
+            {
+                Ok(y) => vals.push(Some(y)),
+                Err(_) => return None,
+            }
+        }
+        let result = match &self.inner.data {
+            ColumnData::Int(a) => (0..n)
+                .filter_map(|i| {
+                    match (a[i], vals[i]) {
+                        (Some(x), Some(y)) => Some(x as f64 * y),
+                        _ => None,
+                    }
+                })
+                .sum(),
+            ColumnData::Float(a) => (0..n)
+                .filter_map(|i| {
+                    match (a[i], vals[i]) {
+                        (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => Some(x * y),
+                        _ => None,
+                    }
+                })
+                .sum(),
+            ColumnData::Bool(a) => (0..n)
+                .filter_map(|i| {
+                    match (a[i], vals[i]) {
+                        (Some(x), Some(y)) => Some((x as i64 as f64) * y),
+                        _ => None,
+                    }
+                })
+                .sum(),
+            _ => return None,
+        };
+        Some(result)
     }
 
     // ---------- 类型转换 (astype) ----------

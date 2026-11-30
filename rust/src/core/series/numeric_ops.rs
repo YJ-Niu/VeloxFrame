@@ -11,6 +11,14 @@ use rayon::prelude::*;
 use crate::core::dtype::ColumnData;
 use crate::core::series::Series;
 
+/// where/mask 快路径的标量替换值（须与 self.dtype 匹配，由调用方保证）。
+pub enum WhereScalar {
+    I64(i64),
+    F64(f64),
+    B(bool),
+    S(String),
+}
+
 /// 将 f64 格式化为字符串，匹配 Python ``str(float)`` 的常见行为：
 /// - NaN → "nan"
 /// - +inf → "inf"，-inf → "-inf"
@@ -56,6 +64,54 @@ impl Series {
             ColumnData::Float(v) => {
                 let result: Vec<Option<f64>> =
                     v.par_iter().map(|x| x.map(|val| val.abs())).collect();
+                ColumnData::Float(result)
+            }
+            _ => return None,
+        };
+        Some(Series {
+            name: self.name.clone(),
+            data,
+        })
+    }
+
+    // ---------- 平方根 ----------
+
+    /// 逐元素平方根：``None`` 保持 ``None``，NaN 视为缺失 → ``None``，负数 → NaN。
+    /// - 仅 Int64/Float64 列加速；结果恒为 Float64 列。
+    /// - Bool/String/Categorical 返回 None（Python 层回退）。
+    pub fn sqrt(&self) -> Option<Series> {
+        let data = match &self.data {
+            ColumnData::Int(v) => {
+                let result: Vec<Option<f64>> = v
+                    .par_iter()
+                    .map(|x| {
+                        x.map(|val| {
+                            let f = val as f64;
+                            if f < 0.0 {
+                                f64::NAN
+                            } else {
+                                f.sqrt()
+                            }
+                        })
+                    })
+                    .collect();
+                ColumnData::Float(result)
+            }
+            ColumnData::Float(v) => {
+                let result: Vec<Option<f64>> = v
+                    .par_iter()
+                    .map(|x| {
+                        x.and_then(|val| {
+                            if val.is_nan() {
+                                None
+                            } else if val < 0.0 {
+                                Some(f64::NAN)
+                            } else {
+                                Some(val.sqrt())
+                            }
+                        })
+                    })
+                    .collect();
                 ColumnData::Float(result)
             }
             _ => return None,
@@ -530,6 +586,162 @@ impl Series {
         })
     }
 
+    // ---------- 零边界穿越条件选择（cond 以 Rust Bool Series 传入，避免 Python list → Vec<bool> 500k 穿越） ----------
+
+    /// 三元条件选择（零边界穿越版）：``cond`` 为 Bool Series（None 视为 false），
+    /// ``cond[i]`` 为 true 取 ``self[i]``，否则取 ``other[i]``；``negate=true`` 时条件取反（mask 语义）。
+    /// - 仅同长度、self/other 同 dtype 的 Int64/Float64/Bool/String 列加速；其他返回 None。
+    pub fn where_series(
+        &self,
+        cond: &Series,
+        other: &Series,
+        negate: bool,
+    ) -> Option<Series> {
+        let cb = match &cond.data {
+            ColumnData::Bool(b) => b,
+            _ => return None,
+        };
+        if cb.len() != self.len() || other.len() != self.len() {
+            return None;
+        }
+        if self.dtype() != other.dtype() {
+            return None;
+        }
+        let n = self.len();
+        let data = match (&self.data, &other.data) {
+            (ColumnData::Int(a), ColumnData::Int(b)) => {
+                let result: Vec<Option<i64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            b[i]
+                        }
+                    })
+                    .collect();
+                ColumnData::Int(result)
+            }
+            (ColumnData::Float(a), ColumnData::Float(b)) => {
+                let result: Vec<Option<f64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            b[i]
+                        }
+                    })
+                    .collect();
+                ColumnData::Float(result)
+            }
+            (ColumnData::Bool(a), ColumnData::Bool(b)) => {
+                let result: Vec<Option<bool>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            b[i]
+                        }
+                    })
+                    .collect();
+                ColumnData::Bool(result)
+            }
+            (ColumnData::String(a), ColumnData::String(b)) => {
+                let result: Vec<Option<String>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i].clone()
+                        } else {
+                            b[i].clone()
+                        }
+                    })
+                    .collect();
+                ColumnData::String(result)
+            }
+            _ => return None,
+        };
+        Some(Series {
+            name: self.name.clone(),
+            data,
+        })
+    }
+
+    /// 三元条件选择（标量 other 版）：``cond`` 为 Bool Series，``cond[i]`` 为 true 取 ``self[i]``，
+    /// 否则取标量 ``scalar``；``negate=true`` 时条件取反（mask 语义）。
+    /// - 标量须与 self.dtype 匹配（Int64/Float64/Bool/String），不匹配返回 None。
+    pub fn where_scalar(&self, cond: &Series, scalar: WhereScalar, negate: bool) -> Option<Series> {
+        let cb = match &cond.data {
+            ColumnData::Bool(b) => b,
+            _ => return None,
+        };
+        if cb.len() != self.len() {
+            return None;
+        }
+        let n = self.len();
+        let data = match (&self.data, &scalar) {
+            (ColumnData::Int(a), WhereScalar::I64(v)) => {
+                let result: Vec<Option<i64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            Some(*v)
+                        }
+                    })
+                    .collect();
+                ColumnData::Int(result)
+            }
+            (ColumnData::Float(a), WhereScalar::F64(v)) => {
+                let result: Vec<Option<f64>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            Some(*v)
+                        }
+                    })
+                    .collect();
+                ColumnData::Float(result)
+            }
+            (ColumnData::Bool(a), WhereScalar::B(v)) => {
+                let result: Vec<Option<bool>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i]
+                        } else {
+                            Some(*v)
+                        }
+                    })
+                    .collect();
+                ColumnData::Bool(result)
+            }
+            (ColumnData::String(a), WhereScalar::S(v)) => {
+                let result: Vec<Option<String>> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        if matches!(cb[i], Some(true)) ^ negate {
+                            a[i].clone()
+                        } else {
+                            Some(v.clone())
+                        }
+                    })
+                    .collect();
+                ColumnData::String(result)
+            }
+            _ => return None,
+        };
+        Some(Series {
+            name: self.name.clone(),
+            data,
+        })
+    }
+
     /// 百分比变化：``(x[i] - x[i-periods]) / x[i-periods]``。
     /// - 仅 Int64/Float64 列加速；其他列返回 None。
     /// - 跳过 None 与 NaN：原值或前值任一缺失时结果为 None。
@@ -545,14 +757,20 @@ impl Series {
         }
         let p = periods;
         if p == 0 {
-            // 与 主流库 一致：返回全 0
+            // 与 主流库 一致：(v - v) / v → v == 0 时 0/0 = NaN，其余 0.0
             let data = match &self.data {
                 ColumnData::Int(v) => {
-                    let result: Vec<Option<f64>> = v.par_iter().map(|x| x.map(|_| 0.0)).collect();
+                    let result: Vec<Option<f64>> = v
+                        .par_iter()
+                        .map(|x| x.map(|x| if x == 0 { f64::NAN } else { 0.0 }))
+                        .collect();
                     ColumnData::Float(result)
                 }
                 ColumnData::Float(v) => {
-                    let result: Vec<Option<f64>> = v.par_iter().map(|x| x.map(|_| 0.0)).collect();
+                    let result: Vec<Option<f64>> = v
+                        .par_iter()
+                        .map(|x| x.map(|x| if x == 0.0 || x.is_nan() { f64::NAN } else { 0.0 }))
+                        .collect();
                     ColumnData::Float(result)
                 }
                 _ => return None,
@@ -584,10 +802,20 @@ impl Series {
                         .map(|i| {
                             let cur = v[i]?;
                             let prev = v[i - abs_p]?;
+                            // pandas 3.1.1 公式 a / b - 1；b == 0: a == 0 → None,
+                            // a > 0 → +inf, a < 0 → -inf
                             if prev == 0 {
-                                None
+                                if cur == 0 {
+                                    None
+                                } else {
+                                    Some(if cur > 0 {
+                                        f64::INFINITY
+                                    } else {
+                                        f64::NEG_INFINITY
+                                    })
+                                }
                             } else {
-                                Some((cur as f64 - prev as f64) / prev as f64)
+                                Some(cur as f64 / prev as f64 - 1.0)
                             }
                         })
                         .collect();
@@ -600,9 +828,17 @@ impl Series {
                             let cur = v[i]?;
                             let prev = v[i + abs_p]?;
                             if prev == 0 {
-                                None
+                                if cur == 0 {
+                                    None
+                                } else {
+                                    Some(if cur > 0 {
+                                        f64::INFINITY
+                                    } else {
+                                        f64::NEG_INFINITY
+                                    })
+                                }
                             } else {
-                                Some((cur as f64 - prev as f64) / prev as f64)
+                                Some(cur as f64 / prev as f64 - 1.0)
                             }
                         })
                         .collect();
@@ -618,10 +854,19 @@ impl Series {
                         .map(|i| {
                             let cur = v[i]?;
                             let prev = v[i - abs_p]?;
-                            if prev.is_nan() || prev == 0.0 {
-                                None
+                            // NaN 经 a/b-1 自然传播；prev == 0.0 (NaN 不满足) → ±inf
+                            if prev == 0.0 {
+                                if cur == 0.0 {
+                                    None
+                                } else {
+                                    Some(if cur > 0.0 {
+                                        f64::INFINITY
+                                    } else {
+                                        f64::NEG_INFINITY
+                                    })
+                                }
                             } else {
-                                Some((cur - prev) / prev)
+                                Some(cur / prev - 1.0)
                             }
                         })
                         .collect();
@@ -633,10 +878,18 @@ impl Series {
                         .map(|i| {
                             let cur = v[i]?;
                             let prev = v[i + abs_p]?;
-                            if prev.is_nan() || prev == 0.0 {
-                                None
+                            if prev == 0.0 {
+                                if cur == 0.0 {
+                                    None
+                                } else {
+                                    Some(if cur > 0.0 {
+                                        f64::INFINITY
+                                    } else {
+                                        f64::NEG_INFINITY
+                                    })
+                                }
                             } else {
-                                Some((cur - prev) / prev)
+                                Some(cur / prev - 1.0)
                             }
                         })
                         .collect();
@@ -686,6 +939,89 @@ impl Series {
                 .into_par_iter()
                 .map(|i| match (v[i], other[i]) {
                     (Some(x), Some(y)) => (if x { 1.0 } else { 0.0 }) * y,
+                    _ => 0.0,
+                })
+                .sum(),
+            _ => return None,
+        };
+        Some(result)
+    }
+
+    /// 点积（Series 版）：``sum(self[i] * other[i])``，跳过任一侧为 None 的位置。
+    ///
+    /// - Int64/Float64/Bool 列的任意组合加速；String/Categorical 返回 None。
+    /// - 长度不匹配返回 None（由 Python 层抛 ValueError）。
+    /// - Float 侧跳过 NaN（与 :meth:`dot_f64` 一致）；Python 层对含 NaN 语义敏感
+    ///   的 Float 组合自行回退。
+    pub fn dot_series(&self, other: &Series) -> Option<f64> {
+        if self.len() != other.len() {
+            return None;
+        }
+        let n = self.len();
+        if n == 0 {
+            return Some(0.0);
+        }
+        let result = match (&self.data, &other.data) {
+            (ColumnData::Int(a), ColumnData::Int(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) => x as f64 * y as f64,
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Int(a), ColumnData::Float(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) if !y.is_nan() => x as f64 * y,
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Float(a), ColumnData::Int(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) if !x.is_nan() => x * y as f64,
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Float(a), ColumnData::Float(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => x * y,
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Bool(a), ColumnData::Bool(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) => (x as i64 as f64) * (y as i64 as f64),
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Bool(a), ColumnData::Int(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) => (x as i64 as f64) * (y as f64),
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Int(a), ColumnData::Bool(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) => (x as f64) * (y as i64 as f64),
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Bool(a), ColumnData::Float(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) if !y.is_nan() => (x as i64 as f64) * y,
+                    _ => 0.0,
+                })
+                .sum(),
+            (ColumnData::Float(a), ColumnData::Bool(b)) => (0..n)
+                .into_par_iter()
+                .map(|i| match (a[i], b[i]) {
+                    (Some(x), Some(y)) if !x.is_nan() => x * (y as i64 as f64),
                     _ => 0.0,
                 })
                 .sum(),
