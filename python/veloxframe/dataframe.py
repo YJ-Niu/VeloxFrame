@@ -4681,14 +4681,16 @@ class DataFrame:
     @staticmethod
     def read_json(
         path: str,
-        orient: str = "records",
+        orient: Optional[str] = None,
         lines: bool = False,
         encoding: str = "utf-8",
     ) -> "DataFrame":
         """从 JSON 文件读取 DataFrame (v1.2.0)。
 
         :param path: JSON 文件路径
-        :param orient: JSON 格式方向
+        :param orient: JSON 格式方向 (默认 None，按 'columns' 处理——主流库
+            默认 None 为自动检测，本实现未实现自动检测，None 取 to_json 的
+            默认写出格式 'columns' 保证写读往返)
         :param lines: 是否按行读取 JSON
         :param encoding: 文件编码
         """
@@ -10444,12 +10446,67 @@ class DataFrame:
         return DataFrame(new_data, index=new_index)
 
     def droplevel(self, level, axis: int = 0) -> "DataFrame":
-        """删除索引级别。
+        """删除索引级别 (主流库 3.1.1)。
 
-        :param level: 要删除的级别 (int 或 str)
+        :param level: 要删除的级别 (int 或 str，支持 list)
         :param axis: 0=索引, 1=列
         """
-        return self.copy()
+        if axis not in (0, None):
+            # MI 列标签：删除指定级别
+            mi = getattr(self, "_mi_columns", None)
+            if not mi or not all(isinstance(v, tuple) for v in mi):
+                return self.copy(deep=True)
+            n = len(mi[0])
+            lvls = list(level) if isinstance(level, (list, tuple)) else [level]
+            pos = set()
+            for lv in lvls:
+                if isinstance(lv, bool) or not isinstance(lv, (int, str)):
+                    raise TypeError(f"level {lv!r} must be int or str")
+                pos.add(
+                    lv % n
+                    if (isinstance(lv, int) and lv < 0)
+                    else (
+                        lv
+                        if isinstance(lv, int)
+                        else next(i for i, x in enumerate(mi[0]) if x == lv)
+                    )
+                )
+            keep = [i for i in range(n) if i not in pos]
+            df = self.copy(deep=True)
+            df._mi_columns = [
+                tuple(c[i] for i in keep) for c in mi
+            ]
+            return df
+        df = self.copy(deep=True)
+        idx = df._index
+        if idx is None or not (idx and isinstance(idx[0], tuple)):
+            return df
+        n = len(idx[0])
+        lvls = list(level) if isinstance(level, (list, tuple)) else [level]
+        pos = set()
+        for lv in lvls:
+            if isinstance(lv, bool) or not isinstance(lv, (int, str)):
+                raise TypeError(f"level {lv!r} must be int or str")
+            pos.add(
+                lv % n
+                if (isinstance(lv, int) and lv < 0)
+                else (
+                    lv
+                    if isinstance(lv, int)
+                    else next(i for i, x in enumerate(idx[0]) if x == lv)
+                )
+            )
+        keep = [i for i in range(n) if i not in pos]
+        new_idx = []
+        for t in idx:
+            if isinstance(t, tuple):
+                kt = tuple(t[i] for i in keep)
+                new_idx.append(kt[0] if len(kt) == 1 else kt)
+            else:
+                new_idx.append(t)
+        df._index = new_idx
+        df._cached_index_ref = None
+        return df
 
     def swaplevel(self, i: int = -2, j: int = -1, axis: int = 0) -> "DataFrame":
         """交换多级索引/列的级别 (主流库 3.1.1: 实际交换 level i 与 j)。"""
@@ -10483,6 +10540,7 @@ class DataFrame:
             lt[pi], lt[pj] = lt[pj], lt[pi]
             new_idx.append(tuple(lt))
         df._index = new_idx
+        df._cached_index_ref = None
         return df
 
     def reorder_levels(self, order, axis: int = 0) -> "DataFrame":

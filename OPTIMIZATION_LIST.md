@@ -4192,10 +4192,66 @@ veloxframe/
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~144     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2332    | ~10      | 99%     |
-| **总计**                 | **~2635** | **~28**  | **99%** |
+| pandas 3.1.1 对齐        | ~2337    | ~10      | 99%     |
+| **总计**                 | **~2640** | **~28**  | **99%** |
 
 ---
+
+### 8.73 TESTING.md 归档审查 + 5 真实缺陷修复（2026-12-01）
+
+背景：用户指令审查 TESTING.md 标注「不跑」的历史文件（能不归档就不归档，
+不能归档看处理方式）。
+
+**1. 归档审查结论**
+
+- 历史探针 131 个（round23-152，2611 项）= **增量式实时对照**（每项
+  vf vs pandas 实时计算，非静态期望），全量可跑 ~34s → **不归档**，
+  升级为深度回归库；新增 `testing/verify/run_all_probes.py`（批量独立
+  进程 + 已知 FAIL 基线比对 + 退出码 0/1）。
+- `smoke_round21.py`（277 行有断言，当前全过 0.32s）/ `perf_verify_write.py`
+  （CSV 写路径 Python/Rust 一致性，有断言全过 0.4s）→ **不归档**，
+  纳入手动回归（TESTING.md §2.2）。
+- 剖析脚本 10 个（perf_test1-7 / perf_cprofile* / perf_prof*）= 无断言
+  剖析工具（单个秒级）→ 保留归档，按需手动跑。
+- `testing_*.py` 4 个对比大脚本 = 依赖 matplotlib/rsplotlib 本机缺库
+  无法运行 → 保留归档（归档原因落档）。
+
+**2. 首轮批量暴露的 5 个真实缺陷（全部修复）**
+
+| 缺陷 | 根因 | 修复 |
+|---|---|---|
+| S.set_axis / S.droplevel / S.swaplevel 不生效（4 探针项） | `index` 属性 `_cached_index_ref` 缓存遮蔽：修改 `_index` 后未清缓存，`copy()` 继承旧缓存引用 | series.py 16 处 `_index` 修改点 + DF.swaplevel index 分支统一 `._cached_index_ref = None` |
+| D.droplevel 未实现（原 `return self.copy()`） | 缺口 | 实现（S 版语义：tuple 检测/单元素 tuple 展开，支持 int/str/list 级别 + axis=1 MI 列标签） |
+| to_json 默认 orient 写读往返读回空（columns 恢复、行为 0） | Rust read_json 只解析旧 array 格式 `{col:[val]}`，而 to_json 按 pandas 写出 `{col:{idx:val}}`；且返回不含 index | Rust `read_json` 返回改三元组（+index）；columns 分支支持 dict 格式（index=内层键并集）；index 分支外层键还原为 index（原错误地塞成 "index" 列）；split 分支读 "index" 字段；Python 侧 index 传 `_from_inner` |
+| read_json 默认 orient 与 pandas 不一致 | vf 默认 "records"（读 columns 文件丢行）；pandas 默认 None=自动检测 | 默认改 None + 简化自动检测（数组→records，对象→columns）+ index 标签数值推断（str "0","1"→int 0,1，对齐 pandas） |
+| JSON 对象序 = 字母序 | serde_json 默认 BTreeMap，列/index 顺序与写出顺序不符 | 启用 `preserve_order` 特性（IndexMap，插入序） |
+
+**3. 验证（全绿）**
+
+- build（fmt/clippy/release/smoke/6 verify/993）：`all post-build tests passed.`
+- Python io 变更后回归：993 passed + 10 skipped；round153 `TOTAL FAILS: 0`
+- `run_all_probes.py`：131 文件，TOTAL FAILS 13（= 已知基线 13/13 命中），
+  **NEW FAILS: 0**，退出码 0
+- perf vf：**0.504s**（基线 0.505s——preserve_order/重建无性能回退；
+  回归线仍为 >0.6s）
+- 交叉读：pandas 3.1.1 成功读 vf to_json 输出（shape/index/columns 一致）
+
+**4. 已知 FAIL 基线（13 项，明细在 run_all_probes.py 头部集合）**
+
+- 去引用清理 11：SGB.transform list×7（NotImplementedError 消息删 URL）、
+  D.to_json table×2（schema 删 pandas_version 字段）、S.repeat axis=1
+  （消息去厂商名）、D.stack dropna=False（消息删 "of pandas"）
+- 预存显示差异 2：S.reset_index（列名 '0' str vs 0 int）、D.set_index
+  multi（空 DF to_numpy (2,0) vs (0,0)）
+
+**5. 记录不修**
+
+- read_json values 层：整数值 float 1.0 → vf float vs pandas int64
+  （norm 归一不区分，无测试可捕获）
+- pandas orient=None 全自动检测（split/index 嵌套对象格式无法结构区分，
+  本实现只做 array/object 二分）
+- DF 侧其余 `_index` 修改点（droplevel/swaplevel 外 20+ 处）同类缓存
+  遮蔽潜在风险（S 侧已全部修复；D 侧未暴露于探针）
 
 ## 优先级排序
 

@@ -28,7 +28,7 @@ parquet = { version = "60.2.0", default-features = false, features = [
     "zstd",
 ] }
 # JSON 读写 (纯 Rust，无外部 C 依赖)
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [profile.release]
 opt-level = 3

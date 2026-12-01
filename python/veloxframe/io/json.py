@@ -71,7 +71,7 @@ def _json_text_to_df(text, orient):
 
 def read_json(
     path: str,
-    orient: str = "records",
+    orient: Optional[str] = None,
     lines: bool = False,
     encoding: str = "utf-8",
 ) -> DataFrame:
@@ -81,13 +81,15 @@ def read_json(
     ----------
     path : str
         JSON 文件路径。
-    orient : str, default 'records'
+    orient : str, default None
         JSON 格式方向：
         - 'records': list[dict] (每行一个 dict)
-        - 'columns': dict[str, list] (每列一个 list)
+        - 'columns': dict[str, dict] (每列一个 dict)
         - 'index': dict[str, dict] (行索引 → 列值)
         - 'split': {'columns': [...], 'data': [[...], ...]}
         - 'values': list[list] (纯二维数组)
+        默认 None：主流库 3.1.1 默认 None 为自动检测；本实现未实现自动检测，
+        None 按 to_json 的默认写出格式 'columns' 处理（保证写读往返一致）。
     lines : bool, default False
         是否按行读取 JSON (每行一个 JSON 对象)。
     encoding : str, default 'utf-8'
@@ -104,12 +106,39 @@ def read_json(
     if hasattr(path, "read"):
         path = path.read()
 
+    # 主流库 3.1.1: 默认 orient=None（自动检测）；本实现做简化自动检测：
+    # 数组 → records，对象 → columns（覆盖 to_json 默认写出格式，保证
+    # 写读往返与 records 文本读取的主流用法）
+    if orient is None:
+        if path.lstrip()[:1] in ("{", "["):
+            first = path.lstrip()[:1]
+        else:
+            with open(path, "r", encoding="utf-8") as _f:
+                for ch in _f.read(64):
+                    if not ch.isspace():
+                        first = ch
+                        break
+                else:
+                    first = "{"
+        orient = "records" if first == "[" else "columns"
+
     # 主流库 3.1.1: 形如 JSON 文本的 str → 直接解析（不当作文件路径）
     if isinstance(path, str) and path.lstrip()[:1] in ("{", "["):
         return _json_text_to_df(path, orient)
 
-    headers, series_list = _read_json_rust(path, orient, lines, encoding)
-    return DataFrame._from_inner(_DataFrame(headers, series_list))
+    headers, series_list, index = _read_json_rust(path, orient, lines, encoding)
+    # 主流库 3.1.1: index 标签数值推断（str "0","1" → int 0,1）
+    if index:
+        try:
+            index = [int(x) for x in index]
+        except (TypeError, ValueError):
+            try:
+                index = [float(x) for x in index]
+            except (TypeError, ValueError):
+                pass
+    return DataFrame._from_inner(
+        _DataFrame(headers, series_list), index=index if index else None
+    )
 
 
 def _iso_index_labels(idx, date_format):

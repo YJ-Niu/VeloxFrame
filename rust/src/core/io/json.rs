@@ -15,14 +15,18 @@ use std::io::Write;
 /// 列名和列数据的类型别名
 type ColumnData = (Vec<String>, Vec<Vec<Option<String>>>);
 
-/// 从 JSON 文件读取并解析为 DataFrame（列名 + Series 列表）。
+/// 从 JSON 文件读取并解析为 DataFrame（列名 + Series 列表 + index）。
 ///
 /// 支持 orient 参数：
 /// - 'records': `[{col1: val, col2: val}, ...]`
-/// - 'columns': `{col1: [val1, val2], col2: [val3, val4]}`
+/// - 'columns': `{col1: {idx: val, ...}, col2: {...}}`（主流库 3.1.1 to_json
+///   默认写出格式）；兼容旧 array 格式 `{col1: [val1, val2], ...}`
 /// - 'index': `{idx1: {col1: val, col2: val}, idx2: ...}`
-/// - 'split': `{columns: [...], data: [[...], ...]}`
+/// - 'split': `{columns: [...], index: [...], data: [[...], ...]}`
 /// - 'values': `[[val1, val2], [val3, val4]]`
+///
+/// 返回 index（JSON 行标签；空 vec = 无显式 index，Python 侧用默认
+/// RangeIndex）。
 #[pyfunction]
 pub fn read_json(
     py: Python<'_>,
@@ -30,12 +34,12 @@ pub fn read_json(
     orient: &str,
     lines: bool,
     encoding: &str,
-) -> PyResult<(Vec<String>, Vec<PySeries>)> {
+) -> PyResult<(Vec<String>, Vec<PySeries>, Vec<String>)> {
     let orient_str = orient.to_string();
     let encoding_str = encoding.to_string();
 
     // 释放 GIL 进行文件读取和 JSON 解析
-    let (headers, cols) = py.detach(|| -> PyResult<ColumnData> {
+    let ((headers, cols), index) = py.detach(|| -> PyResult<(ColumnData, Vec<String>)> {
         if lines {
             // 按行读取 JSON (每行一个 JSON 对象)
             let content = read_file_with_encoding(path, &encoding_str)?;
@@ -50,10 +54,10 @@ pub fn read_json(
                 .collect::<PyResult<Vec<_>>>()?;
 
             if records.is_empty() {
-                return Ok((vec![], vec![]));
+                return Ok(((vec![], vec![]), Vec::new()));
             }
             let (headers, cols) = records_to_columns(&records);
-            Ok((headers, cols))
+            Ok(((headers, cols), Vec::new()))
         } else {
             let content = read_file_with_encoding(path, &encoding_str)?;
             let root: Value = serde_json::from_str(&content).map_err(|e| {
@@ -70,7 +74,7 @@ pub fn read_json(
         .map(|(name, values)| strings_to_series(name, values))
         .collect();
 
-    Ok((headers, series_list))
+    Ok((headers, series_list, index))
 }
 
 /// 读取文件内容，处理编码
@@ -86,51 +90,70 @@ fn read_file_with_encoding(path: &str, encoding: &str) -> PyResult<String> {
     }
 }
 
-/// 解析 JSON Value 为列格式
-fn parse_json_value(root: &Value, orient: &str) -> PyResult<ColumnData> {
+/// 解析 JSON Value 为列格式 + index
+fn parse_json_value(root: &Value, orient: &str) -> PyResult<(ColumnData, Vec<String>)> {
     match orient {
         "records" => {
             let records: Vec<Value> = root.as_array().cloned().unwrap_or_default();
             if records.is_empty() {
-                return Ok((vec![], vec![]));
+                return Ok(((vec![], vec![]), Vec::new()));
             }
-            Ok(records_to_columns(&records))
+            Ok((records_to_columns(&records), Vec::new()))
         }
         "columns" => {
             let obj = root.as_object().ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("orient='columns' requires a JSON object")
             })?;
+            // 主流库 3.1.1 columns 格式: {col: {idx: val}}（to_json 默认写出）；
+            // 兼容旧 array 格式 {col: [val, ...]}
+            let mut index_keys: Vec<String> = Vec::new();
+            let mut index_set: HashMap<String, usize> = HashMap::new();
+            for v in obj.values() {
+                if let Some(m) = v.as_object() {
+                    for idx in m.keys() {
+                        if !index_set.contains_key(idx) {
+                            index_set.insert(idx.clone(), index_keys.len());
+                            index_keys.push(idx.clone());
+                        }
+                    }
+                }
+            }
             let mut headers: Vec<String> = Vec::new();
             let mut cols: Vec<Vec<Option<String>>> = Vec::new();
             for (k, v) in obj {
                 headers.push(k.clone());
-                let col = v
-                    .as_array()
-                    .map(|arr| arr.iter().map(json_value_to_opt_string).collect())
-                    .unwrap_or_default();
+                let mut col: Vec<Option<String>> = Vec::new();
+                if let Some(m) = v.as_object() {
+                    for idx in &index_keys {
+                        col.push(m.get(idx).map(json_value_to_opt_string).unwrap_or(None));
+                    }
+                } else if let Some(arr) = v.as_array() {
+                    col = arr.iter().map(json_value_to_opt_string).collect();
+                } else {
+                    col.push(json_value_to_opt_string(v));
+                }
                 cols.push(col);
             }
-            Ok((headers, cols))
+            Ok(((headers, cols), index_keys))
         }
         "index" => {
             let obj = root.as_object().ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("orient='index' requires a JSON object")
             })?;
+            // 主流库 3.1.1: 外层键 = 行 index（还原为 DataFrame index，
+            // 而非旧实现的 "index" 列）
+            let mut index_keys: Vec<String> = Vec::new();
             let mut records: Vec<Value> = Vec::new();
             for (idx, row_val) in obj {
+                index_keys.push(idx.clone());
                 if let Some(row_obj) = row_val.as_object() {
-                    let mut map = serde_json::Map::new();
-                    map.insert("index".to_string(), Value::String(idx.clone()));
-                    for (k, v) in row_obj {
-                        map.insert(k.clone(), v.clone());
-                    }
-                    records.push(Value::Object(map));
+                    records.push(Value::Object(row_obj.clone()));
                 }
             }
             if records.is_empty() {
-                return Ok((vec![], vec![]));
+                return Ok(((vec![], vec![]), Vec::new()));
             }
-            Ok(records_to_columns(&records))
+            Ok((records_to_columns(&records), index_keys))
         }
         "split" => {
             let obj = root.as_object().ok_or_else(|| {
@@ -150,13 +173,23 @@ fn parse_json_value(root: &Value, orient: &str) -> PyResult<ColumnData> {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            // 主流库 3.1.1 split 格式含 "index" 字段
+            let index: Vec<String> = obj
+                .get("index")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap_or_default().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let cols = rows_to_cols(&data, headers.len());
-            Ok((headers, cols))
+            Ok(((headers, cols), index))
         }
         "values" => {
             let data = root.as_array().cloned().unwrap_or_default();
             if data.is_empty() {
-                return Ok((vec![], vec![]));
+                return Ok(((vec![], vec![]), Vec::new()));
             }
             let ncols = data
                 .first()
@@ -165,7 +198,7 @@ fn parse_json_value(root: &Value, orient: &str) -> PyResult<ColumnData> {
                 .unwrap_or(0);
             let headers: Vec<String> = (0..ncols).map(|i| format!("col{i}")).collect();
             let cols = rows_to_cols(&data, ncols);
-            Ok((headers, cols))
+            Ok(((headers, cols), Vec::new()))
         }
         _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "Unknown orient: {orient}"

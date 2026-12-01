@@ -2127,6 +2127,7 @@ class Series:
         if inplace:
             self._inner = _PySeries(new_values, self.name)
             self._index = new_index
+            self._cached_index_ref = None
             return self
         return Series(new_values, name=self.name, index=new_index)
 
@@ -2437,6 +2438,7 @@ class Series:
         if inplace:
             self._inner = inner
             self._index = new_index
+            self._cached_index_ref = None
             return self
         return Series._from_inner(inner, new_index, self._dtype_str)
 
@@ -2680,6 +2682,7 @@ class Series:
         if inplace:
             self._inner = _PySeries(new_values, self.name)
             self._index = new_index
+            self._cached_index_ref = None
             return self
         return Series(
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
@@ -2715,6 +2718,7 @@ class Series:
                 if inplace:
                     self._inner = result._inner
                     self._index = []
+                    self._cached_index_ref = None
                     return self
                 return result
             return self if inplace else self.copy()
@@ -2736,6 +2740,7 @@ class Series:
         if inplace:
             self._inner = _PySeries(new_values, self.name)
             self._index = new_index
+            self._cached_index_ref = None
             return None
         return Series(
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
@@ -2812,6 +2817,7 @@ class Series:
                 new_idx.append(t)
         result = self.copy()
         result._index = new_idx
+        result._cached_index_ref = None
         return result
 
     def reindex(
@@ -3183,6 +3189,7 @@ class Series:
                         new_values, self.name, dtype=self._dtype_str
                     )
                     self._index = new_index
+                    self._cached_index_ref = None
                     return self
                 return Series(
                     new_values,
@@ -3208,6 +3215,7 @@ class Series:
         if inplace:
             self._inner = _PySeries(new_values, self.name, dtype=self._dtype_str)
             self._index = new_index
+            self._cached_index_ref = None
             return self
         return Series(
             new_values, name=self.name, dtype=self._dtype_str, index=new_index
@@ -3594,6 +3602,7 @@ class Series:
                 new_idx.append(t)
         result = self.copy()
         result._index = new_idx
+        result._cached_index_ref = None
         return result
 
     def rename(
@@ -3645,6 +3654,7 @@ class Series:
                     )
                 else:
                     self._index = list(index) if not isinstance(index, list) else index
+                self._cached_index_ref = None
                 return self
             if callable(index):
                 new_index = (
@@ -3669,6 +3679,7 @@ class Series:
             if inplace:
                 if self._index is not None:
                     self._index = [mapper(idx) for idx in self._index]
+                self._cached_index_ref = None
                 return self
             if self._index is not None:
                 return Series(
@@ -5767,6 +5778,7 @@ class Series:
         """辅助方法：原地应用结果。"""
         self._inner = _PySeries(list(result.values), self.name)
         self._index = list(result._index) if result._index is not None else None
+        self._cached_index_ref = None
         return self
 
     # ---------- 聚合扩展 ----------
@@ -5972,6 +5984,7 @@ class Series:
         if inplace:
             self._inner = _PySeries(list(new_s.values), self.name)
             self._index = None
+            self._cached_index_ref = None
             return self
         return new_s
 
@@ -5987,6 +6000,7 @@ class Series:
             new_index = self._index[:pos] + self._index[pos + 1 :]  # noqa
             self._inner = _PySeries(new_values, self.name)
             self._index = new_index
+            self._cached_index_ref = None
             return val
         raise KeyError(f"'{item}' not found in index")
 
@@ -7593,6 +7607,7 @@ class Series:
                     f"length of the axis ({len(self)})"
                 )
             s._index = labels
+            s._cached_index_ref = None
         elif axis == 1:
             if len(labels) != 1:
                 raise ValueError("Length of new names must be 1 for Series (axis=1)")
