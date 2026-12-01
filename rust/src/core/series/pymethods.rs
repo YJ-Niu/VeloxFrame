@@ -12,9 +12,25 @@ use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3::types::PyAnyMethods;
 use pyo3::types::{PyBool, PyBoolMethods, PyFloat, PyInt, PyList, PyString, PyTuple};
+use rayon::prelude::*;
 
 use crate::core::dtype::{CategoricalData, ColumnData, DType};
 use crate::core::series::{AggResult, PySeries, Series};
+
+impl PySeries {
+    /// 将 Bool 掩码包装为 PySeries（保留 base 的列名）；比较零穿越路径共用。
+    /// Bool 列存储为 Vec<Option<bool>>：比较/isin 掩码无缺失（None 位已按
+    /// False 处理在内核内），全部以 Some 存储。
+    fn from_bool_mask(base: &Series, mask: Vec<bool>) -> PySeries {
+        let mask: Vec<Option<bool>> = mask.into_iter().map(Some).collect();
+        PySeries {
+            inner: Series {
+                name: base.name.clone(),
+                data: ColumnData::Bool(mask),
+            },
+        }
+    }
+}
 
 #[pymethods]
 impl PySeries {
@@ -362,108 +378,94 @@ impl PySeries {
         Ok(PySeries { inner })
     }
 
-    // ---------- 比较 (返回 Python list[bool]) ----------
+    /// 以 Bool Series 掩码过滤（零穿越：mask 按引用，无 Vec<bool> 边界穿越）。
+    fn filter_series(&self, py: Python<'_>, mask: &Self) -> Self {
+        let inner = py.detach(|| self.inner.filter_by_series(&mask.inner));
+        PySeries { inner }
+    }
 
-    fn eq_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        value: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
+    // ---------- 比较 (零穿越：返回 Bool Series；类型不支持返回 None，Python 回退/报错) ----------
+
+    fn eq_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
         // 在 GIL 内提取 Rust 值，然后释放 GIL 计算掩码
         let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
-            let v = i.extract::<i64>()?;
+            let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.eq_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
-            let v = f.extract::<f64>()?;
+            let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.eq_scalar_f64(v))
         } else if let Ok(b) = value.cast::<PyBool>() {
             let v = b.is_true();
             py.detach(|| self.inner.eq_scalar_bool(v))
         } else if let Ok(s) = value.cast::<PyString>() {
-            let v = s.extract::<String>()?;
+            let v = s.extract::<String>().ok()?;
             py.detach(|| self.inner.eq_scalar_str(&v))
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "value type not supported",
-            ));
+            return None;
         };
-        PyList::new(py, mask.iter().copied())
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    fn gt_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        value: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
+    fn ne_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
+        // 复用 eq 分派，掩码并行取反（eq 结果无缺失位）
+        let r = self.eq_scalar(py, value)?;
+        let mask: Vec<bool> = match &r.inner.data {
+            ColumnData::Bool(v) => v.par_iter().map(|b| b.unwrap_or(false)).collect(),
+            _ => return None,
+        };
+        Some(Self::from_bool_mask(&r.inner, mask))
+    }
+
+    fn gt_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
         let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
-            let v = i.extract::<i64>()?;
+            let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.gt_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
-            let v = f.extract::<f64>()?;
+            let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.gt_scalar_f64(v))
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "gt only supports int/float",
-            ));
+            return None;
         };
-        PyList::new(py, mask.iter().copied())
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    fn lt_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        value: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
+    fn lt_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
         let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
-            let v = i.extract::<i64>()?;
+            let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.lt_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
-            let v = f.extract::<f64>()?;
+            let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.lt_scalar_f64(v))
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "lt only supports int/float",
-            ));
+            return None;
         };
-        PyList::new(py, mask.iter().copied())
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    fn ge_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        value: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
+    fn ge_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
         let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
-            let v = i.extract::<i64>()?;
+            let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.ge_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
-            let v = f.extract::<f64>()?;
+            let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.ge_scalar_f64(v))
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "ge only supports int/float",
-            ));
+            return None;
         };
-        PyList::new(py, mask.iter().copied())
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    fn le_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        value: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyList>> {
+    fn le_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
         let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
-            let v = i.extract::<i64>()?;
+            let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.le_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
-            let v = f.extract::<f64>()?;
+            let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.le_scalar_f64(v))
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "le only supports int/float",
-            ));
+            return None;
         };
-        PyList::new(py, mask.iter().copied())
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
     // ---------- 聚合 ----------
@@ -1761,12 +1763,7 @@ impl PySeries {
     }
 
     /// 零边界穿越 where（标量 other）：按 self.dtype 提取标量，不匹配返回 None。
-    fn where_scalar(
-        &self,
-        py: Python<'_>,
-        cond: &Self,
-        other: &Bound<'_, PyAny>,
-    ) -> Option<Self> {
+    fn where_scalar(&self, py: Python<'_>, cond: &Self, other: &Bound<'_, PyAny>) -> Option<Self> {
         use crate::core::series::numeric_ops::WhereScalar;
         let scalar = match self.inner.dtype() {
             DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
@@ -1779,12 +1776,7 @@ impl PySeries {
     }
 
     /// 零边界穿越 mask（标量 other）。
-    fn mask_scalar(
-        &self,
-        py: Python<'_>,
-        cond: &Self,
-        other: &Bound<'_, PyAny>,
-    ) -> Option<Self> {
+    fn mask_scalar(&self, py: Python<'_>, cond: &Self, other: &Bound<'_, PyAny>) -> Option<Self> {
         use crate::core::series::numeric_ops::WhereScalar;
         let scalar = match self.inner.dtype() {
             DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
@@ -1834,27 +1826,21 @@ impl PySeries {
         }
         let result = match &self.inner.data {
             ColumnData::Int(a) => (0..n)
-                .filter_map(|i| {
-                    match (a[i], vals[i]) {
-                        (Some(x), Some(y)) => Some(x as f64 * y),
-                        _ => None,
-                    }
+                .filter_map(|i| match (a[i], vals[i]) {
+                    (Some(x), Some(y)) => Some(x as f64 * y),
+                    _ => None,
                 })
                 .sum(),
             ColumnData::Float(a) => (0..n)
-                .filter_map(|i| {
-                    match (a[i], vals[i]) {
-                        (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => Some(x * y),
-                        _ => None,
-                    }
+                .filter_map(|i| match (a[i], vals[i]) {
+                    (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => Some(x * y),
+                    _ => None,
                 })
                 .sum(),
             ColumnData::Bool(a) => (0..n)
-                .filter_map(|i| {
-                    match (a[i], vals[i]) {
-                        (Some(x), Some(y)) => Some((x as i64 as f64) * y),
-                        _ => None,
-                    }
+                .filter_map(|i| match (a[i], vals[i]) {
+                    (Some(x), Some(y)) => Some((x as i64 as f64) * y),
+                    _ => None,
                 })
                 .sum(),
             _ => return None,
@@ -1880,24 +1866,32 @@ impl PySeries {
     // 每个方法接受目标 dtype 的 Vec，返回与 self 等长的布尔掩码。
     // 不匹配 dtype 时返回全 false 的 Vec，Python 层据此回退到通用实现。
 
-    /// Int64 列的 isin。
-    fn isin_i64(&self, py: Python<'_>, values: Vec<i64>) -> Vec<bool> {
-        py.detach(|| self.inner.isin_i64(values))
+    /// Int64 列 isin（零穿越版：返回 Bool Series；values 含非 int 元素返回 None 回退）。
+    fn isin_i64(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> Option<Self> {
+        let v: Vec<i64> = values.extract().ok()?;
+        let mask = py.detach(|| self.inner.isin_i64(v));
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    /// Float64 列的 isin。
-    fn isin_f64(&self, py: Python<'_>, values: Vec<f64>) -> Vec<bool> {
-        py.detach(|| self.inner.isin_f64(values))
+    /// Float64 列 isin（零穿越版；values 含非 float 元素返回 None 回退）。
+    fn isin_f64(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> Option<Self> {
+        let v: Vec<f64> = values.extract().ok()?;
+        let mask = py.detach(|| self.inner.isin_f64(v));
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    /// Bool 列的 isin。
-    fn isin_bool(&self, py: Python<'_>, values: Vec<bool>) -> Vec<bool> {
-        py.detach(|| self.inner.isin_bool(values))
+    /// Bool 列 isin（零穿越版；values 含非 bool 元素返回 None 回退）。
+    fn isin_bool(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> Option<Self> {
+        let v: Vec<bool> = values.extract().ok()?;
+        let mask = py.detach(|| self.inner.isin_bool(v));
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
-    /// String 列的 isin。
-    fn isin_string(&self, py: Python<'_>, values: Vec<String>) -> Vec<bool> {
-        py.detach(|| self.inner.isin_string(values))
+    /// String 列 isin（零穿越版；values 含非 str 元素返回 None 回退）。
+    fn isin_string(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> Option<Self> {
+        let v: Vec<String> = values.extract().ok()?;
+        let mask = py.detach(|| self.inner.isin_string(v));
+        Some(Self::from_bool_mask(&self.inner, mask))
     }
 
     // ---------- 位置索引（argmax / argmin） ----------

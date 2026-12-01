@@ -47,6 +47,19 @@ fn format_f64_like_python(val: f64) -> String {
     }
 }
 
+/// half-even 取整（对齐 np.round / Python ``round`` 的 banker's rounding）：
+/// 半位时取偶数（2.5→2、3.5→4、-2.5→-2）；非半位与 ``f64::round`` 相同。
+fn round_half_even(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let r = x.round();
+    if (x.fract() == 0.5 || x.fract() == -0.5) && ((r.abs() as i64) % 2) == 1 {
+        return if x > 0.0 { r - 1.0 } else { r + 1.0 };
+    }
+    r
+}
+
 impl Series {
     // ---------- 绝对值 ----------
 
@@ -87,11 +100,7 @@ impl Series {
                     .map(|x| {
                         x.map(|val| {
                             let f = val as f64;
-                            if f < 0.0 {
-                                f64::NAN
-                            } else {
-                                f.sqrt()
-                            }
+                            if f < 0.0 { f64::NAN } else { f.sqrt() }
                         })
                     })
                     .collect();
@@ -124,7 +133,7 @@ impl Series {
 
     // ---------- 四舍五入 ----------
 
-    /// 逐元素四舍五入到 ``decimals`` 位小数（仅 Float64 列）。
+    /// 逐元素四舍五入到 ``decimals`` 位小数（仅 Float64 列，half-even 对齐 np.round）。
     /// Int64 列返回原 Series clone（无需处理）。
     /// 其他 dtype 返回 None。
     pub fn round(&self, decimals: i32) -> Option<Series> {
@@ -134,7 +143,15 @@ impl Series {
                 let factor = 10f64.powi(decimals);
                 let result: Vec<Option<f64>> = v
                     .par_iter()
-                    .map(|x| x.map(|val| (val * factor).round() / factor))
+                    .map(|x| {
+                        x.map(|val| {
+                            if val.is_nan() || val.is_infinite() {
+                                val
+                            } else {
+                                round_half_even(val * factor) / factor
+                            }
+                        })
+                    })
                     .collect();
                 ColumnData::Float(result)
             }
@@ -591,12 +608,7 @@ impl Series {
     /// 三元条件选择（零边界穿越版）：``cond`` 为 Bool Series（None 视为 false），
     /// ``cond[i]`` 为 true 取 ``self[i]``，否则取 ``other[i]``；``negate=true`` 时条件取反（mask 语义）。
     /// - 仅同长度、self/other 同 dtype 的 Int64/Float64/Bool/String 列加速；其他返回 None。
-    pub fn where_series(
-        &self,
-        cond: &Series,
-        other: &Series,
-        negate: bool,
-    ) -> Option<Series> {
+    pub fn where_series(&self, cond: &Series, other: &Series, negate: bool) -> Option<Series> {
         let cb = match &cond.data {
             ColumnData::Bool(b) => b,
             _ => return None,
@@ -769,7 +781,15 @@ impl Series {
                 ColumnData::Float(v) => {
                     let result: Vec<Option<f64>> = v
                         .par_iter()
-                        .map(|x| x.map(|x| if x == 0.0 || x.is_nan() { f64::NAN } else { 0.0 }))
+                        .map(|x| {
+                            x.map(|x| {
+                                if x == 0.0 || x.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    0.0
+                                }
+                            })
+                        })
                         .collect();
                     ColumnData::Float(result)
                 }

@@ -1445,15 +1445,24 @@ class DataFrame:
             cols = []
         return sorted(set(dir(type(self))) | set(vars(self)) | set(cols))
 
-    def _filter_with_mask(self, mask: list) -> "DataFrame":
+    def _filter_with_mask(self, mask) -> "DataFrame":
         if len(mask) != self._nrows:
             raise ValueError(f"mask length {len(mask)} != nrows {self._nrows}")
-        mask_bool = [bool(x) for x in mask]
         cols = self._columns
+        mask_inner = None
+        if isinstance(mask, Series):
+            # 快路径：mask 为 bool Series → 逐列 filter_by_series 零穿越
+            mask_inner = mask._inner
+            mask_bool = [bool(x) for x in mask.values]
+        else:
+            mask_bool = [bool(x) for x in mask]
         new_data = {}
         for c in cols:
             ser = self._inner.get_column(c)
-            new_data[c] = list(ser.filter(mask_bool).values)
+            if mask_inner is not None:
+                new_data[c] = list(ser.filter_series(mask_inner).values)
+            else:
+                new_data[c] = list(ser.filter(mask_bool).values)
         new_index = [i for i, m in zip(self._index, mask_bool) if m]
         return DataFrame(new_data, index=new_index)
 
@@ -1899,7 +1908,8 @@ class DataFrame:
             if name in self._col_categories and self._col_categories[name]:
                 s._categories = list(self._col_categories[name])
             return s
-        return Series(list(ser.values), name=name, dtype=ser.dtype, index=self._index)
+        # 通用路径：get_column 已返回 Rust Series → 零物化零推断直接包装
+        return Series._from_inner(ser, self._index, ser.dtype)
 
     # ---------- 子集 ----------
 

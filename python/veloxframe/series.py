@@ -613,9 +613,19 @@ class Series:
         except (KeyError, IndexError):
             return default
 
-    def _filter_mask(self, mask: list, preserve_dtype: bool = False) -> _PySeries:
+    def _filter_mask(self, mask, preserve_dtype: bool = False) -> _PySeries:
         if len(mask) != len(self):
             raise ValueError(f"mask length {len(mask)} != series length {len(self)}")
+        # 快路径：mask 为 bool Series → filter_by_series 零穿越
+        # （免 list 物化 + 免 Vec<bool> 边界穿越 + 免结果重建）
+        if isinstance(mask, Series):
+            if self._index is not None:
+                mask_vals = [bool(x) for x in mask.values]
+                new_index = [idx for idx, m in zip(self._index, mask_vals) if m]
+            else:
+                new_index = None
+            r = self._inner.filter_series(mask._inner)
+            return Series._from_inner(r, new_index, self._dtype_str)
         rust_mask = [bool(x) for x in mask]
         dtype = self._dtype_str if preserve_dtype else None
         # 保留原始索引：只保留 mask 为 True 的索引
@@ -632,19 +642,21 @@ class Series:
         )
 
     def __eq__(self, other) -> _PySeries:
-        # 标量走 Rust 快速路径；list-like 走 _compare 逐元素比较
+        # 标量走 Rust 快速路径（零穿越：内核直接返回 Bool Series）；
+        # list-like 走 _compare 逐元素比较
         if isinstance(other, (int, float, bool, str, type(None))):
-            mask = self._inner.eq_scalar(other)
-            return Series(mask, name=self.name, dtype="bool", index=self._index)
+            r = self._inner.eq_scalar(other)
+            if r is not None:
+                return Series._from_inner(r, self._index, "bool")
+            raise TypeError("value type not supported")
         return self._compare(other, "eq")
 
     def __ne__(self, other) -> _PySeries:
         if isinstance(other, (int, float, bool, str, type(None))):
-            eq_mask = self._inner.eq_scalar(other)
-            return Series(
-                [not x for x in eq_mask], name=self.name, dtype="bool",
-                index=self._index,
-            )
+            r = self._inner.ne_scalar(other)
+            if r is not None:
+                return Series._from_inner(r, self._index, "bool")
+            raise TypeError("value type not supported")
         return self._compare(other, "ne")
 
     def _cmp_scalar(self, other, op_name: str) -> _PySeries:
@@ -656,18 +668,20 @@ class Series:
         elif dt == "int64" and not isinstance(other, int):
             other = int(other)
 
-        # 调用 Rust 层对应方法
+        # 调用 Rust 层对应方法（零穿越：内核直接返回 Bool Series）
         if op_name == "lt":
-            mask = self._inner.lt_scalar(other)
+            r = self._inner.lt_scalar(other)
         elif op_name == "gt":
-            mask = self._inner.gt_scalar(other)
+            r = self._inner.gt_scalar(other)
         elif op_name == "le":
-            mask = self._inner.le_scalar(other)
+            r = self._inner.le_scalar(other)
         elif op_name == "ge":
-            mask = self._inner.ge_scalar(other)
+            r = self._inner.ge_scalar(other)
         else:
             raise ValueError(f"unsupported op: {op_name}")
-        return Series(mask, name=self.name, dtype="bool", index=self._index)
+        if r is not None:
+            return Series._from_inner(r, self._index, "bool")
+        raise TypeError(f"{op_name} only supports int/float")
 
     def __lt__(self, other) -> _PySeries:
         if isinstance(other, (int, float, bool, str, type(None))):
@@ -881,17 +895,15 @@ class Series:
                         # 根据 Rust 结果推断 dtype 名称
                         rust_dtype = result_inner.dtype
                         new_dtype = "int64" if rust_dtype == "int64" else "float64"
-                        union_index = (
-                            list(self._index)
-                            if self._index is not None
-                            else list(range(len(self)))
-                        )
-                        return Series(
+                        # 零穿越包装：result_inner 已是 Rust Series，免 list 物化+重建
+                        s = Series._from_inner(
                             result_inner,
-                            name=self.name,
-                            dtype=new_dtype,
-                            index=union_index,
+                            list(self._index) if self._index is not None else None,
+                            new_dtype,
                         )
+                        if s.name != self.name:
+                            s._inner.set_name(self.name)
+                        return s
                 except Exception:
                     # Rust 路径失败，回退到 Python 实现
                     pass
@@ -938,17 +950,15 @@ class Series:
                     if result_inner is not None:
                         rust_dtype = result_inner.dtype
                         new_dtype = "int64" if rust_dtype == "int64" else "float64"
-                        union_index = (
-                            list(self._index)
-                            if self._index is not None
-                            else list(range(len(self)))
-                        )
-                        return Series(
+                        # 零穿越包装（同上）
+                        s = Series._from_inner(
                             result_inner,
-                            name=self.name,
-                            dtype=new_dtype,
-                            index=union_index,
+                            list(self._index) if self._index is not None else None,
+                            new_dtype,
                         )
+                        if s.name != self.name:
+                            s._inner.set_name(self.name)
+                        return s
                 except Exception:
                     # Rust 路径失败，回退到 Python 实现
                     pass
@@ -1605,6 +1615,27 @@ class Series:
 
     def isin(self, values) -> _PySeries:
         """判断每个元素是否在 values 中 (pandas 参数名)。"""
+        # 快路径：int/float/bool/str 列 + list-like values → Rust 内核（零物化零重建）。
+        # float 列 values 含 NaN 时回退（内核 to_bits 位匹配会命中标准 NaN，
+        # 与旧 Python set 路径 nan 不命中的锁定行为不一致）。
+        dt = self._dtype_str
+        if dt in ("int64", "float64", "bool", "str"):
+            if isinstance(values, (set, frozenset)) or not isinstance(values, (list, tuple)):
+                values = list(values)
+            if dt == "float64" and any(
+                v is not None and isinstance(v, float) and v != v for v in values
+            ):
+                pass
+            else:
+                kern = {
+                    "int64": "isin_i64",
+                    "float64": "isin_f64",
+                    "bool": "isin_bool",
+                    "str": "isin_string",
+                }[dt]
+                r = getattr(self._inner, kern)(values)
+                if r is not None:
+                    return Series._from_inner(r, self._index, "bool")
         s = set(values)
         out = [v in s for v in self.values]
         return Series(out, name=self.name, index=self._index, dtype="bool")
@@ -5814,6 +5845,12 @@ class Series:
 
         :param decimals: 小数位数
         """
+        # 快路径：Float64 列 → Rust half-even 内核（无 values 物化）；
+        # int 列（结果 float 语义）/str 列/np 整数 decimals 走 Python 回退
+        if isinstance(decimals, int) and self._dtype_str == "float64":
+            r = self._inner.round(decimals)
+            if r is not None:
+                return Series._from_inner(r, self._index, "float64")
         # pandas 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even
         # (14511 样本 × 7 decimals 验证 0 失配，含 inf/-inf/nan 与负 decimals)
         from decimal import Decimal, ROUND_HALF_EVEN

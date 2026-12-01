@@ -3986,18 +3986,61 @@ veloxframe/
 
 ---
 
+### 8.68 性能优化：17 方法批量接线 Rust 内核 + 3 新内核 + 4 语义修复（2026-11-30，round 160）
+
+**动机**：用户指令"修基准里加速比 <1 的方法 + 评估 Rust 依赖是否有更优方案 + 全项目检查确定优化点再整体优化"。**战略判据**："如果没有 pandas 快，就没必要用 rust 开发"——Rust 路径必须快过纯 Python 参考。
+
+**根因（全项目检查结论）**：加速比 <1 的 17 个方法全部是"Python 层未接线已有 Rust 内核"（500k 元素物化 `self.values` × 2 次边界穿越 + Python 循环），**非 Rust 算法慢**；Rust 依赖栈（pyo3 + rayon + std collections；arrow/parquet 仅 IO）无需更换——迁 arrow/polars 引擎不解决 Python↔Rust 边界穿越问题。修法 = 接线 + 条件按引用传（Rust Series 零穿越）+ 标量 other + 结果 `_from_inner` 零推断包装。
+
+**优化项（三部分）**：
+1. **Part 1：5 方法接线**（`duplicated`/`drop_duplicates`/`mode`/`where`/`mask`）：`duplicated`/`drop_duplicates` → `duplicated_series`/`drop_duplicates_with_index`（indices 升序）；`mode` → `mode()`（int/float/bool/str 列，None→空 Series）；`where`/`mask` → 新 Rust 内核 `where_series`/`where_scalar`（**cond 以 Rust Bool Series 按引用传入零穿越**，None→false，rayon select）+ pymethods 新增 `WhereScalar` enum（I64/F64/B/S 按 self.dtype 提取标量 other，避免构造 `Series([x]*n)`）。
+2. **Part 2：9 方法接线 + 2 新内核**（`argmax`/`argmin`/`mad`/`skew`/`autocorr`/`prod`/`dot`/`argsort`/`pct_change`）：前 8 个复用**早已存在**的 pymethods 暴露（`PyResult<Bound>` 旧版，此前调查 grep 模式漏了带泛型的 `fn argmax<'py>` 误判为"未暴露"）；`dot` 新增两个内核——`dot_series`（other 以 Rust Series 传入，Int/Float/Bool 9 种组合 rayon 融合）+ `dot_list`（**PyList 直接逐元素提取** int/float/bool→f64，None 跳过、非数值非 None 返回 None 回退——免 500k 中间 Series 构造 ~25ms）。`pct_change` 复用已有暴露 + 修 Rust 内核公式。`argsort` 复用 `sort.rs` 已有内核（`ascending` 参数，as_f64_vec + 稳定排序，None/NaN 排末尾）。
+3. **Part 3：3 方法接线 + round 内核语义修**（`abs`/`round`/`sqrt`）：`abs` 接线已有内核 + **修预存 crash**（见 bug 修复 ①）；`round` 修 Rust 内核公式为 **half-even**（新增模块级 `round_half_even`：半位取偶 2.5→2/3.5→4/-2.5→-2，非半位同 `f64::round`，inf/nan 直通）+ float 列快路径接线——**Rust 内核原用 `f64::round`（half-away）与 np.round（half-even）在半位分道，此前不能接线**；`sqrt` 新增 Rust 内核（负数→NaN、NaN→None、结果恒 float64）+ 接线。
+
+**4 个语义修复（接线时发现）**：
+1. **abs(bool 列) 预存 crash**：Python 内置 `abs(True)` 返回 **int 1**（非 True）→ `Series([1,0], dtype='bool')` Rust 类型校验 `TypeError: type mismatch (bool)`。回退路径 bool 列改 `bool(v)` 转回（旧版同样 crash，无测试覆盖）。
+2. **pct_change 公式 + p=0 语义**：Rust 内核 4 处 `(cur-prev)/prev` → `cur/prev - 1.0`（对齐 pandas `a/b-1`）；`prev==0` → `cur==0 ? None : ±inf`（对齐 Python 基线）；**periods=0 分支 0 值位 0/0 → NaN**（旧 Python 路径与旧内核都错返回 0.0）。
+3. **round 内核 half-away → half-even**（见 Part 3）。
+4. **dot(list) str 元素 TypeError**：`dot_list` 提取失败（str/complex）返回 None → Python 回退循环 `a*b` 抛 TypeError（与旧行为一致）；None 元素跳过（与旧行为一致）。
+
+**行为验证**：9 方法全边界对照 43→40 项（norm 含 nan 归一后）全 PASS（argmax/argmin int/float/str/bool/idxmax/idxmin、mad、skew n<3/bool、autocorr 恒列、prod overflow/empty/None、dot Series/list/None 跳过/bool、argsort stable 对照/str/空、pct_change b==0/±inf/负 periods/p0/NaN/300k 大 int）；abs/sqrt 10/10（含 bool crash 修复、str 双侧 TypeError 一致）；round 11/11（half-even 0.5/1.5/2.5/3.5/-2.5/2.675 × 6 decimals + 200k 大样本含精确半位注入）。
+
+**基准结果（verify_* 脚本，全部 ≥1）**：
+
+| 方法 | 优化前 | 优化后 |
+|---|---|---|
+| duplicated | 0.22x | **1.31x** |
+| mode int / str | 0.63x / 0.97x | **2.49x / 1.01x** |
+| where / mask / where(Series) | 0.19x / 0.18x / — | **6.39x / 6.99x / 6.40x** |
+| argmax / argmin | 0.76x / 0.73x | **62.69x / 59.58x** |
+| skew / mad | 0.96x / 0.71x | **49.55x / 19.88x** |
+| pct_change / argsort / prod / autocorr | 0.34x / 0.79x / 0.39x / 0.93x | **17.12x / 2.57x / 24.02x / 48.49x** |
+| dot(Series) / dot(list) | 0.48x / — | **95.72x / 2.83x** |
+| abs / round（astype_isin 基准）| 0.86x / 0.85x | **27.66x / 79.26x** |
+
+**新增已知差异（记录不改）**：
+- **argsort 大 n 稳定性**：pandas 3.x 默认 quicksort=introsort（大 n 非稳定，小 n 插入排序稳定）；veloxframe 恒稳定排序。等值元素的位置序在大 n 时不同（小 n 与 pandas 一致，`kind='stable'` 对照全过）。旧 Python 路径亦稳定，非本轮回归。
+- **dot 含 None（object 列）**：veloxframe 跳过 None 位置求和；pandas object 列 dot → nan 传播。旧 Python 路径亦跳过，非本轮回归。
+- **argmax/argmin 全 NA**：vf 返回 None；pandas 抛 ValueError。预存行为。
+
+**实施教训**：① pymethods 旧暴露多为 `fn name<'py>(&self, py: Python<'py>) -> PyResult<Bound<...>>` 形式——grep 调查必须带泛型变体 `fn name<`，否则漏判"未暴露"（本轮 9 方法中 8 个早已暴露）；② `raw_entry` API（1.76+）在 rustc 1.100 的 `std::collections::hash_map::RawEntryMut` 路径 E0433 不可用（独立编译复现），mode String 分支的 raw_entry 优化回退为 `entry(x.clone())`（0.06ms 级边际收益不值得）；③ impl 块内定义无 self 关联函数（`fn round_half_even`）在同 impl 的 par_iter 闭包内裸名不可见（E0425）——模块级私有函数才可靠（同 WhereScalar 模式）；④ pymethods 层 `self` 是 `&PySeries` 无 `len()`，须 `self.inner.len()`；⑤ dot_list 的 None 跳过/非数值回退语义必须融合在提取过程内（Python 侧 any() 预扫 = 500k 重复遍历，且与提取逻辑重复）。
+
+**回归**：parity+api **993 passed + 10 skipped** / probe（round153）**TOTAL FAILS: 0** / smoke **全过** / verify 6 基准文件全绿（argmax 系列/dot/astype_isin/duplicated 全"全部测试通过"，rust_ops 1.14x 一致，typed_read done）。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~155     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~36      | ~9       | 80%     |
+| Python 循环优化          | ~172     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~41      | ~9       | 82%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~142     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2309    | ~8       | 99%     |
-| **总计**                 | **~2592** | **~28**  | **98%** |
+| pandas 3.1.1 对齐        | ~2330    | ~8       | 99%     |
+| **总计**                 | **~2618** | **~28**  | **98%** |
 
 ---
 
