@@ -4029,18 +4029,70 @@ veloxframe/
 
 ---
 
+### 8.69 性能优化：消除 Python↔Rust 双重穿越（6 路径零穿越接线）+ 物化快路径（2026-12-01，round 161）
+
+**问题诊断**：profiling（workload 2.284s / 1000 万函数调用）+ 静态排查（内核清单 vs pymethods 暴露 vs Python 调用点）定位根因 = **双重边界穿越**：Rust 内核结果 → PyList 穿越 → Python 侧 `Series(list, ...)` 全量重建（再穿越 + 重推断），以及物化函数 900 万次 Python append。内核本身已全部暴露（无未接线内核），问题在**结果包装路径**。
+
+**6 项优化**：
+
+| # | 优化 | 改动 |
+|---|---|---|
+| B | `_to_python_list_with_dt` 纯基础类型快路径 | 单遍 type-identity 预检全过 → 直接返回原 list（免 900 万 append 复制）；dt/td/混合/非 list 输入回落原循环（检测逻辑逐字保留） |
+| A | 标量比较零穿越 | pymethods `eq/gt/lt/ge/le_scalar` 返回类型 PyList → `Option<Self>`（Bool Series）+ 新增 `ne_scalar`（复用 eq 分派 + rayon 并行取反）；Python `__eq__/__ne__/_cmp_scalar` 改 `_from_inner` 包装 |
+| C | `_get_column_as_series` 通用路径零推断 | `Series(list(ser.values), ...)` → `Series._from_inner(ser, ...)`（get_column 已是 Rust Series） |
+| D | `_arith` 结果零穿越 | Series+Series 与标量两分支 `Series(result_inner, ...)` → `_from_inner`（name 漂移时 `set_name` 兜底） |
+| E | filter 零穿越 | 新 core `filter_by_series`（Bool Series 掩码，None→false）+ pymethods `filter_series`；`_filter_mask`/`_filter_with_mask` 接受 bool Series（免 list 物化 + 免逐列 Vec\<bool\> 穿越） |
+| F | isin 接线 | pymethods 4 个 isin fn 返回 `Option<Self>`（`&Bound<PyAny>` 手动提取，含非数值元素 → None 回退）；Python isin 快路径（int/float/bool/str 列，float 列 values 含 NaN → 回退锁定旧行为） |
+
+**关键实现细节**：
+- `ColumnData::Bool` 存储为 `Vec<Option<bool>>`：比较/isin 掩码（`Vec<bool>`）包装须 `map(Some)`（新关联函数 `from_bool_mask`，#[pymethods] 块外）。
+- `ne_scalar` 初版漏 `!` 取反（只做 Option 解包）——重构前基线对照（14 项）抓住 3 处 ne 回归，修复后全过。**教训：复用内核结果做变换时必须逐基线项对照**。
+- pyo3 `value.cast::<PyInt>()` 是 isinstance 语义：bool 标量被 PyInt 分支捕获（Python bool 是 int 子类）——比较分派顺序决定 bool 标量行为（预存，未改）。
+- B 快路径返回**原 list 对象**（零复制）：安全前提是下游只读/复制（`_PySeries` pyo3 提取拷贝、`_object_values = list(values)` 自复制、`_infer_dtype` 只读）——已验证。
+
+**基准（release .so，workload N=1M；前后同 cProfile 口径）**：
+
+| 项 | 优化前 | 优化后 |
+|---|---|---|
+| workload 总耗时 | 2.284s | **1.045s（-54.3%）** |
+| 函数调用数 | 10,000,937 | **1,000,510（-90%）** |
+| `s > N//2`（比较） | ~130ms | **1.9ms（68x）** |
+| `s.isin`（1M 列） | ~155ms | **2.8ms（55x）** |
+| `s + 1`（算术） | ~25ms | **5.3ms（5x）** |
+| Series ctor（1M） | ~126ms | **59.9ms（2.1x）** |
+| DataFrame ctor（2M） | ~254ms | **121.7ms（2.1x）** |
+| `df[df['a'] > N//2]` | ~200ms | **132.7ms（1.5x）** |
+| 聚合 sum/mean/max/min | ~15ms | **1.6ms** |
+
+（分段为裸计时 best-of-3，不含 cProfile 开销；总耗时两列同为 cProfile 口径，-54.3% 可直接比较，纯计算提升更大。）
+
+**行为验证**：`testing/verify_round161_check.py` 30 项对照 **26 PASS**（filter 无 NA/list mask/零穿越 gt mask、arith 7 项、列访问 4 dtype、构造 15 项——B 快路径未破坏 datetime/timedelta/tz/混合/全 None/int 子类/空/tuple 任何检测，dt_values/td_values 正确生成）+ 1 KNOWN（NA mask：vf None→False vs pd ValueError，预存宽松）。重构语义保持：14 项重构前基线（含 `== None` TypeError、bool 被 PyInt 捕获等怪癖）重构后逐项一致。
+
+**新增记录（预存差异，非本轮引入，记录不改）**：
+- **比较算子语义 23 项**（vs pandas）：① int 列 + float 标量：`_cmp_scalar` `int(1.5)→1` 截断（pandas 提升 float 比较）；② float 列 `==/!=` int/bool 标量：`__eq__/__ne__` 不做列 dtype 转换 → `eq_i64` 对 Float 列全 false（pandas 1.0==1→True）；③ bool 列 `== True/1`：PyInt 捕获 bool → `eq_i64` 对 Bool 列全 false（pandas [T,F,F]）；④ str 列 + 数值标量：内核全 false（pandas TypeError）；⑤ bool 列 `</<=/>=` 数值：内核全 false（pandas 有有效结果）。根因均为内核 dtype 分派（不匹配列 → 全 false）+ 标量转换逻辑，属**按列 dtype 分派 + 跨类型比较内核**专项（后续轮次）。
+- **isin None/NaN 语义**：vf 走 Python set 语义（None 命中、NaN 不命中）；pandas 相反（None 永不命中、NaN 命中 NaN）。float 列 values 含 NaN 时快路径故意回退（锁定旧行为）；内核 `to_bits` 位匹配实际是 NaN 命中（更接近 pandas）——语义专项时启用。
+
+**实施教训**：
+1. **dev/release .so 计时陷阱**：`maturin develop`（dev profile）比 release wheel 慢 2-5x——本轮曾以 dev .so 分段计时误判"ctor/setitem 回归 2-8 倍"，`build_wheel.sh` 重建 release .so 后全部正常。基准必须同构建模式。
+2. **cProfile 总耗时含 profiler 开销**：1000 万调用 ≈ 2s 开销、100 万调用 ≈ 0.2s——总耗时同口径可比，但"纯时间"提升大于表观值。
+3. **零穿越包装模式定型**：pymethods 返回 `Option<Self>`（None=不支持→Python 回退）+ Python `_from_inner(inner, index, dtype_str)` 零推断包装 + name 漂移 `set_name` 兜底——后续方法接线直接复用。
+
+**回归**：build_wheel.sh 全流程（fmt/clippy/release 构建/安装/构建后测试）**exit 0**——smoke 全过、verify 6 基准全绿、pytest 6 文件 **993 passed + 10 skipped**；probe（round153）**TOTAL FAILS: 0**。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~172     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~41      | ~9       | 82%     |
+| Python 循环优化          | ~178     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~44      | ~9       | 83%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~142     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2330    | ~8       | 99%     |
-| **总计**                 | **~2618** | **~28**  | **98%** |
+| 测试与验证               | ~143     | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~2330    | ~10      | 99%     |
+| **总计**                 | **~2626** | **~28**  | **99%** |
 
 ---
 

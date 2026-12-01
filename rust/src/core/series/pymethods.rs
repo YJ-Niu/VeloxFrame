@@ -410,7 +410,7 @@ impl PySeries {
         // 复用 eq 分派，掩码并行取反（eq 结果无缺失位）
         let r = self.eq_scalar(py, value)?;
         let mask: Vec<bool> = match &r.inner.data {
-            ColumnData::Bool(v) => v.par_iter().map(|b| b.unwrap_or(false)).collect(),
+            ColumnData::Bool(v) => v.par_iter().map(|b| !b.unwrap_or(false)).collect(),
             _ => return None,
         };
         Some(Self::from_bool_mask(&r.inner, mask))
