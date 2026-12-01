@@ -470,7 +470,7 @@ impl Series {
 
     // ---------- 重复 ----------
 
-    /// 各元素按指定次数重复 (pandas repeat 语义)。
+    /// 各元素按指定次数重复 (主流库 repeat 语义)。
     /// 调用方需保证 repeats.len() 与列长一致。
     pub fn repeat(&self, repeats: &[usize]) -> Series {
         Series {
@@ -822,7 +822,7 @@ impl Series {
                         .map(|i| {
                             let cur = v[i]?;
                             let prev = v[i - abs_p]?;
-                            // pandas 3.1.1 公式 a / b - 1；b == 0: a == 0 → None,
+                            // 主流库 3.1.1 公式 a / b - 1；b == 0: a == 0 → None,
                             // a > 0 → +inf, a < 0 → -inf
                             if prev == 0 {
                                 if cur == 0 {

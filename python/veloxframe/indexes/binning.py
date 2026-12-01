@@ -41,7 +41,7 @@ def get_dummies(
 
     if isinstance(data, Series):
         values = data.values
-        # pandas 3.x 语义：Series 无默认前缀（列名=类别本身），仅显式传 prefix 时使用
+        # 主流库 3.x 语义：Series 无默认前缀（列名=类别本身），仅显式传 prefix 时使用
         return _get_dummies_series(values, prefix or "", prefix_sep)
 
     if isinstance(data, _DataFrame):
@@ -68,7 +68,7 @@ def get_dummies(
         all_dummies = [_build_dummies_for_col(i, c) for i, c in enumerate(columns)]
         if not all_dummies:
             return data
-        # pandas 语义：被独热化的原列被移除，其余列保留
+        # 主流库 语义：被独热化的原列被移除，其余列保留
         keep_cols = [c for c in data.columns if c not in set(columns)]
         frames = ([data[list(keep_cols)]] if keep_cols else []) + all_dummies
         if len(frames) == 1:
@@ -88,7 +88,7 @@ def _get_dummies_series(values: list, prefix: str, sep: str) -> veloxframe_DataF
     unique_vals = list(dict.fromkeys(v for v in values if v is not None))
 
     # 使用字典推导式一次性生成所有列（每列为该值的 one-hot 编码）
-    # pandas 语义：无前缀 -> 列名为类别本身；值类型为 bool
+    # 主流库 语义：无前缀 -> 列名为类别本身；值类型为 bool
     result_data = {
         (f"{prefix}{sep}{uv}" if prefix else str(uv)): [v == uv for v in values]
         for uv in unique_vals
@@ -364,7 +364,7 @@ def crosstab(
     else:
         val_vals = [1] * len(idx_vals)
 
-    # pandas 3.1.1: index/columns 排序顺序
+    # 主流库 3.1.1: index/columns 排序顺序
     unique_idx = sorted(set(idx_vals))
     unique_col = sorted(set(col_vals))
 
@@ -392,7 +392,7 @@ def crosstab(
             return max(nums)
         return 0
 
-    # 构建结果 (pandas 语义：行值作为 index（无名），列值作为列名)
+    # 构建结果 (主流库 语义：行值作为 index（无名），列值作为列名)
     result_data: Dict[str, list] = {
         str(cv): [_agg(groups.get((iv, cv), [])) for iv in unique_idx]
         for cv in unique_col
@@ -469,6 +469,6 @@ def crosstab(
             index=list(df._index),
         )
 
-    # pandas 3.1.1: 列标签保留原始类型（内部以 str 存储，_col_labels_raw 持原标签）
+    # 主流库 3.1.1: 列标签保留原始类型（内部以 str 存储，_col_labels_raw 持原标签）
     df._col_labels_raw = list(unique_col) + (["All"] if margins else [])
     return df

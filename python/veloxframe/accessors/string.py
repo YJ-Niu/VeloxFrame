@@ -76,7 +76,7 @@ class StringAccessor:
             v is None or isinstance(v, bool) for v in values
         ):
             return Series(values, name=name or self._s.name, index=self._s._index)
-        # 整数结果 (count/find 等) 保持 int 类型 (pandas: int64/float64)
+        # 整数结果 (count/find 等) 保持 int 类型 (主流库: int64/float64)
         if values and all(
             v is None or (isinstance(v, int) and not isinstance(v, bool))
             for v in values
@@ -191,7 +191,7 @@ class StringAccessor:
         return self._wrap([len(v) if v is not None else None for v in self._s.values])
 
     def contains(self, pat, case: bool = True, na=None) -> _PySeries:
-        # NA 位置默认 False（对齐 pandas 3.x StringDtype 行为），na 参数显式指定时覆盖
+        # NA 位置默认 False（对齐 主流库 3.x StringDtype 行为），na 参数显式指定时覆盖
         def _na():
             return False if na is None else na
 
@@ -245,7 +245,7 @@ class StringAccessor:
         zero = n is not None and n == 0
         count = 0 if (n is None or n < 0) else n
         if regex:
-            # pandas 语义: regex 路径默认大小写不敏感
+            # 主流库 语义: regex 路径默认大小写不敏感
             f = re.IGNORECASE | (flags or 0)
 
             def _rep(v):
@@ -289,11 +289,11 @@ class StringAccessor:
         """
         from ..series import Series
 
-        # pandas 3.1.1: n=0 = 不限制分割次数（全分割）
+        # 主流库 3.1.1: n=0 = 不限制分割次数（全分割）
         if n == 0:
             n = -1
 
-        # pandas 3.1.1: 非空 pat = 正则分割（re.split）；空 pat = re 式分割
+        # 主流库 3.1.1: 非空 pat = 正则分割（re.split）；空 pat = re 式分割
         # （首尾空段，re.split('') 覆盖）；pat=None = 空白分割（Python 原生，
         # 负 maxsplit = 全分割）；无效正则 pat → 字面量分割回退（pd 行为）
         if pat is None:
@@ -320,14 +320,14 @@ class StringAccessor:
             return _pat.split(s, maxsplit=n)
 
         if expand:
-            # pandas 3.1.1: expand=True → DataFrame（列 '0', '1', ...）
+            # 主流库 3.1.1: expand=True → DataFrame（列 '0', '1', ...）
             from ..dataframe import DataFrame as _DF
 
             parts = [
                 _split_one(v) if v is not None else None for v in self._s.values
             ]
             non_none = [p for p in parts if p is not None]
-            # pandas 3.1.1: 全 None → 1 列（全缺失）（非 0 列）
+            # 主流库 3.1.1: 全 None → 1 列（全缺失）（非 0 列）
             max_len = max((len(p) for p in non_none), default=1)
             data = {
                 str(j): [
@@ -348,7 +348,7 @@ class StringAccessor:
         )
 
     def cat(self, others=None, sep=None, join: str = "left", ignore_index: bool = False, na_rep=None):
-        """pandas 3.1.1: others=None 拼接为单个字符串；others=Series 按 index
+        """主流库 3.1.1: others=None 拼接为单个字符串；others=Series 按 index
         对齐（默认 left，缺失 → 缺失）；others=其他可迭代逐位置拼接。"""
         sep_s = "" if sep is None else sep
         if others is None:
@@ -369,14 +369,14 @@ class StringAccessor:
             oidx = list(others._index) if others._index is not None else list(range(len(others.values)))
             for i, v in enumerate(others.values):
                 other_map[oidx[i]] = v
-            # pandas 3.1.1: join='outer' 结果按并集索引排序序（缺失位 → 缺失）
+            # 主流库 3.1.1: join='outer' 结果按并集索引排序序（缺失位 → 缺失）
             if join == "outer":
                 left_map = dict(zip(idx, vals))
                 union = list(idx)
                 for label in oidx:
                     if label not in left_map and label not in union:
                         union.append(label)
-                # pandas 3.1.1: 混合类型按固定 kind 序（数值组前值排序、
+                # 主流库 3.1.1: 混合类型按固定 kind 序（数值组前值排序、
                 # 字符串组后值排序、其他类型末位保持原序），非"先出现序"
                 def _rank(x):
                     if isinstance(x, (int, float)) and not isinstance(x, bool):
@@ -401,7 +401,7 @@ class StringAccessor:
                     else:
                         out.append(str(v) + sep_s + str(ov))
                 return _SeriesCls(out, name=self._s.name, index=union)
-            # pandas 3.1.1: join='right' 结果按 right 索引序（left 缺失位 → 缺失）
+            # 主流库 3.1.1: join='right' 结果按 right 索引序（left 缺失位 → 缺失）
             if join == "right":
                 left_map = dict(zip(idx, vals))
                 out = []
@@ -521,7 +521,7 @@ class StringAccessor:
         for v in self._s.values:
             m = rx.search(str(v)) if v is not None else None
             rows.append(list(m.groups()) if m else [None] * ngroups)
-        # pandas 3.1.1: expand 参数不再改变返回形态, 恒为 DataFrame
+        # 主流库 3.1.1: expand 参数不再改变返回形态, 恒为 DataFrame
         data = {c: [rows[i][j] for i in range(len(rows))] for j, c in enumerate(cols)}
         return DataFrame(data, index=self._s._index)
 
@@ -602,7 +602,7 @@ class StringAccessor:
         )
 
     def join(self, pattern: str) -> _PySeries:
-        """以分隔符连接各元素 (list 元素连接其成员, 字符串按字符, 对齐 pandas)。"""
+        """以分隔符连接各元素 (list 元素连接其成员, 字符串按字符, 对齐 主流库)。"""
 
         def _join_one(v):
             if v is None:
@@ -742,7 +742,7 @@ class StringAccessor:
         """返回 one-hot 编码的 DataFrame。"""
         from ..dataframe import DataFrame
 
-        # 收集所有唯一值（使用集合推导式替代嵌套 for 循环；空串不成列，对齐 pandas）
+        # 收集所有唯一值（使用集合推导式替代嵌套 for 循环；空串不成列，对齐 主流库）
         all_values = {
             part
             for v in self._s.values
@@ -782,7 +782,7 @@ class StringAccessor:
     # ---------- 第三轮补全: add / findall / normalize / prefix / repeat 等 ----------
 
     def add(self, joins, sep: str = "", na=None) -> _PySeries:
-        """逐对拼接字符串 (pandas 2.0+)。joins 可为标量或同长度 Series/list。"""
+        """逐对拼接字符串 (主流库 2.0+)。joins 可为标量或同长度 Series/list。"""
         if hasattr(joins, "values") and not isinstance(joins, str):
             joins_list = list(joins.values)
         elif isinstance(joins, (list, tuple)):
@@ -886,7 +886,7 @@ class StringAccessor:
         )
 
     def isxdigit(self) -> _PySeries:
-        # Python str 无 isxdigit 方法, 手动检查 (pandas 语义: 全部字符为十六进制数字)
+        # Python str 无 isxdigit 方法, 手动检查 (主流库 语义: 全部字符为十六进制数字)
         _HEX = set("0123456789abcdefABCDEF")
 
         def _check(v):

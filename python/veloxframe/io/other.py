@@ -98,7 +98,7 @@ def read_hdf(path_or_buf, key: str = "data", **kwargs) -> DataFrame:
                 return DataFrame(data)
             raise KeyError(f"Key '{key}' not found in HDF5 file")
     except ImportError:
-        # pandas 3.1.1 消息格式对齐（pytables 缺失）
+        # 主流库 3.1.1 消息格式对齐（pytables 缺失）
         raise ImportError(
             "`Import pytables` failed.  Use pip, conda, or your preferred "
             "package management tool to install the pytables package."
@@ -134,7 +134,7 @@ def to_hdf(
                 row.append()
             table.flush()
     except ImportError:
-        # pandas 3.1.1 消息格式对齐（pytables 缺失）
+        # 主流库 3.1.1 消息格式对齐（pytables 缺失）
         raise ImportError(
             "`Import pytables` failed.  Use pip, conda, or your preferred "
             "package management tool to install the pytables package."
@@ -235,7 +235,7 @@ def _infer_fwf_colspecs(lines: list, nrows: int) -> list:
     """按前 nrows 行的空白对齐推断列范围 [(start, end), ...]。
 
     算法：以首行的 token 起点为基准列数，每列取所有行中该位置 token 起点
-    的众数（平手取最小），与 pandas read_fwf 的推断行为对齐。
+    的众数（平手取最小），与 主流库 read_fwf 的推断行为对齐。
     """
     sample = lines[: max(1, int(nrows))]
     if not sample:
@@ -279,7 +279,7 @@ def read_fwf(
     chunksize: "int | None" = None,
     **kwds,
 ) -> DataFrame:
-    """读取定宽格式文本 (pandas 3.x read_fwf 对齐)。
+    """读取定宽格式文本 (主流库 3.x read_fwf 对齐)。
 
     :param filepath_or_buffer: 文件路径或文件对象
     :param colspecs: 列范围 [(start, end), ...] / "infer" / "s-e,s-e,..." 字符串
@@ -399,8 +399,8 @@ def read_fwf(
 def _xpt_parse_float(chunk: bytes) -> float:
     """解码 XPORT 数值字段（8 字节 IBM 十六进制浮点）。
 
-    与 pandas io/sas/sas_xport.py 的 _parse_float_vec 逐位等价；
-    长度不足 8 的截断浮点按 pandas 行为右补零。
+    与 主流库 io/sas/sas_xport.py 的 _parse_float_vec 逐位等价；
+    长度不足 8 的截断浮点按 主流库 行为右补零。
     """
     if len(chunk) < 8:
         chunk = chunk + b"\x00" * (8 - len(chunk))
@@ -425,7 +425,7 @@ def _xpt_parse_float(chunk: bytes) -> float:
 
 
 def _xpt_is_missing(chunk: bytes) -> bool:
-    """XPORT 缺失值判定（与 pandas _missing_double 等价）。"""
+    """XPORT 缺失值判定（与 主流库 _missing_double 等价）。"""
     if len(chunk) < 8:
         chunk = chunk + b"\x00" * (8 - len(chunk))
     if not (
@@ -463,11 +463,11 @@ def read_sas(
     iterator=False,
     compression="infer",
 ) -> DataFrame:
-    """读取 SAS XPORT 传输格式文件为 DataFrame（对齐 pandas read_sas）。
+    """读取 SAS XPORT 传输格式文件为 DataFrame（对齐 主流库 read_sas）。
 
     - 仅支持 XPORT 传输格式；sas7bdat 需原生解析器，尚未实现。
     - 数值列按 IBM 十六进制浮点解码为 float64，缺失值 → None（NaN）；
-      char 列默认解码为 str（ISO-8859-1，等价于 pandas 的 encoding="infer"），
+      char 列默认解码为 str（ISO-8859-1，等价于 主流库 的 encoding="infer"），
       可用 encoding 参数指定其他字符集。
     - chunksize/iterator 迭代读取尚未实现。
     """
@@ -514,7 +514,7 @@ def read_sas(
     fieldcount = int(_line()[54:58])
     fieldnamelength = int(header1[-5:-2])
 
-    # 字段描述符区（按 80 字节向上取整，与 pandas 读取方式一致）
+    # 字段描述符区（按 80 字节向上取整，与 主流库 读取方式一致）
     datalength = fieldnamelength * fieldcount
     if datalength % 80:
         datalength += 80 - datalength % 80

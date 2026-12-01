@@ -1,6 +1,6 @@
-"""Grouper：groupby 分组键描述符 (对齐 pandas 3.x 签名)。
+"""Grouper：groupby 分组键描述符 (对齐 主流库 3.x 签名)。
 
-pandas 3.1.1 实测语义（2026-11）：
+主流库 3.1.1 实测语义（2026-11）：
 
 - 签名简化为 ``(key=None, level=None, freq=None, sort=False, dropna=True)``
 - ``Grouper(key='k')`` → 按列 k 的值分组；列缺失抛 ``KeyError: The grouper name k is not found``
@@ -61,9 +61,9 @@ class Grouper:
 
 
 def _check_grouper_level(g: "Grouper") -> None:
-    """校验 Grouper(level=...)（对齐 pandas 3.1.1 实测语义）。
+    """校验 Grouper(level=...)（对齐 主流库 3.1.1 实测语义）。
 
-    - pandas 3.x 不再允许 level=None（空 Grouper 无效）；
+    - 主流库 3.x 不再允许 level=None（空 Grouper 无效）；
     - level 必须是非负整数；
     - veloxframe 只有单级索引（无 MultiIndex），仅 level=0 有效。
     """

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 def _bucket_range(first, last, unit, num=1):
-    """生成 [first, last] 内全部桶 key（pandas resample 完整区间语义）。"""
+    """生成 [first, last] 内全部桶 key（主流库 resample 完整区间语义）。"""
     import calendar
 
     keys = [first]
@@ -119,7 +119,7 @@ class Resampler:
         "m": "minute",
     }
 
-    # pandas 3.x 已移除的旧别名，报错文案与 pandas 一致
+    # 主流库 3.x 已移除的旧别名，报错文案与 主流库 一致
     _REMOVED_ALIASES = {
         "H": "Invalid frequency: H. Did you mean h?",
         "T": "Invalid frequency: T. Did you mean min?",
@@ -182,8 +182,8 @@ class Resampler:
             :1
         ] in ("W", "w")
         self._is_tick = self._freq_unit in ("H", "h", "T", "min", "Min", "m", "S", "s")
-        # origin 参数（对齐 pandas 3.x）：对 D 与子天 Tick 生效；
-        # W/ME/YE 不生效（pandas 发同类 RuntimeWarning）
+        # origin 参数（对齐 主流库 3.x）：对 D 与子天 Tick 生效；
+        # W/ME/YE 不生效（主流库 发同类 RuntimeWarning）
         if self._is_wallclock and self._freq_unit != "D" and origin != "start_day":
             import warnings
 
@@ -192,8 +192,8 @@ class Resampler:
                 "with a 'freq' that is not Tick-like (h, m, s, ms, us, ns)",
                 RuntimeWarning,
             )
-        # offset 参数（对齐 pandas 3.x）：对 D 与子天 Tick 生效；
-        # W/ME/YE 不生效（pandas 发同类 RuntimeWarning）
+        # offset 参数（对齐 主流库 3.x）：对 D 与子天 Tick 生效；
+        # W/ME/YE 不生效（主流库 发同类 RuntimeWarning）
         if self._is_wallclock and self._freq_unit != "D" and offset is not None:
             import warnings
 
@@ -203,7 +203,7 @@ class Resampler:
                 RuntimeWarning,
             )
         offset_eff = self._normalize_offset(offset)
-        # closed / label（对齐 pandas 3.x）：区间闭合侧 / 标签边。
+        # closed / label（对齐 主流库 3.x）：区间闭合侧 / 标签边。
         # 默认：D 与子天 Tick 在 origin 为 end 侧时为 'right'，否则 'left'；
         # W/ME/YE 恒为 'right'
         _default_side = (
@@ -217,7 +217,7 @@ class Resampler:
         self._closed = self._normalize_side(closed, "closed", _default_side)
         self._label = self._normalize_side(label, "label", _default_side)
         self._right_closed = self._closed == "right"
-        # 桶的边界侧（pandas binner 以左边界为基元：
+        # 桶的边界侧（主流库 binner 以左边界为基元：
         # left-closed = [label, label+N)，right-closed = (label-N, label]）
         self._left_closed = self._closed == "left"
         self._anchor = None
@@ -233,7 +233,7 @@ class Resampler:
             else:
                 self._tick_anchor = d0
         elif self._freq_num > 1 and self._is_wallclock and index:
-            # 多倍数墙钟频率：pandas 默认 origin "start_day"——网格锚定到
+            # 多倍数墙钟频率：主流库 默认 origin "start_day"——网格锚定到
             # 第一个数据点所在周期的起点/终点
             t0 = index[0]
             if self._freq_unit[:1] in ("W", "w"):
@@ -262,7 +262,7 @@ class Resampler:
         self._values = series.values
 
     def _resolve_origin(self, origin, index):
-        """解析 origin 为具体锚点时间（pandas 3.x 语义）。
+        """解析 origin 为具体锚点时间（主流库 3.x 语义）。
 
         - epoch: 1970-01-01 00:00
         - start / end: 第一个 / 最后一个数据点（保留时间分量）
@@ -334,7 +334,7 @@ class Resampler:
                 left = left + timedelta(days=self._freq_num)
             return left
         if self._freq_unit[:1] in ("W", "w"):
-            # pandas 3.x 'W' == 'W-SUN'：以指定星期结尾的 7 天窗口；
+            # 主流库 3.x 'W' == 'W-SUN'：以指定星期结尾的 7 天窗口；
             # closed 控闭合侧（恰在 DOW 00:00 的点归该天结束的桶），
             # label 控标签边（right=DOW 00:00，left=上一周期 DOW）
             end_dow = self._week_end if self._week_end is not None else 6
@@ -357,7 +357,7 @@ class Resampler:
                 right = right - timedelta(days=period_days)
             return right
         if self._freq_unit == "ME":
-            # pandas 3.x 'ME'：月末 00:00；closed 控闭合侧
+            # 主流库 3.x 'ME'：月末 00:00；closed 控闭合侧
             # （恰在月末 00:00 的点归该天开始的桶），
             # label 控标签边（right=月末，left=上月末）
             import calendar
@@ -387,7 +387,7 @@ class Resampler:
                 right = datetime(ly, lm, calendar.monthrange(ly, lm)[1])
             return right
         if self._freq_unit == "YE":
-            # pandas 3.x 'YE'：年末 00:00；closed/label 规则同 ME
+            # 主流库 3.x 'YE'：年末 00:00；closed/label 规则同 ME
             base = dt.replace(
                 month=12, day=31, hour=0, minute=0, second=0, microsecond=0
             )
@@ -404,7 +404,7 @@ class Resampler:
                 right = right.replace(year=right.year - self._freq_num)
             return right
         if self._freq_unit in ("H", "h"):
-            # 小时桶：网格锚定 origin（pandas 默认 origin="start_day" 为首日午夜）
+            # 小时桶：网格锚定 origin（主流库 默认 origin="start_day" 为首日午夜）
             anchor = self._tick_anchor
             if anchor is not None:
                 diff = (dt - anchor).total_seconds() / 3600.0 / self._freq_num
@@ -473,7 +473,7 @@ class Resampler:
             if aggfunc == "std" or self._freq_unit not in freq_map:
                 raise ValueError(f"unsupported freq for Rust: {self._freq_unit}")
             freq_seconds = freq_map[self._freq_unit] * self._freq_num
-            # 子天 Tick：锚点网格（pandas 默认 origin="start_day" 为首日午夜），
+            # 子天 Tick：锚点网格（主流库 默认 origin="start_day" 为首日午夜），
             # 统一墙钟秒避免时区/epoch 近似误差；右闭桶 (g-N, g]：
             # 取锚点相对坐标的相反数让 Rust floor，等价 ceil
             ref = datetime(1970, 1, 1)
@@ -506,7 +506,7 @@ class Resampler:
             elif self._label == "right" and ts_list:
                 # 左闭 + 右标签：标签是桶右端
                 ts_list = [b + freq_seconds for b in ts_list]
-            # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
+            # 主流库 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
             if ts_list:
                 default = 0.0 if aggfunc in ("sum", "count") else None
                 n = int(round((ts_list[-1] - ts_list[0]) / freq_seconds)) + 1
@@ -595,7 +595,7 @@ class Resampler:
             for k in bucket_order
         ]
         if self._is_wallclock or self._is_tick:
-            # pandas 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
+            # 主流库 语义：补齐完整桶区间（加和类聚合空桶填 0，其余填 None）
             if bucket_order:
                 agg_map = dict(agg_pairs)
                 default = 0 if aggfunc in ("sum", "count") else None
@@ -647,7 +647,7 @@ class Resampler:
         from ..dataframe import DataFrame as _DF
 
         if isinstance(func, (list, tuple)):
-            # pandas 语义: list 结果 → 每函数一列的 DataFrame
+            # 主流库 语义: list 结果 → 每函数一列的 DataFrame
             data = {}
             idx = None
             for f in func:
@@ -703,7 +703,7 @@ class Resampler:
 
     # ---------- 第三轮补全: apply / 统计 / 填充 / asfreq ----------
 
-    aggregate = agg  # pandas 别名
+    aggregate = agg  # 主流库 别名
 
     def _bucketed(self):
         """按桶分组, 返回 (buckets, bucket_order)。"""
@@ -720,7 +720,7 @@ class Resampler:
     def _apply_bucket(self, fn, empty_default=None) -> _PySeries:
         """对每个桶的非空值列表应用函数, 返回 Series。
 
-        pandas 语义：结果为 None 的桶保留 (NaN)，空桶填 empty_default，
+        主流库 语义：结果为 None 的桶保留 (NaN)，空桶填 empty_default，
         墙钟/tick 频率补齐完整桶区间。
         """
         buckets, bucket_order = self._bucketed()
@@ -754,7 +754,7 @@ class Resampler:
         return result
 
     def apply(self, func) -> _PySeries:
-        """对每个桶应用函数 (pandas 语义: 传入桶内完整组 Series, 含缺失值)。"""
+        """对每个桶应用函数 (主流库 语义: 传入桶内完整组 Series, 含缺失值)。"""
         buckets: dict = {}
         order: list = []
         for i, dt in enumerate(self._index):
@@ -789,7 +789,7 @@ class Resampler:
         return result
 
     def prod(self) -> _PySeries:
-        """桶乘积：空桶 1.0 (乘法单位元, pandas 语义)，全缺失桶 NaN。"""
+        """桶乘积：空桶 1.0 (乘法单位元, 主流库 语义)，全缺失桶 NaN。"""
         buckets, bucket_order = self._bucketed()
         pairs = []
         for k in bucket_order:
@@ -824,7 +824,7 @@ class Resampler:
         return self._apply_bucket(lambda nums: len(set(nums)), empty_default=0)
 
     def size(self) -> _PySeries:
-        """每个桶的观测数 (含缺失值, 与 pandas 一致)。"""
+        """每个桶的观测数 (含缺失值, 与 主流库 一致)。"""
         buckets, bucket_order = self._bucketed()
         pairs = [(k, len(buckets[k])) for k in bucket_order if buckets[k]]
         if not pairs:
@@ -891,11 +891,11 @@ class Resampler:
         return self._s.fillna(value)
 
     def ffill(self, limit: int | None = None) -> _PySeries:
-        """网格前向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之前最后一个观测 (pandas 3.x 语义)。"""
+        """网格前向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之前最后一个观测 (主流库 3.x 语义)。"""
         return self._grid_fill(limit, forward=True)
 
     def bfill(self, limit: int | None = None) -> _PySeries:
-        """网格后向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之后第一个观测 (pandas 3.x 语义)。"""
+        """网格后向填充：桶起点精确行取自身值 (缺失原样保留)，否则取之后第一个观测 (主流库 3.x 语义)。"""
         return self._grid_fill(limit, forward=False)
 
     def _grid_fill(self, limit, forward=True) -> _PySeries:
@@ -919,7 +919,7 @@ class Resampler:
             elif forward:
                 src = j - 1  # 之前最后一个观测
                 if src >= 0:
-                    # 距离 = 网格标签步数 (pandas get_indexer limit 语义)
+                    # 距离 = 网格标签步数 (主流库 get_indexer limit 语义)
                     dist = gi - (bisect.bisect_right(labels, ts[src]) - 1)
                     out.append(
                         self._values[order[src]]
@@ -942,11 +942,11 @@ class Resampler:
         return Series(out, name=self._s.name, index=labels)
 
     def pad(self, limit: int | None = None):
-        """ffill 别名 (pandas)。"""
+        """ffill 别名 (主流库)。"""
         return self.ffill(limit)
 
     def interpolate(self, method: str = "linear", **kwargs) -> _PySeries:
-        """asfreq + 回插非网格原始行 + 按位置线性插值 (尾端外推, 首端不填) + 取回网格行 (pandas 3.x 语义)。"""
+        """asfreq + 回插非网格原始行 + 按位置线性插值 (尾端外推, 首端不填) + 取回网格行 (主流库 3.x 语义)。"""
         if method != "linear":
             raise ValueError(f"unsupported method: {method}")
         if not self._index:
@@ -976,7 +976,7 @@ class Resampler:
             entries.append((self._index[i], False, len(vals)))
             vals.append(self._values[i])
         entries.sort(key=lambda e: e[0])
-        # 按时间排序后的位置做线性插值 (pandas forward 语义：中间线性，
+        # 按时间排序后的位置做线性插值 (主流库 forward 语义：中间线性，
         # 尾端缺失按最后有效值常数填充，首端缺失不填)
         svals = [vals[e[2]] for e in entries]
         valid = [j for j, v in enumerate(svals) if v is not None]
@@ -1000,7 +1000,7 @@ class Resampler:
 
     def asfreq(self, fill_value=None) -> _PySeries:
         """转换到指定频率：网格 = 完整桶区间，桶起点取精确行值 (含缺失值)，
-        空桶为 None 或 fill_value (pandas 3.x 语义, 等价 reindex)。"""
+        空桶为 None 或 fill_value (主流库 3.x 语义, 等价 reindex)。"""
         import bisect
 
         if not self._index:
@@ -1020,11 +1020,11 @@ class Resampler:
         return Series(out, name=self._s.name, index=labels)
 
     def pipe(self, func, *args, **kwargs):
-        """将 Resampler 对象传递给函数（对齐 pandas）。"""
+        """将 Resampler 对象传递给函数（对齐 主流库）。"""
         return func(self, *args, **kwargs)
 
     def get_group(self, name) -> _PySeries:
-        """获取指定桶的原始数据（对齐 pandas）。
+        """获取指定桶的原始数据（对齐 主流库）。
 
         :param name: 桶标签（datetime 或可解析的字符串）
         """
@@ -1042,7 +1042,7 @@ class Resampler:
         return self._s.iloc[idxs]
 
     def transform(self, func, *args, **kwargs) -> _PySeries:
-        """每行映射到所在桶的聚合值，结果索引为原始索引（对齐 pandas）。"""
+        """每行映射到所在桶的聚合值，结果索引为原始索引（对齐 主流库）。"""
         if callable(func):
             buckets: dict = {}
             order: list = []
@@ -1068,7 +1068,7 @@ class Resampler:
         return Series(out, name=self._s.name, index=list(self._index))
 
     def nearest(self, method: str = "nearest", limit=None) -> _PySeries:
-        """对齐桶标签取最近原始值（对齐 pandas；平局取较早者）。"""
+        """对齐桶标签取最近原始值（对齐 主流库；平局取较早者）。"""
         import bisect
 
         if not self._index:
@@ -1085,24 +1085,24 @@ class Resampler:
             best_c, best_d = None, None
             for c in cands:
                 d = abs((ts[c] - lab).total_seconds())
-                # 平局取较晚者（与 pandas libalgos.nearest 一致）
+                # 平局取较晚者（与 主流库 libalgos.nearest 一致）
                 if best_d is None or d <= best_d:
                     best_d, best_c = d, c
             out.append(self._values[order[best_c]])
         return Series(out, name=self._s.name, index=labels)
 
-    # ---- pandas 3.x Resampler 表面属性 (第 19 轮) ----
+    # ---- 主流库 3.x Resampler 表面属性 (第 19 轮) ----
 
     @property
     def ax(self):
-        """原始时间索引 (pandas Resampler.ax)。"""
+        """原始时间索引 (主流库 Resampler.ax)。"""
         from ..indexes.base import DatetimeIndex
 
         return DatetimeIndex(list(self._index))
 
     @property
     def ndim(self) -> int:
-        """pandas Resampler.ndim (Series 恒为 1)。"""
+        """主流库 Resampler.ndim (Series 恒为 1)。"""
         return 1
 
     @property
@@ -1116,7 +1116,7 @@ class Resampler:
 
     @property
     def binner(self) -> list:
-        """桶左边界列表 (pandas Resampler.binner)。
+        """桶左边界列表 (主流库 Resampler.binner)。
 
         left-closed = [label, label+N) → 左边界 = 桶标签；
         right-closed (W/ME/YE 等) = (label-N, label] → 左边界 = 标签回退一步。
@@ -1136,12 +1136,12 @@ class Resampler:
 
     @property
     def ngroups(self) -> int:
-        """桶数 (pandas Resampler.ngroups = 完整桶标签区间)。"""
+        """桶数 (主流库 Resampler.ngroups = 完整桶标签区间)。"""
         return len(self._bucket_labels)
 
     @property
     def groups(self) -> dict:
-        """{桶标签: 累计末行位置 (1-based, 空桶前向填充)} (pandas Resampler.groups)。"""
+        """{桶标签: 累计末行位置 (1-based, 空桶前向填充)} (主流库 Resampler.groups)。"""
         full = self._bucket_labels
         out: dict = {}
         last = 0
@@ -1154,7 +1154,7 @@ class Resampler:
 
     @property
     def indices(self) -> dict:
-        """{桶: [原始行位置]}, 仅非空桶 (pandas Resampler.indices)。"""
+        """{桶: [原始行位置]}, 仅非空桶 (主流库 Resampler.indices)。"""
         out: dict = {}
         for i, dt in enumerate(self._index):
             out.setdefault(self._bucket_key(dt), []).append(i)

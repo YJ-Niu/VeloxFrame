@@ -390,7 +390,7 @@ class _LocIndexer(_IndexerBase):
                 start_idx = None
                 stop_idx = None
                 idx_vals = self._df._index
-                # pandas 3.1.1: 优先标签匹配（str 索引）；
+                # 主流库 3.1.1: 优先标签匹配（str 索引）；
                 # 含 datetime 的索引才回退日期解析
                 has_dt = any(
                     isinstance(v, datetime) for v in idx_vals if v is not None
@@ -508,7 +508,7 @@ class _ILocIndexer(_IndexerBase):
                 return rows_df[list(picked)]
             raise TypeError(f"iloc: unsupported column key {type(col_key).__name__}")
 
-        # 单行无列选择 (int 位置) -> 返回 Series；list 输入保持 DataFrame (pandas 3.1.1)
+        # 单行无列选择 (int 位置) -> 返回 Series；list 输入保持 DataFrame (主流库 3.1.1)
         if (
             not isinstance(row_key, list)
             and isinstance(rows_df, DataFrame)

@@ -160,7 +160,7 @@ impl ColumnData {
         }
     }
 
-    /// 各元素按指定次数重复 (pandas repeat 语义)。
+    /// 各元素按指定次数重复 (主流库 repeat 语义)。
     /// 调用方需保证 repeats.len() 与列长一致。
     pub fn repeat(&self, repeats: &[usize]) -> ColumnData {
         match self {

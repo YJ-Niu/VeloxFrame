@@ -49,11 +49,11 @@ class Index:
 
     @property
     def names(self):
-        # pandas 3.1.1: 单级 Index.names = [name]（MultiIndex 子类有自己的 names）
+        # 主流库 3.1.1: 单级 Index.names = [name]（MultiIndex 子类有自己的 names）
         return [self._name]
 
     def tz_localize(self, tz, ambiguous: str = "raise", nonexistent: str = "raise"):
-        """本地化时区 (pandas 3.1.1): 返回带 tz 的 DatetimeIndex。"""
+        """本地化时区 (主流库 3.1.1): 返回带 tz 的 DatetimeIndex。"""
         from zoneinfo import ZoneInfo
 
         tz_obj = ZoneInfo(tz) if isinstance(tz, str) else tz
@@ -342,7 +342,7 @@ class Index:
         other_data = other._data if hasattr(other, "_data") else list(other)
         other_set = set(other_data)
         result = [v for v in self._data if v not in other_set]
-        # pandas 3.1.1: 集合运算结果为排序去重
+        # 主流库 3.1.1: 集合运算结果为排序去重
         try:
             result = sorted(result)
         except TypeError:
@@ -357,7 +357,7 @@ class Index:
 
     def union(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
-        # 合并后去重再排序（pandas 3.1.1 union 结果排序）
+        # 合并后去重再排序（主流库 3.1.1 union 结果排序）
         merged = list(dict.fromkeys(list(self._data) + list(other_data)))
         try:
             merged = sorted(merged)
@@ -446,7 +446,7 @@ class Index:
         if callable(mapper):
             new_data = [mapper(v) for v in self._data]
         elif isinstance(mapper, dict):
-            # pandas 3.1.1: dict 中不存在的值替换为 NaN（与 Series.map 一致）
+            # 主流库 3.1.1: dict 中不存在的值替换为 NaN（与 Series.map 一致）
             new_data = [mapper.get(v) for v in self._data]
         else:
             raise TypeError("mapper must be a dict or callable")
@@ -515,7 +515,7 @@ class Index:
     def to_frame(self, index: bool = True, name: Optional[str] = None):
         """转换为 DataFrame。
 
-        pandas 3.1.1: index=True 时以 Index 本身作为 DataFrame 索引，
+        主流库 3.1.1: index=True 时以 Index 本身作为 DataFrame 索引，
         index=False 时使用 RangeIndex。
         """
         from ..dataframe import DataFrame
@@ -717,7 +717,7 @@ class Index:
         return True
 
     def memory_usage(self, deep: bool = False) -> int:
-        """估算内存占用字节数 (对齐 pandas 3.1.1: 64 位元素估算, str 缺失按 24 字节)。"""
+        """估算内存占用字节数 (对齐 主流库 3.1.1: 64 位元素估算, str 缺失按 24 字节)。"""
         n = len(self._data)
         if not n:
             return 0
@@ -748,7 +748,7 @@ class Index:
     def argsort(
         self, ascending: bool = True, kind=None, na_position: str = "last"
     ) -> list:
-        """返回使 Index 有序的索引序列 (pandas argsort 语义)。
+        """返回使 Index 有序的索引序列 (主流库 argsort 语义)。
 
         :param ascending: 升序 (默认 True)
         :param kind: 排序算法 (兼容占位，未使用)
@@ -773,15 +773,15 @@ class Index:
         return [v is not None for v in self._data]
 
     def isnull(self) -> list:
-        """各元素是否为缺失值的 bool 列表 (isna 别名, 对齐 pandas)。"""
+        """各元素是否为缺失值的 bool 列表 (isna 别名, 对齐 主流库)。"""
         return self.isna()
 
     def notnull(self) -> list:
-        """各元素是否非缺失值的 bool 列表 (notna 别名, 对齐 pandas)。"""
+        """各元素是否非缺失值的 bool 列表 (notna 别名, 对齐 主流库)。"""
         return self.notna()
 
     def diff(self, periods: int = 1) -> "Index":
-        """相邻元素差值 (首位/含缺失处为 NaN, 对齐 pandas)。"""
+        """相邻元素差值 (首位/含缺失处为 NaN, 对齐 主流库)。"""
         out: list = [None]
         for i in range(1, len(self._data)):
             prev, cur = self._data[i - 1], self._data[i]
@@ -792,7 +792,7 @@ class Index:
         return Index(out, name=self._name)
 
     def replace(self, to_replace, value=None) -> "Index":
-        """替换元素 (dict 或等长列表, 对齐 pandas 3.1.1)。"""
+        """替换元素 (dict 或等长列表, 对齐 主流库 3.1.1)。"""
         if isinstance(to_replace, dict):
             out = [to_replace.get(v, v) for v in self._data]
             return Index(out, name=self._name)
@@ -809,7 +809,7 @@ class Index:
     def reindex(
         self, target, method=None, limit=None, level=None
     ) -> Tuple["Index", list]:
-        """对齐目标标签, 返回 (新 Index, indexer) (对齐 pandas 3.1.1)。"""
+        """对齐目标标签, 返回 (新 Index, indexer) (对齐 主流库 3.1.1)。"""
         target = list(target)
         data = self._data
         n = len(data)
@@ -850,7 +850,7 @@ class Index:
         return Index(list(target), name=self._name), indexer
 
     def groupby(self, keys) -> Dict:
-        """按键列表分组, 返回 {键: Index} (首现顺序, 对齐 pandas)。"""
+        """按键列表分组, 返回 {键: Index} (首现顺序, 对齐 主流库)。"""
         keys = list(keys)
         if len(keys) != len(self._data):
             raise ValueError("keys 长度必须与 Index 相同")
@@ -860,7 +860,7 @@ class Index:
         return {k: Index(vs, name=self._name) for k, vs in out.items()}
 
     def get_level_values(self, level) -> "Index":
-        """取指定层级的值 (单层 Index: 0/名称, 对齐 pandas)。"""
+        """取指定层级的值 (单层 Index: 0/名称, 对齐 主流库)。"""
         if level in (0, "0"):
             return Index(list(self._data), name=self._name)
         if not isinstance(level, int):
@@ -886,9 +886,9 @@ class Index:
         kind: str = "quicksort",
         na_position: str = "last",
     ) -> Tuple["Index", list]:
-        """按层级排序, 返回 (新 Index, indexer) (对齐 pandas 3.1.1)。
+        """按层级排序, 返回 (新 Index, indexer) (对齐 主流库 3.1.1)。
 
-        pandas 3.1.1 行为: 缺失值恒排在最前 (na_position 参数无效,
+        主流库 3.1.1 行为: 缺失值恒排在最前 (na_position 参数无效,
         降序时缺失值仍居首)。
         """
 
@@ -927,11 +927,11 @@ class Index:
         return new_index, order
 
     def infer_objects(self, copy: bool = True) -> "Index":
-        """推断元素类型 (对齐 pandas, 返回新 Index)。"""
+        """推断元素类型 (对齐 主流库, 返回新 Index)。"""
         return Index(list(self._data), name=self._name)
 
     def putmask(self, cond, value) -> "Index":
-        """按布尔条件替换, 返回新 Index (对齐 pandas)。"""
+        """按布尔条件替换, 返回新 Index (对齐 主流库)。"""
         cond = list(cond)
         if len(cond) != len(self._data):
             raise ValueError("cond 长度必须与 Index 相同")
@@ -939,15 +939,15 @@ class Index:
         return Index(out, name=self._name)
 
     def view(self, dtype=None) -> "Index":
-        """返回视图 (对齐 pandas, 返回新 Index 对象)。"""
+        """返回视图 (对齐 主流库, 返回新 Index 对象)。"""
         return Index(list(self._data), name=self._name)
 
     def is_(self, other) -> bool:
-        """身份比较 (对齐 pandas)。"""
+        """身份比较 (对齐 主流库)。"""
         return self is other
 
     def round(self, freq=None) -> "Index":
-        """四舍五入 (通用 Index: 无参返回副本; str freq 报 TypeError, 对齐 pandas)。"""
+        """四舍五入 (通用 Index: 无参返回副本; str freq 报 TypeError, 对齐 主流库)。"""
         if freq is None:
             return Index(list(self._data), name=self._name)
         if isinstance(freq, str):
@@ -955,7 +955,7 @@ class Index:
         return Index(list(self._data), name=self._name)
 
     def shift(self, periods: int = 1, freq=None) -> "Index":
-        """平移 (对齐 pandas: 通用 Index 未实现, 抛 NotImplementedError)。"""
+        """平移 (对齐 主流库: 通用 Index 未实现, 抛 NotImplementedError)。"""
         raise NotImplementedError(
             "This method is only implemented for DatetimeIndex, PeriodIndex "
             f"and TimedeltaIndex; Got type {type(self).__name__}"
@@ -973,7 +973,7 @@ class Index:
         return len(seen)
 
     def repeat(self, repeats) -> "Index":
-        """各元素按指定次数重复 (pandas 语义)。"""
+        """各元素按指定次数重复 (主流库 语义)。"""
         if isinstance(repeats, int):
             reps = [repeats] * len(self._data)
         else:
@@ -1014,7 +1014,7 @@ class Index:
         lsuffix: str = "_left",
         validate=None,
     ):
-        """Index 连接 (pandas 语义: how='left'/'inner'/'right'/'outer')。"""
+        """Index 连接 (主流库 语义: how='left'/'inner'/'right'/'outer')。"""
         other_idx = other if isinstance(other, Index) else Index(other)
         if len(set(self._data)) != len(self._data) or len(set(other_idx._data)) != len(
             other_idx._data
@@ -1051,7 +1051,7 @@ class Index:
         bins=None,
         dropna: bool = True,
     ) -> "Series":
-        """元素出现次数统计 (pandas 语义，返回 Series)。"""
+        """元素出现次数统计 (主流库 语义，返回 Series)。"""
         from ..series import Series
 
         counts: dict = {}
@@ -1150,7 +1150,7 @@ class _IndexStringAccessor:
     def contains(self, pat, case: bool = True, na=None):
         """覆写 contains：Index 为 object dtype 语义，缺失位置传播 na（默认 None）。
 
-        与 pandas 一致——Index.str.contains 的 na 默认值与 Series（StringDtype 推断）
+        与 主流库 一致——Index.str.contains 的 na 默认值与 Series（StringDtype 推断）
         不同：object dtype 的 Index 缺失值返回 NaN 而非 False。
         """
         needle = pat if case else pat.lower()
@@ -1188,7 +1188,7 @@ class RangeIndex(Index):
         self._name = name
 
     def memory_usage(self, deep: bool = False) -> int:
-        """内存占用 (对齐 pandas: 常量 132 字节)。"""
+        """内存占用 (对齐 主流库: 常量 132 字节)。"""
         return 132
 
     @property
@@ -2305,19 +2305,16 @@ class DatetimeIndex(Index):
         )
 
     def shift(self, periods: int = 1, freq=None) -> "DatetimeIndex":
-        """平移 N 个频率 (对齐 pandas DateOffset 语义: ME 月末 / YE 年末 / W 周末)。"""
+        """平移 N 个频率 (对齐 主流库 DateOffset 语义: ME 月末 / YE 年末 / W 周末)。"""
         import calendar
         import re as _re
 
         if freq is None:
             freq = getattr(self, "_freq", None)
         if freq is None:
-            try:
-                from pandas.errors import NullFrequencyError
+            from ..errors import NullFrequencyError
 
-                raise NullFrequencyError("Cannot shift with no freq")
-            except ImportError:
-                raise ValueError("Cannot shift with no freq")
+            raise NullFrequencyError("Cannot shift with no freq")
         m = _re.match(r"^(\d+)?\s*([A-Za-z]+(?:-[A-Z]+)?)$", str(freq).strip())
         if not m:
             raise ValueError(f"Invalid frequency: {freq}")

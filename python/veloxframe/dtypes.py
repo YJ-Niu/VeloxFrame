@@ -1,10 +1,10 @@
-"""pandas 兼容的 dtype 描述类 (对齐 pandas 3.1.1)。
+"""主流库 兼容的 dtype 描述类 (对齐 主流库 3.1.1)。
 
 包含可空整数/浮点/布尔/字符串 dtype、Categorical/Interval/Period/Sparse
 扩展 dtype、带时区的 DatetimeTZDtype、ArrowDtype 占位以及 NDFrame 的
 Flags 容器类。
 
-语义基线（2026-11 用 venv 内 pandas 3.1.1 实测）：
+语义基线（2026-11 用 venv 内 主流库 3.1.1 实测）：
 
 - ``Int64Dtype().name == "Int64"``，kind="i"，itemsize=8，repr="Int64Dtype()"
 - ``BooleanDtype()`` 的 repr 无括号："BooleanDtype"
@@ -14,7 +14,7 @@ Flags 容器类。
 - ``PeriodDtype`` 的 freq 为必填位置参数
 - ``SparseDtype()`` 默认 "Sparse[float64, nan]"，``SparseDtype("int64")`` 默认填充 0
 - ``DatetimeTZDtype`` 位置参数序为 (unit, tz)，tz 必填
-- dtype 实例不可调用（pandas 3.x 移除了 dtype(...) 构造数组的入口）
+- dtype 实例不可调用（主流库 3.x 移除了 dtype(...) 构造数组的入口）
 - ``Flags`` 绑定父对象：属性/下标读写，``__setitem__`` 对非 bool 值做
   ``bool()`` 强转，未知键抛 ValueError，无 keys/len/iter
 """
@@ -38,7 +38,7 @@ class _DtypeBase:
     name: str = ""
     kind: str = "O"
     itemsize: int | None = None
-    # pandas 3.x 中这些扩展 dtype 的 .type 均为 Python type 本身
+    # 主流库 3.x 中这些扩展 dtype 的 .type 均为 Python type 本身
     type = type
 
     def __eq__(self, other: object) -> bool:
@@ -257,7 +257,7 @@ class CategoricalDtype(_DtypeBase):
 
 
 class IntervalDtype(_DtypeBase):
-    """区间 dtype：name 恒为 "interval"，repr 带 subtype（pandas 3.x 语义）。"""
+    """区间 dtype：name 恒为 "interval"，repr 带 subtype（主流库 3.x 语义）。"""
 
     name = "interval"
     kind = "O"
@@ -440,16 +440,16 @@ class ArrowDtype(_DtypeBase):
 
 
 class Flags:
-    """NDFrame 的标志容器（pandas 3.x 对齐）。
+    """NDFrame 的标志容器（主流库 3.x 对齐）。
 
     绑定父 Series/DataFrame：属性访问（``fl.allows_duplicate_labels``）与
     下标读写（``fl["allows_duplicate_labels"] = ...``）均作用于父对象。
-    语义细节（pandas 3.1.1 实测）：
+    语义细节（主流库 3.1.1 实测）：
 
     - ``__setitem__`` 接受任意值并做 ``bool()`` 强转（``fl[k] = "x"`` 等价于 True）
     - 未知键的 ``__setitem__`` 抛 ValueError，``__getitem__`` 抛 KeyError
     - 无 ``keys`` / ``__len__`` / ``__iter__`` / ``__contains__``（迭代回退到
-      ``__getitem__(0)`` 抛 KeyError 0，与 pandas 一致）
+      ``__getitem__(0)`` 抛 KeyError 0，与 主流库 一致）
     """
 
     _attributes = ("allows_duplicate_labels",)

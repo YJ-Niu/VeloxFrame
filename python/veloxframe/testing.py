@@ -1,6 +1,6 @@
 """veloxframe.testing - 断言工具函数。
 
-对齐主流库的 ``pandas.testing`` 命名空间：``assert_frame_equal`` /
+对齐主流库的 ``主流库.testing`` 命名空间：``assert_frame_equal`` /
 ``assert_series_equal`` / ``assert_index_equal``，用于测试中比较
 DataFrame/Series/Index 是否相等。
 """

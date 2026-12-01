@@ -1,4 +1,4 @@
-"""Styler: DataFrame 样式 (pandas Styler 风格, 轻量实现)。
+"""Styler: DataFrame 样式 (主流库 Styler 风格, 轻量实现)。
 
 提供单元格级/列级样式设置、格式化、highlight/gradient 便利方法与
 HTML / LaTeX / 字符串输出。
@@ -102,7 +102,7 @@ class Styler:
         return self
 
     def map(self, func, subset=None, na_rep=None):
-        """对每个单元格值应用函数, 返回 CSS 字符串 (pandas 2.1 命名)。"""
+        """对每个单元格值应用函数, 返回 CSS 字符串 (主流库 2.1 命名)。"""
         rows, col_idxs = self._subset_rows_cols(subset)
         df = self._data
         cols = df._columns
@@ -117,7 +117,7 @@ class Styler:
                     self._set_cell(r, c, css=css)
         return self
 
-    applymap = map  # pandas 旧名
+    applymap = map  # 主流库 旧名
 
     def apply(self, func, axis: int = 0, subset=None):
         """对每列 (axis=0) 或每行 (axis=1) 应用返回 CSS 列表的函数。"""
@@ -184,7 +184,7 @@ class Styler:
         return self
 
     def set_table_styles(self, styles, axis: int = 0, overwrite: bool = True):
-        """设置表级 CSS 样式规则 (pandas 格式)。"""
+        """设置表级 CSS 样式规则 (主流库 格式)。"""
         if overwrite:
             self._table_styles = []
         self._table_styles.extend(styles or [])
@@ -439,7 +439,7 @@ class Styler:
         return self._uuid, self._css_text()
 
     def pipe(self, func, *args, **kwargs):
-        """将 self 传入 func (pandas 管道约定)。"""
+        """将 self 传入 func (主流库 管道约定)。"""
         return func(self, *args, **kwargs)
 
     def __repr__(self) -> str:

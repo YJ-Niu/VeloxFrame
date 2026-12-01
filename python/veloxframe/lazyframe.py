@@ -85,7 +85,7 @@ class _Expr:
         return None
 
     def rename(self, name) -> "_Expr":
-        """重命名表达式结果 (pandas 3.x 对齐，用于 select 中为无名表达式命名)。"""
+        """重命名表达式结果 (主流库 3.x 对齐，用于 select 中为无名表达式命名)。"""
         return _Expr(self._fn, self._desc, name)
 
     def evaluate(self, df: "DataFrame"):

@@ -561,8 +561,8 @@ class Series:
             # 布尔列表 mask
             return self._filter_mask(key)
         if isinstance(key, (list, tuple)):
-            # pandas 3.1.1: label 选择（按列表顺序返回；含缺失 label 时
-            # 抛与 pandas 一致的精确 KeyError，仅列缺失部分）
+            # 主流库 3.1.1: label 选择（按列表顺序返回；含缺失 label 时
+            # 抛与 主流库 一致的精确 KeyError，仅列缺失部分）
             src_index = (
                 self._index if self._index is not None else list(range(len(self)))
             )
@@ -1599,7 +1599,7 @@ class Series:
         other_index = (
             list(other._index) if other._index is not None else list(range(len(other)))
         )
-        # 索引并集 (pandas 3.1.1: Index outer join 排序顺序)
+        # 索引并集 (主流库 3.1.1: Index outer join 排序顺序)
         union_index = sorted(set(self_index) | set(other_index))
         # 构建值映射
         self_map = dict(zip(self_index, self.values))
@@ -1626,12 +1626,12 @@ class Series:
         return CatAccessor(self)
 
     def isin(self, values) -> _PySeries:
-        """判断每个元素是否在 values 中 (pandas 参数名)。
+        """判断每个元素是否在 values 中 (主流库 参数名)。
 
-        pandas 3.1.1 语义（按列 dtype 分化）：
+        主流库 3.1.1 语义（按列 dtype 分化）：
         - int/float 列：None/NA 永不命中（float 列 None=NaN；int+None 列同 float 语义）；
           NaN 命中 NaN（values 含 NaN 时 self 的 NaN 位为 True）。
-        - bool/str/object 列：pandas 对应列为 nullable/object，None 位置命中
+        - bool/str/object 列：主流库 对应列为 nullable/object，None 位置命中
           （values 含 None 时 self 的 None 位为 True）。
         """
         dt = self._dtype_str
@@ -1648,7 +1648,7 @@ class Series:
                         index=self._index,
                     )
             elif any(v is None for v in vals):
-                # bool/str 列 values 含 None：内核 None→False 与 pandas（命中）不符 → 回退
+                # bool/str 列 values 含 None：内核 None→False 与 主流库（命中）不符 → 回退
                 vals = None
             if vals is not None:
                 kern = {
@@ -1819,7 +1819,7 @@ class Series:
 
     @classmethod
     def from_arrow(cls, data) -> "Series":
-        """从 pyarrow Array/ChunkedArray/单列表格 构造 Series (pandas 对齐)。
+        """从 pyarrow Array/ChunkedArray/单列表格 构造 Series (主流库 对齐)。
 
         :param data: pyarrow.Array / pyarrow.ChunkedArray / 单列 pyarrow.Table
             / 任何提供 to_pylist() 的对象
@@ -1915,13 +1915,13 @@ class Series:
                 col_vals.append(val)
             data[col_name] = col_vals
 
-        # pandas 3.1.1: fill_value 填充缺失格
+        # 主流库 3.1.1: fill_value 填充缺失格
         if fill_value is not None:
             for k in data:
                 data[k] = [fill_value if v is None else v for v in data[k]]
 
         result = DataFrame(data)
-        # 设置行索引（单元素 tuple 行键还原为标量，对齐 pandas 3.1.1）
+        # 设置行索引（单元素 tuple 行键还原为标量，对齐 主流库 3.1.1）
         result._index = [rk[0] if isinstance(rk, tuple) and len(rk) == 1 else rk for rk in row_keys]
         return result
 
@@ -1940,11 +1940,11 @@ class Series:
     def explode(self, ignore_index: bool = False) -> _PySeries:
         """展开列表元素为单独行。
 
-        :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x 签名)
+        :param ignore_index: True 时新索引为 RangeIndex (主流库 3.x 签名)
         """
         values = self.values
         base_index = self._index if self._index else list(range(len(values)))
-        # 展开行重复原索引（pandas 语义）；None 保持单行
+        # 展开行重复原索引（主流库 语义）；None 保持单行
         out = []
         new_index = []
         for v, idx in zip(values, base_index):
@@ -1971,14 +1971,14 @@ class Series:
         return Series(out, name=self.name, index=new_index)
 
     def repeat(self, repeats, axis=None) -> _PySeries:
-        """重复元素 (pandas 3.x: axis 为兼容占位, 传参抛 ValueError)。
+        """重复元素 (主流库 3.x: axis 为兼容占位, 传参抛 ValueError)。
 
         :param repeats: 重复次数 (int 或 list[int])
-        :param axis: 兼容占位 (pandas 运行时恒抛 ValueError)
+        :param axis: 兼容占位 (主流库 运行时恒抛 ValueError)
         """
         if axis is not None:
             raise ValueError(
-                "the 'axis' parameter is not supported in the pandas implementation of repeat()"
+                "the 'axis' parameter is not supported in this implementation of repeat()"
             )
         values = self.values
         # 使用列表推导式 + itertools.chain 替代显式 for 循环
@@ -1990,7 +1990,7 @@ class Series:
             reps = [int(r) for r in repeats]
             if len(reps) != len(values):
                 raise ValueError("repeats length must match series length")
-        # pandas 3.1.1: repeat 复制索引（每元素索引出现 repeats 次）
+        # 主流库 3.1.1: repeat 复制索引（每元素索引出现 repeats 次）
         idx_src = self._index if self._index is not None else list(range(len(values)))
         new_idx = [idx_src[i] for i, rep in enumerate(reps) for _ in range(rep)]
         # 优先 Rust 快速路径 (非负重复次数)
@@ -2027,7 +2027,7 @@ class Series:
     # ---------- 子集 ----------
 
     def head(self, n: int = 5) -> _PySeries:
-        # pandas 3.1.1: 负数 n = nrows + n（截断到 0）
+        # 主流库 3.1.1: 负数 n = nrows + n（截断到 0）
         if n < 0:
             n = max(len(self) + n, 0)
         n = min(n, len(self))
@@ -2040,7 +2040,7 @@ class Series:
         )
 
     def tail(self, n: int = 5) -> _PySeries:
-        # pandas 3.1.1: 负数 n = nrows + n（截断到 0）
+        # 主流库 3.1.1: 负数 n = nrows + n（截断到 0）
         if n < 0:
             n = max(len(self) + n, 0)
         n = min(n, len(self))
@@ -2131,7 +2131,7 @@ class Series:
         return Series(new_values, name=self.name, index=new_index)
 
     def apply(self, func, args=(), *, by_row: Optional[str] = "compat", **kwargs) -> _PySeries:
-        """逐元素应用 func (对齐 pandas 3.1.1: 缺失值以 NaN 参与计算,
+        """逐元素应用 func (对齐 主流库 3.1.1: 缺失值以 NaN 参与计算,
         字符串 func 做属性查找, **kwargs 透传给 func, func 返回 Series 时组合为 DataFrame)。
 
         :param func: callable 或属性名字符串
@@ -2178,7 +2178,7 @@ class Series:
                 except Exception:
                     cnt = len(self)
                 if cnt != len(self):
-                    # str 列含缺失: 缺失的类型是 float (pandas NaN 语义)
+                    # str 列含缺失: 缺失的类型是 float (主流库 NaN 语义)
                     return Series._from_object_values(
                         [str if v is not None else float for v in self.values],
                         self.name,
@@ -2209,12 +2209,12 @@ class Series:
                         pass
                     return rv
             # 其它 dtype（datetime/category/period 等）或回退：Python 类型推断
-            # (缺失的类型是 float: pandas 对 NaN 应用 func)
+            # (缺失的类型是 float: 主流库 对 NaN 应用 func)
             _vals = self.values
             _out = [type(v if v is not None else float("nan")) for v in _vals]
             return Series._from_object_values(_out, self.name, self._index)
 
-        # 对齐 pandas 3.1.1: 缺失值以 NaN 参与计算、字符串 func 属性查找、
+        # 对齐 主流库 3.1.1: 缺失值以 NaN 参与计算、字符串 func 属性查找、
         # func 异常向上传播、**kwargs 透传给 func
         if isinstance(func, str):
             def _str_call(v):
@@ -2239,7 +2239,7 @@ class Series:
                 for v in self.values
             ]
 
-        # func 对每个元素返回 Series (或 None) → 组合为 DataFrame (对齐 pandas)
+        # func 对每个元素返回 Series (或 None) → 组合为 DataFrame (对齐 主流库)
         if out and all(r is None or isinstance(r, Series) for r in out):
             cols: list = []
             for r in out:
@@ -2270,14 +2270,14 @@ class Series:
     ) -> _PySeries:
         """映射: 可以传 dict、callable 或 Series。
 
-        :param func: 映射字典、可调用函数或 Series (用索引作映射键) (pandas 参数名)
+        :param func: 映射字典、可调用函数或 Series (用索引作映射键) (主流库 参数名)
         :param na_action: None 值处理方式 ('ignore' 跳过 NA, None 对 NA 也调用函数)
         :param engine: 执行引擎 (占位, 仅 python)
         """
         arg = func
         if isinstance(arg, dict):
             if na_action == "ignore":
-                # pandas 3.1.1: ignore 仅缺失值原样通过；非缺失未命中 → NaN
+                # 主流库 3.1.1: ignore 仅缺失值原样通过；非缺失未命中 → NaN
                 out = [arg.get(v, None) if not _is_missing(v) else v for v in self.values]
             else:
                 out = [arg.get(v, None) for v in self.values]
@@ -2285,7 +2285,7 @@ class Series:
             # Series 映射: 用 arg 的 index->value 构建字典
             mapping = dict(zip(arg.index, arg.values))
             if na_action == "ignore":
-                # pandas 3.1.1: ignore 仅缺失值原样通过；非缺失未命中 → NaN
+                # 主流库 3.1.1: ignore 仅缺失值原样通过；非缺失未命中 → NaN
                 out = [
                     mapping.get(v, float("nan"))
                     if not _is_missing(v)
@@ -2331,7 +2331,7 @@ class Series:
             from functools import reduce
 
             if isinstance(to_replace, str) and isinstance(value, str):
-                # pandas 语义: 字符串正则仅匹配字符串值，非字符串值原样保留
+                # 主流库 语义: 字符串正则仅匹配字符串值，非字符串值原样保留
                 pattern = re.compile(to_replace)
                 out = [
                     None
@@ -2372,7 +2372,7 @@ class Series:
                 out = [
                     mapping.get(v, v) if v is not None else None for v in self.values
                 ]
-            # 形式 4: list[old] + 标量 new (pandas: 列表中每个值都替换为该标量)
+            # 形式 4: list[old] + 标量 new (主流库: 列表中每个值都替换为该标量)
             elif isinstance(to_replace, (list, tuple)):
                 mapping = {v: value for v in to_replace}
                 out = [
@@ -2416,10 +2416,10 @@ class Series:
         """删除重复值。
 
         keep="first"/"last" 保留首次/末次出现；
-        keep=False 删除所有重复值，仅保留只出现一次的元素 (pandas 语义)。
-        ignore_index=True 时新索引为 RangeIndex (pandas 3.x)。
+        keep=False 删除所有重复值，仅保留只出现一次的元素 (主流库 语义)。
+        ignore_index=True 时新索引为 RangeIndex (主流库 3.x)。
         """
-        # Rust 内核一次完成去重 + 保留位置索引（升序，对齐 pandas 原序输出）
+        # Rust 内核一次完成去重 + 保留位置索引（升序，对齐 主流库 原序输出）
         if keep == "last":
             keep_str = "last"
         elif keep is False:
@@ -2445,7 +2445,7 @@ class Series:
     ) -> _PySeries:
         """三元: cond 为 True 保留 self, 否则取 other (other 支持标量或等长 Series)。
 
-        :param other: 替换值 (pandas 默认 NaN)
+        :param other: 替换值 (主流库 默认 NaN)
         :param inplace: 是否原地修改
         :param axis: 轴 (占位)
         :param level: 多级索引级别 (占位)
@@ -2485,7 +2485,7 @@ class Series:
     ) -> _PySeries:
         """where 的反义: cond 为 True 替换为 other, 否则保留 self (other 支持标量或等长 Series)。
 
-        :param other: 替换值 (pandas 默认 NaN)
+        :param other: 替换值 (主流库 默认 NaN)
         :param inplace: 是否原地修改
         :param axis: 轴 (占位)
         :param level: 多级索引级别 (占位)
@@ -2693,15 +2693,15 @@ class Series:
         how: Optional[str] = None,
         ignore_index: bool = False,
     ) -> _PySeries:
-        """删除缺失值 (pandas 3.x 签名)。
+        """删除缺失值 (主流库 3.x 签名)。
 
         :param axis: 0=索引 (仅支持 0)
         :param inplace: 是否原地修改
         :param how: 'any' (有一个 NaN 就删) 或 'all' (全是 NaN 才删), 默认 None 按 'any'
-        :param ignore_index: True 时新索引为 RangeIndex (pandas 3.x)
+        :param ignore_index: True 时新索引为 RangeIndex (主流库 3.x)
         :param kwargs: 兼容旧调用 (thresh/subset 占位)
         """
-        thresh = None  # pandas 3.x 已移除 thresh 参数，保留内部兼容
+        thresh = None  # 主流库 3.x 已移除 thresh 参数，保留内部兼容
         if how is None:
             how = "any"
         values = self.values
@@ -2795,7 +2795,7 @@ class Series:
         )
 
     def droplevel(self, level, axis: int = 0) -> _PySeries:
-        """删除索引级别 (多级索引时, pandas 3.1.1)。"""
+        """删除索引级别 (多级索引时, 主流库 3.1.1)。"""
         idx = self._index
         if not idx or not isinstance(idx[0], tuple):
             return self.copy()
@@ -2826,7 +2826,7 @@ class Series:
         limit=None,
         tolerance=None,
     ) -> _PySeries:
-        """重新索引 (pandas 3.x 签名)。
+        """重新索引 (主流库 3.x 签名)。
 
         :param index: 新的索引
         :param axis: 轴 (占位, Series 仅 0)
@@ -2856,7 +2856,7 @@ class Series:
         old_index_map = {idx: i for i, idx in enumerate(src_index)}
 
         # 使用列表推导式构建新值和新索引
-        # pandas 语义: 缺失位置用 fill_value 填充 (默认 None/NaN)
+        # 主流库 语义: 缺失位置用 fill_value 填充 (默认 None/NaN)
         self_vals = self.values
         miss = None if fill_value is None else fill_value
         new_values = [
@@ -2867,7 +2867,7 @@ class Series:
 
         # 如果指定了 method，对缺失值进行填充
         if method is not None:
-            # pandas 3.1.1: method 插值要求原索引单调
+            # 主流库 3.1.1: method 插值要求原索引单调
             if src_index != sorted(src_index) and src_index != sorted(
                 src_index, reverse=True
             ):
@@ -3064,9 +3064,9 @@ class Series:
         n = len(new_values)
         filled = list(new_values)
 
-        # pandas 3.1.1: method = 源点查找（非新序列简单前向/后向填充）
+        # 主流库 3.1.1: method = 源点查找（非新序列简单前向/后向填充）
         # ffill: 最近左侧源点; bfill: 最近右侧源点; nearest: 最近源点
-        # (pandas 3.1.1 实证: nearest 平距取右——68 轮纠正 66 轮"平距取左"记录)
+        # (主流库 3.1.1 实证: nearest 平距取右——68 轮纠正 66 轮"平距取左"记录)
         if src_values is None:
             src_values = [
                 new_values[old_index_map[lbl]]
@@ -3134,7 +3134,7 @@ class Series:
             filled[j] = src_values[best]
             run += 1
 
-        # pandas 3.1.1: method 仅填充新缺失位置；原索引已有位置保持原值（含 NaN）
+        # 主流库 3.1.1: method 仅填充新缺失位置；原索引已有位置保持原值（含 NaN）
         src_set = set(src_index)
         for i in range(n):
             if new_index_list[i] in src_set:
@@ -3155,7 +3155,7 @@ class Series:
         ignore_index: bool = False,
         key=None,
     ) -> _PySeries:
-        """按索引排序 (pandas 3.x 签名)。
+        """按索引排序 (主流库 3.x 签名)。
 
         :param axis: 轴 (占位, Series 仅 0)
         :param level: 多级索引级别 (未实现)
@@ -3216,7 +3216,7 @@ class Series:
     def clip(
         self, lower=None, upper=None, *, axis=None, inplace: bool = False, **kwargs
     ) -> _PySeries:
-        """裁剪值到指定范围 (pandas 3.x 签名)。
+        """裁剪值到指定范围 (主流库 3.x 签名)。
 
         :param lower: 下界
         :param upper: 上界
@@ -3282,7 +3282,7 @@ class Series:
         keys = [k for k, _, _ in diff_pairs]
         self_vals = [v for _, v, _ in diff_pairs]
         other_vals = [v for _, _, v in diff_pairs]
-        # pandas 3.1.1: __getitem__ 返回 _DtypeScalar 包装 → 解包原值，避免构造器字符串化
+        # 主流库 3.1.1: __getitem__ 返回 _DtypeScalar 包装 → 解包原值，避免构造器字符串化
 
         def _unbox(v):
             return v._value if isinstance(v, _DtypeScalar) else v
@@ -3347,7 +3347,7 @@ class Series:
         raise TypeError("func must be callable, string, or list")
 
     def memory_usage(self, index: bool = True, deep: bool = False) -> int:
-        """估算内存占用字节数 (pandas 3.x 参数顺序)。"""
+        """估算内存占用字节数 (主流库 3.x 参数顺序)。"""
         import sys as _sys
 
         n = len(self)
@@ -3371,7 +3371,7 @@ class Series:
         return total
 
     def agg(self, func=None, axis: int = 0, *args, **kwargs) -> Any:
-        """聚合操作 (pandas 3.x 签名)。
+        """聚合操作 (主流库 3.x 签名)。
 
         :param func: 聚合函数、函数名或其列表
         :param axis: 轴 (未使用，保持兼容性)
@@ -3450,7 +3450,7 @@ class Series:
         :param observed: 是否仅使用观察到的分类值 (未实现)
         :param dropna: 是否丢弃 None 组 (默认 True)
         """
-        axis = 0  # pandas 3.x 已移除 axis 参数，保留内部兼容
+        axis = 0  # 主流库 3.x 已移除 axis 参数，保留内部兼容
         from .groupby.grouper import (
             Grouper,
             _check_grouper_level,
@@ -3466,14 +3466,14 @@ class Series:
             # Grouper(level=...) 索引层级分组：索引值作为逐行键
             if len(items) == 1 and isinstance(items[0], Grouper) and items[0].level is not None:
                 g = items[0]
-                # pandas 3.x：key 与 level 互斥
+                # 主流库 3.x：key 与 level 互斥
                 if g.key is not None:
                     raise ValueError("The Grouper cannot specify both a key and a level!")
                 _check_grouper_level(g)
                 if g.freq is not None:
-                    # pandas 3.x：level+freq 走 TimeGrouper 路径，等价于按索引 resample
+                    # 主流库 3.x：level+freq 走 TimeGrouper 路径，等价于按索引 resample
                     return self.resample(g.freq)
-                # pandas 对 level 分组保持首次出现顺序（不排序）
+                # 主流库 对 level 分组保持首次出现顺序（不排序）
                 idx = self._index
                 keys = list(idx) if idx is not None else list(range(len(self.values)))
                 return SeriesGroupBy(
@@ -3488,7 +3488,7 @@ class Series:
                     observed=observed,
                     dropna=dropna,
                 )
-            # Grouper(freq=...) 时间频率分组：委托 resample（pandas TimeGrouper 语义）
+            # Grouper(freq=...) 时间频率分组：委托 resample（主流库 TimeGrouper 语义）
             if len(items) == 1 and isinstance(items[0], Grouper) and items[0].freq is not None:
                 if items[0].key is None and items[0].level is None:
                     return self.resample(items[0].freq)
@@ -3517,7 +3517,7 @@ class Series:
         limit=None,
         tolerance=None,
     ) -> _PySeries:
-        """按另一个 Series 的索引重新索引 (pandas 3.x 签名)。"""
+        """按另一个 Series 的索引重新索引 (主流库 3.x 签名)。"""
         if not isinstance(other, Series):
             raise TypeError("other must be Series")
         return self.reindex(
@@ -3533,7 +3533,7 @@ class Series:
         copy=no_default_true,
         fill_value=None,
     ):
-        """同时按索引对齐两个 Series (pandas 3.x 签名)。
+        """同时按索引对齐两个 Series (主流库 3.x 签名)。
 
         :param other: 另一个 Series
         :param join: 连接方式 ('outer'/'left'/'right'/'inner')
@@ -3577,7 +3577,7 @@ class Series:
         return _AlignmentResult((self_aligned, other_aligned))
 
     def swaplevel(self, i: int = -2, j: int = -1, copy=no_default_true) -> _PySeries:
-        """交换多级索引的级别 (pandas 3.x 签名)。"""
+        """交换多级索引的级别 (主流库 3.x 签名)。"""
         idx = self._index
         if not idx or not isinstance(idx[0], tuple):
             return self.copy()
@@ -3616,7 +3616,7 @@ class Series:
         :param level: 多级索引级别
         :param errors: 错误处理 ('ignore' 或 'raise')
         """
-        mapper = None  # pandas 3.x 已移除 mapper 参数，保留内部兼容
+        mapper = None  # 主流库 3.x 已移除 mapper 参数，保留内部兼容
         if axis is None:
             axis = 0
         if isinstance(index, str):
@@ -3690,7 +3690,7 @@ class Series:
         copy=no_default,
         inplace=no_default_false,
     ) -> _PySeries:
-        """重命名索引轴 (pandas 3.x 语义)。
+        """重命名索引轴 (主流库 3.x 语义)。
 
         :param mapper: 标量 (新索引名) 或 dict/callable/list (标签映射)
         :param index: Series 专用，等价于 mapper
@@ -3711,7 +3711,7 @@ class Series:
             out._index_name = m
             out._cached_index_ref = None
             return out
-        # dict / callable: pandas 3.1.1 — 非 MultiIndex 抛 ValueError
+        # dict / callable: 主流库 3.1.1 — 非 MultiIndex 抛 ValueError
         idx_vals = self._index if self._index is not None else []
         is_mi = any(isinstance(v, tuple) for v in idx_vals)
         if not is_mi and (isinstance(m, dict) or callable(m)):
@@ -3770,7 +3770,7 @@ class Series:
         return self.div(other, level=level, fill_value=fill_value, axis=axis)
 
     def ohlc(self, rule: str) -> "DataFrame":
-        """OHLC 聚合 (pandas 2.1 语义): 等价于 resample(rule).ohlc()，
+        """OHLC 聚合 (主流库 2.1 语义): 等价于 resample(rule).ohlc()，
         返回 open/high/low/close 四列的 DataFrame。"""
         return self.resample(rule).ohlc()
 
@@ -3809,7 +3809,7 @@ class Series:
         # 数值列 + 无特殊参数 → Rust 直连（避免 Python 侧 list 往返 + _is_missing 全扫描）
         if skipna and min_count == 0 and self._dtype_str in _NUMERIC_DTYPE_STRS:
             return self._inner.sum()
-        """求和 (pandas 3.x 签名)。
+        """求和 (主流库 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3822,7 +3822,7 @@ class Series:
             return None
         if len(non_null) < min_count:
             return None
-        # 字符串列：拼接 (pandas 语义)
+        # 字符串列：拼接 (主流库 语义)
         if non_null and all(isinstance(v, str) for v in non_null):
             return "".join(non_null)
         return self._inner.sum()
@@ -3835,7 +3835,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """均值 (pandas 3.x 签名)。
+        """均值 (主流库 3.x 签名)。
 
         :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3848,7 +3848,7 @@ class Series:
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
-        # 字符串列：pandas 3.x 对非数值列的 mean 直接报错
+        # 字符串列：主流库 3.x 对非数值列的 mean 直接报错
         if non_null and all(isinstance(v, str) for v in non_null):
             raise TypeError("Cannot perform numeric operation 'mean' on string values")
         return self._inner.mean()
@@ -3861,7 +3861,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """最小值 (pandas 3.x 签名)。
+        """最小值 (主流库 3.x 签名)。
 
         :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3886,7 +3886,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """最大值 (pandas 3.x 签名)。
+        """最大值 (主流库 3.x 签名)。
 
         :param axis: 轴 (默认 0)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3916,7 +3916,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """标准差 (pandas 3.x 签名)。
+        """标准差 (主流库 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3942,7 +3942,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """方差 (pandas 3.x 签名)。
+        """方差 (主流库 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -3968,7 +3968,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> Any:
-        """返回平均值的标准误差 (pandas 3.x 签名)。
+        """返回平均值的标准误差 (主流库 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -4015,11 +4015,11 @@ class Series:
         return self._inner.median()
 
     def any(self, *, axis=0, bool_only=False, skipna=True, **kwargs) -> Any:
-        """任一元素为 True (pandas 3.x 签名)。"""
+        """任一元素为 True (主流库 3.x 签名)。"""
         return self._inner.any()
 
     def all(self, *, axis=0, bool_only=False, skipna=True, **kwargs) -> Any:
-        """所有元素为 True (pandas 3.x 签名)。"""
+        """所有元素为 True (主流库 3.x 签名)。"""
         return self._inner.all()
 
     def describe(
@@ -4072,7 +4072,7 @@ class Series:
         if percentiles is None:
             percentiles = [0.25, 0.5, 0.75]
         else:
-            # pandas 3.1.1: 自定义 percentiles 保留用户列表（不强制含 50%）
+            # 主流库 3.1.1: 自定义 percentiles 保留用户列表（不强制含 50%）
             percentiles = list(percentiles)
         for p in percentiles:
             if not (0.0 <= p <= 1.0):
@@ -4180,13 +4180,13 @@ class Series:
         return min(non_null_indices, key=lambda i: values[i])
 
     def idxmax(self, axis=0, skipna: bool = True, *args, **kwargs):
-        """返回最大值的标签索引 (pandas 3.x 签名)。"""
-        # pandas 3.1.1: skipna=False + 含 NA → 抛精确 ValueError
+        """返回最大值的标签索引 (主流库 3.x 签名)。"""
+        # 主流库 3.1.1: skipna=False + 含 NA → 抛精确 ValueError
         if not skipna:
             for v in self.values:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
-        # pandas 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
+        # 主流库 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
         if skipna and self.values and all(_is_missing(v) for v in self.values):
             raise ValueError("Encountered all NA values")
         idx = self.argmax()
@@ -4195,13 +4195,13 @@ class Series:
         return self._index[idx] if self._index is not None else idx
 
     def idxmin(self, axis=0, skipna: bool = True, *args, **kwargs):
-        """返回最小值的标签索引 (pandas 3.x 签名)。"""
-        # pandas 3.1.1: skipna=False + 含 NA → 抛精确 ValueError
+        """返回最小值的标签索引 (主流库 3.x 签名)。"""
+        # 主流库 3.1.1: skipna=False + 含 NA → 抛精确 ValueError
         if not skipna:
             for v in self.values:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
-        # pandas 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
+        # 主流库 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
         if skipna and self.values and all(_is_missing(v) for v in self.values):
             raise ValueError("Encountered all NA values")
         idx = self.argmin()
@@ -4229,19 +4229,19 @@ class Series:
         inplace: bool = False,
         limit=None,
     ) -> _PySeries:
-        """填充缺失值 (pandas 3.x 签名: method/downcast 已移除, 传入抛 TypeError)。
+        """填充缺失值 (主流库 3.x 签名: method/downcast 已移除, 传入抛 TypeError)。
 
         :param value: 用于填充的值 (标量、字典或 Series)
         :param axis: 轴 (未使用，保持兼容性)
         :param inplace: 是否原地修改 (默认 False)
-        :param limit: 填充的最大连续数量 (pandas 3.1.1: 连续缺失段仅填前 limit 个)
+        :param limit: 填充的最大连续数量 (主流库 3.1.1: 连续缺失段仅填前 limit 个)
         """
         # 标准值填充
         if value is None:
-            # pandas 3.1.1: value 为必需参数（消息前缀用 __qualname__ 对齐 NDFrame）
+            # 主流库 3.1.1: value 为必需参数（消息前缀用 __qualname__ 对齐 NDFrame）
             raise TypeError("NDFrame.fillna() missing 1 required positional argument: 'value'")
 
-        # pandas 3.1.1: dict 按索引标签填充缺失位置（不覆盖非缺失）
+        # 主流库 3.1.1: dict 按索引标签填充缺失位置（不覆盖非缺失）
         if isinstance(value, dict):
             idx = (
                 list(self._index) if self._index is not None else list(range(len(self)))
@@ -4271,7 +4271,7 @@ class Series:
                 pass
 
         # 回退：Python 层实现（能兼容 value=0.0 等标量，并自动处理 upcasting）
-        # pandas 3.1.1: limit = 最大连续填充数（连续缺失段仅填前 limit 个）
+        # 主流库 3.1.1: limit = 最大连续填充数（连续缺失段仅填前 limit 个）
         vals = list(self.values)
         filled = []
         run = 0
@@ -4383,7 +4383,7 @@ class Series:
             return Series(counts, index=unique_values, name=self.name)
 
         # 默认路径 (dropna=True)：Python Counter 实现
-        # (Rust 层 value_counts 返回 str 化键，丢失索引原始类型，与 pandas 不符)
+        # (Rust 层 value_counts 返回 str 化键，丢失索引原始类型，与 主流库 不符)
         from collections import Counter
 
         counter = Counter(v for v in self.values if v is not None)
@@ -4408,7 +4408,7 @@ class Series:
         ascending: bool = True,
         pct: bool = False,
     ) -> _PySeries:
-        """计算排名 (pandas 3.x 签名)。
+        """计算排名 (主流库 3.x 签名)。
 
         :param axis: 轴 (占位, Series 仅 0)
         :param method: 排名方法 ('average'/'min'/'max'/'first'/'dense')
@@ -4424,7 +4424,7 @@ class Series:
             and not numeric_only
         ):
             ranks = self._inner.rank(method, ascending, na_option)
-            # pandas 3.1.1: na_option='bottom'/'top' 缺失 rank = 底部/顶部位置均值
+            # 主流库 3.1.1: na_option='bottom'/'top' 缺失 rank = 底部/顶部位置均值
             # （method='average'：bottom = (n_valid+1+n)/2；top = (1+n-n_valid)/2）
             if na_option in ("top", "bottom") and method == "average":
                 n_total = len(ranks)
@@ -4554,7 +4554,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> float:
-        """计算样本偏度 (3rd moment，无偏估计，pandas 3.x 对齐)。
+        """计算样本偏度 (3rd moment，无偏估计，主流库 3.x 对齐)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -4583,7 +4583,7 @@ class Series:
             return 0.0
         std = var**0.5
         g = sum((x - m) ** 3 for x in non_null) / (n * std**3)
-        # 无偏修正 (pandas 3.x 语义)
+        # 无偏修正 (主流库 3.x 语义)
         g *= (n * (n - 1)) ** 0.5 / (n - 2)
         return g
 
@@ -4595,7 +4595,7 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> float:
-        """计算样本峰度 (4th moment，Fisher + 无偏，pandas 3.x 对齐)。
+        """计算样本峰度 (4th moment，Fisher + 无偏，主流库 3.x 对齐)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否忽略 None/NaN 值 (默认 True)
@@ -4619,7 +4619,7 @@ class Series:
             return 0.0
         std = var**0.5
         g2 = sum((x - m) ** 4 for x in non_null) / (n * std**4) - 3
-        # 无偏修正 (pandas 3.x 语义)
+        # 无偏修正 (主流库 3.x 语义)
         factor = ((n - 1) * (n + 1)) / ((n - 2) * (n - 3))
         g2 = factor * (g2 + 6 / (n + 1))
         return g2
@@ -4632,13 +4632,13 @@ class Series:
         numeric_only: bool = False,
         **kwargs,
     ) -> float:
-        """kurt() 的别名 (pandas 3.x 签名)。"""
+        """kurt() 的别名 (主流库 3.x 签名)。"""
         return self.kurt(
             axis=axis, skipna=skipna, numeric_only=numeric_only, **kwargs
         )
 
     def case_when(self, caselist) -> "Series":
-        """条件分支赋值 (pandas 3.x 对齐)。
+        """条件分支赋值 (主流库 3.x 对齐)。
 
         :param caselist: (条件, 值) 元组列表，按顺序求值，首个命中的条件生效；
             所有条件均未命中的位置为缺失 (None)。条件可为布尔 Series/列表，
@@ -4675,9 +4675,9 @@ class Series:
         )
 
     def set_flags(self, *, copy=no_default, allows_duplicate_labels=None) -> "Series":
-        """设置标志并返回新 Series (pandas 3.x 对齐，CoW 语义)。
+        """设置标志并返回新 Series (主流库 3.x 对齐，CoW 语义)。
 
-        :param copy: 已弃用参数，保留以对齐签名（pandas 3.0 起 CoW 恒开启）
+        :param copy: 已弃用参数，保留以对齐签名（主流库 3.0 起 CoW 恒开启）
         :param allows_duplicate_labels: 是否允许重复标签
         """
         if allows_duplicate_labels is not None and not isinstance(
@@ -4699,7 +4699,7 @@ class Series:
         memory_usage=None,
         show_counts: bool = True,
     ) -> None:
-        """输出 Series 信息 (pandas 对齐)。
+        """输出 Series 信息 (主流库 对齐)。
 
         :param buf: 输出目标 (支持 write 的对象)，默认 stdout
         :param show_counts: 是否输出 Non-NA count
@@ -4707,7 +4707,7 @@ class Series:
         import sys
 
         out = buf if buf is not None else sys.stdout
-        # pandas 3.1.1 格式（memory usage = 132 + n*itemsize, 实证公式）
+        # 主流库 3.1.1 格式（memory usage = 132 + n*itemsize, 实证公式）
         idx = self._index if self._index is not None else list(range(len(self)))
         lines = [
             "<class 'veloxframe.Series'>",
@@ -4716,10 +4716,10 @@ class Series:
         ]
         n_non_na = self.count()
         dt = str(self.dtype)
-        # pandas 3.1.1: 数据行填充固定 14+2（'Non-Null Count' 列宽 + 2），不随 dtype 长度变化
+        # 主流库 3.1.1: 数据行填充固定 14+2（'Non-Null Count' 列宽 + 2），不随 dtype 长度变化
         colspace = 16
         lines.append(f"{'Non-Null Count':<{colspace}}{'Dtype'}  ")
-        # pandas 3.1.1: 分隔行第二段固定 ≤5 划（实证: float64/int64/str/bool 均 5）
+        # 主流库 3.1.1: 分隔行第二段固定 ≤5 划（实证: float64/int64/str/bool 均 5）
         lines.append(f"{'-' * 14}  {'-' * min(len(dt), 5)}  ")
         lines.append(f"{str(n_non_na) + ' non-null':<{colspace}}{dt}")
         lines.append(f"dtypes: {dt}(1)")
@@ -4742,7 +4742,7 @@ class Series:
         legend: bool = False,
         **kwargs,
     ):
-        """直方图 (pandas 对齐，matplotlib 后端)。"""
+        """直方图 (主流库 对齐，matplotlib 后端)。"""
         try:
             import matplotlib.pyplot as plt
         except ImportError:
@@ -4773,7 +4773,7 @@ class Series:
         return ax
 
     def reorder_levels(self, order) -> "Series":
-        """重排 MultiIndex 层级 (pandas 对齐)。
+        """重排 MultiIndex 层级 (主流库 对齐)。
 
         :param order: 层级编号列表（支持负数），须覆盖全部层级且不可重复
         """
@@ -4808,11 +4808,11 @@ class Series:
         return xr.DataArray(list(self.values), dims=[dim], coords={dim: index})
 
     def transpose(self, *args, **kwargs) -> "Series":
-        """T 的别名 (pandas 对齐)。"""
+        """T 的别名 (主流库 对齐)。"""
         return self.T
 
     def pipe(self, func, *args, **kwargs):
-        """将本 Series 传入 func (pandas 对齐)。
+        """将本 Series 传入 func (主流库 对齐)。
 
         :param func: 可调用对象，或可调用对象列表 (依次应用)
         """
@@ -4824,14 +4824,14 @@ class Series:
         return func(self, *args, **kwargs)
 
     def bool(self) -> bool:
-        """转为 bool (仅单元素 Series，pandas 对齐)。"""
+        """转为 bool (仅单元素 Series，主流库 对齐)。"""
         if len(self) != 1:
             raise ValueError("can only convert a Series of length 1 to a scalar")
         v = self.values[0]
         return False if v is None else bool(v)
 
     def item(self):
-        """返回唯一元素为 Python 标量 (仅单元素 Series，pandas 对齐)。"""
+        """返回唯一元素为 Python 标量 (仅单元素 Series，主流库 对齐)。"""
         if len(self) != 1:
             raise ValueError("can only convert an array of size 1 to a Python scalar")
         return self.values[0]
@@ -4850,14 +4850,14 @@ class Series:
         cond=None,
         na: bool = False,
     ) -> _PySeries:
-        """按布尔掩码或索引标签过滤行 (pandas 3.x 语义)。
+        """按布尔掩码或索引标签过滤行 (主流库 3.x 语义)。
 
         arg / items / like / regex / cond 恰好传一个:
         - callable arg 或 cond: 布尔掩码 (callable 以本 Series 为参调用)
         - cond 为 Series: 按索引对齐, 不匹配抛 IndexingError
         - arg/items 为列表: 按标签选择; like/regex: 子串/正则匹配标签
         - na: 掩码中缺失值处理 (False/True/"raise")
-        - axis: Series 未使用 (pandas 3.x)
+        - axis: Series 未使用 (主流库 3.x)
         """
         import re
         import warnings
@@ -4965,7 +4965,7 @@ class Series:
         fill_value=no_default,
         suffix=None,
     ) -> _PySeries:
-        """将数据移动 periods 位 (pandas 3.x 签名)。
+        """将数据移动 periods 位 (主流库 3.x 签名)。
 
         :param periods: 移动位数 (正数向后, 负数向前)
         :param freq: 按频率移动索引 (datetime 索引, 未实现)
@@ -4976,7 +4976,7 @@ class Series:
         if fill_value is no_default:
             fill_value = None
         if freq is not None:
-            # pandas 3.1.1: freq 时值保持原位，索引按 freq 偏移（仅 datetime 索引）
+            # 主流库 3.1.1: freq 时值保持原位，索引按 freq 偏移（仅 datetime 索引）
             from datetime import datetime as _dt, timedelta as _td
             import re as _re
 
@@ -5097,18 +5097,18 @@ class Series:
     def pct_change(
         self, periods: int = 1, fill_method: Optional[str] = None, freq=None, **kwargs
     ) -> _PySeries:
-        """计算百分比变化 (pandas 3.x 签名)。
+        """计算百分比变化 (主流库 3.x 签名)。
 
         :param periods: 间隔位数
-        :param fill_method: 预填充方法 (pandas 3.1.1: 仅允许 None，否则 ValueError)
+        :param fill_method: 预填充方法 (主流库 3.1.1: 仅允许 None，否则 ValueError)
         :param freq: 占位
         """
-        # pandas 3.1.1: fill_method 参数保留但仅允许 None
+        # 主流库 3.1.1: fill_method 参数保留但仅允许 None
         if fill_method is not None:
             raise ValueError(
                 f"fill_method must be None; got fill_method={fill_method!r}."
             )
-        # pandas 3.1.1: 额外参数透传 shift（如 limit → NDFrame.shift() TypeError）
+        # 主流库 3.1.1: 额外参数透传 shift（如 limit → NDFrame.shift() TypeError）
         if kwargs:
             self.shift(periods, **kwargs)
         # 快路径：数值列 + 无 freq → Rust 内核（kernel 处理 periods=0/abs>=n；
@@ -5124,7 +5124,7 @@ class Series:
                 return Series._from_inner(r, self._index, "float64")
         values = self.values
         n = len(values)
-        # pandas 3.1.1: freq 参数 → 按 freq shift（datetime 索引标签查找，
+        # 主流库 3.1.1: freq 参数 → 按 freq shift（datetime 索引标签查找，
         # 缺失位 → NaN）
         if freq is not None and n:
             import re as _re
@@ -5159,7 +5159,7 @@ class Series:
                     out.append(None if base == 0 else (values[i] - base) / base)
                 return Series(out, name=self.name, index=self._index)
         if periods == 0:
-            # periods=0: 与自身比较, (v - v) / v = 0.0 (pandas 语义, 无缺失位)
+            # periods=0: 与自身比较, (v - v) / v = 0.0 (主流库 语义, 无缺失位)
             out = [None if v is None else 0.0 for v in values]
             return Series(out, name=self.name, index=self._index)
         if abs(periods) >= n:
@@ -5173,7 +5173,7 @@ class Series:
             cur = values[: n + periods]
             prev = values[-periods:]
             pad = [None] * (-periods)
-        # pandas 3.1.1 公式: a / b - 1 (与 (a - b) / b 浮点末位不同)；
+        # 主流库 3.1.1 公式: a / b - 1 (与 (a - b) / b 浮点末位不同)；
         # b == 0 时 a == 0 → NaN，a != 0 → ±inf (numpy 语义)
         body = []
         for a, b in zip(cur, prev):
@@ -5196,7 +5196,7 @@ class Series:
         skipna: bool = True,
         **kwargs,
     ) -> _PySeries:
-        """累加和 (pandas 3.x 签名，initial 参数已随主流库移除)。
+        """累加和 (主流库 3.x 签名，initial 参数已随主流库移除)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否跳过 None/NaN 值 (默认 True)
@@ -5209,7 +5209,7 @@ class Series:
 
         values = self.values
         if skipna:
-            # 跳过 None：None 位置保持 None，累加在有效值上继续 (pandas 语义)
+            # 跳过 None：None 位置保持 None，累加在有效值上继续 (主流库 语义)
             acc: Any = None
             out = []
             for v in values:
@@ -5289,7 +5289,7 @@ class Series:
             out = []
             for v in values:
                 if v is None:
-                    # pandas 3.1.1: 缺失位置保持缺失（不携带累积值）
+                    # 主流库 3.1.1: 缺失位置保持缺失（不携带累积值）
                     out.append(None)
                 else:
                     acc = v if acc is None else max(acc, v)
@@ -5327,7 +5327,7 @@ class Series:
             out = []
             for v in values:
                 if v is None:
-                    # pandas 3.1.1: 缺失位置保持缺失（不携带累积值）
+                    # 主流库 3.1.1: 缺失位置保持缺失（不携带累积值）
                     out.append(None)
                 else:
                     acc = v if acc is None else min(acc, v)
@@ -5380,7 +5380,7 @@ class Series:
         )
 
     def expanding(self, min_periods: int = 1, method: str = "single") -> "Expanding":
-        """返回 Expanding 窗口对象 (pandas 3.x 签名)。"""
+        """返回 Expanding 窗口对象 (主流库 3.x 签名)。"""
         if min_periods < 0:
             raise ValueError("min_periods must be >= 0")
         return Expanding(self, min_periods)
@@ -5397,7 +5397,7 @@ class Series:
         times=None,
         method: str = "single",
     ) -> "EWM":
-        """返回 EWM 指数加权移动窗口对象 (pandas 3.1.1 对齐)。
+        """返回 EWM 指数加权移动窗口对象 (主流库 3.1.1 对齐)。
 
         :param com: 质心，alpha = 1/(com+1)
         :param span: N 日跨度，alpha = 2/(span+1)
@@ -5431,7 +5431,7 @@ class Series:
         offset=None,
         group_keys: bool = False,
     ) -> "Resampler":
-        """时间序列重采样 (pandas 3.x 对齐)。
+        """时间序列重采样 (主流库 3.x 对齐)。
 
         :param rule: 频率字符串 ('D'日, 'W'周, 'ME'月末, 'YE'年末, 'h'时, 'min'分)
         :param origin: 桶网格锚点 'epoch'/'start'/'start_day'/'end'/'end_day' 或时间
@@ -5462,14 +5462,14 @@ class Series:
         *,
         axis=None, inplace: bool = False, limit=None, limit_area=None
     ) -> _PySeries:
-        """前向填充缺失值 (pandas 3.x 签名)。
+        """前向填充缺失值 (主流库 3.x 签名)。
 
         :param axis: 轴 (占位, Series 仅 0)
         :param inplace: 是否原地修改
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
-        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        # 主流库 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
         if limit is not None and limit <= 0:
             raise ValueError("Limit must be greater than 0")
         result = None
@@ -5484,7 +5484,7 @@ class Series:
             # Python 实现（支持 limit / limit_area）
             values = self.values
             n = len(values)
-            # pandas 3.1.1 limit_area: inside=仅填充 [first_valid, last_valid] 区间内；
+            # 主流库 3.1.1 limit_area: inside=仅填充 [first_valid, last_valid] 区间内；
             # outside=仅填充区间外（ffill 只有尾部区可填，头部无前置有效值）
             first = last = None
             for i, v in enumerate(values):
@@ -5502,7 +5502,7 @@ class Series:
                     fill_count = 0
                     continue
                 in_area = True
-                # pandas 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
+                # 主流库 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
                 if limit_area in ("inside", "expanding") and (
                     first is None or i < first or i > last
                 ):
@@ -5530,14 +5530,14 @@ class Series:
         *,
         axis=None, inplace: bool = False, limit=None, limit_area=None
     ) -> _PySeries:
-        """后向填充缺失值 (pandas 3.x 签名)。
+        """后向填充缺失值 (主流库 3.x 签名)。
 
         :param axis: 轴 (占位, Series 仅 0)
         :param inplace: 是否原地修改
         :param limit: 最大连续填充数量
         :param limit_area: 区域限制 (占位)
         """
-        # pandas 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
+        # 主流库 3.1.1: limit 必须大于 0（fillna 的 limit=0 为有效 no-op，不在此列）
         if limit is not None and limit <= 0:
             raise ValueError("Limit must be greater than 0")
         result = None
@@ -5552,7 +5552,7 @@ class Series:
             # 回退到原 Python 实现
             values = self.values
             n = len(values)
-            # pandas 3.1.1 limit_area: inside=仅填充区间内；outside=仅区间外
+            # 主流库 3.1.1 limit_area: inside=仅填充区间内；outside=仅区间外
             # （bfill 只有头部区可填，尾部无后置有效值）
             first = last = None
             for i, v in enumerate(values):
@@ -5570,7 +5570,7 @@ class Series:
                     fill_count = 0
                     continue
                 in_area = True
-                # pandas 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
+                # 主流库 3.1.1: expanding 与 inside 行为一致（实证：尾部缺口不填充）
                 if limit_area in ("inside", "expanding") and (
                     first is None or i < first or i > last
                 ):
@@ -5596,13 +5596,13 @@ class Series:
     def pad(
         self, axis=None, inplace: bool = False, limit=None, limit_area=None
     ) -> _PySeries:
-        """pad 的别名，等价于 ffill (pandas 3.x 签名)。"""
+        """pad 的别名，等价于 ffill (主流库 3.x 签名)。"""
         return self.ffill(axis=axis, inplace=inplace, limit=limit, limit_area=limit_area)
 
     def backfill(
         self, axis=None, inplace: bool = False, limit=None, limit_area=None
     ) -> _PySeries:
-        """backfill 的别名，等价于 bfill (pandas 3.x 签名)。"""
+        """backfill 的别名，等价于 bfill (主流库 3.x 签名)。"""
         return self.bfill(axis=axis, inplace=inplace, limit=limit, limit_area=limit_area)
 
     def interpolate(
@@ -5616,7 +5616,7 @@ class Series:
         limit_area=None,
         **kwargs,
     ) -> _PySeries:
-        """插值填充缺失值 (pandas 3.x 签名)。
+        """插值填充缺失值 (主流库 3.x 签名)。
 
         :param method: 插值方法 ('linear'/'pad'/'index'/'nearest'/'zero'/'slinear')
         :param axis: 轴（仅支持 0）
@@ -5626,7 +5626,7 @@ class Series:
         :param limit_area: 区域限制 ('inside'/'outside'/None)
         :param kwargs: 兼容旧调用 (downcast 占位, 未实现)
         """
-        # pandas 3.1.1: limit_direction 仅允许 'forward'/'backward'/'both'
+        # 主流库 3.1.1: limit_direction 仅允许 'forward'/'backward'/'both'
         if limit_direction is not None and limit_direction not in (
             "forward",
             "backward",
@@ -5637,7 +5637,7 @@ class Series:
                 "['forward', 'backward', 'both'], got "
                 f"'{limit_direction}'."
             )
-        # 优先调用 Rust 层 interpolate（仅当首末元素非 NaN：pandas linear 不填充端点外 NaN）
+        # 优先调用 Rust 层 interpolate（仅当首末元素非 NaN：主流库 linear 不填充端点外 NaN）
         _vals_pre = self.values
         _first_v = _vals_pre[0] if _vals_pre else None
         _last_v = _vals_pre[-1] if _vals_pre else None
@@ -5665,7 +5665,7 @@ class Series:
         values = self.values
         n = len(values)
 
-        # pandas 3.1.1: interpolate 不支持填充类方法（报错）
+        # 主流库 3.1.1: interpolate 不支持填充类方法（报错）
         if method in ("pad", "ffill", "backfill", "bfill"):
             raise ValueError(f"Can not interpolate with method={method}.")
 
@@ -5691,7 +5691,7 @@ class Series:
                     result[k] = result[hi]
             return Series(result, name=self.name, dtype="float64", index=self._index)
 
-        # 时间插值：按索引时间差线性插值 (pandas 3.1.1)
+        # 时间插值：按索引时间差线性插值 (主流库 3.1.1)
         if method == "time":
             from datetime import datetime as _dt
 
@@ -5712,7 +5712,7 @@ class Series:
                             hi = k
                             break
                     if lo is not None and hi is not None:
-                        # pandas 3.1.1 加权平均公式（浮点舍入与 left + (right-left)*frac 不同）
+                        # 主流库 3.1.1 加权平均公式（浮点舍入与 left + (right-left)*frac 不同）
                         span = tsv[hi] - tsv[lo]
                         res[i] = (
                             values[hi] * (tsv[i] - tsv[lo])
@@ -5720,14 +5720,14 @@ class Series:
                         ) / span
                 return Series(res, name=self.name, index=self._index)
 
-        # limit_area='outside'：pandas 语义仅填充首尾连续 NaN
+        # limit_area='outside'：主流库 语义仅填充首尾连续 NaN
         # (linear 首尾无插值源 → 保持原样)
         if limit_area == "outside":
             return Series(
                 list(values), name=self.name, dtype="float64", index=self._index
             )
 
-        # 线性插值 (pandas 3.1.1 语义: 双边有效 → 线性; 仅左有效（尾部段）→ 填左值;
+        # 线性插值 (主流库 3.1.1 语义: 双边有效 → 线性; 仅左有效（尾部段）→ 填左值;
         # 仅右有效（头部段）→ 不填; limit 限制单个连续 None 段的填充数量)
         result = list(values)
         limit_count = 0
@@ -5751,7 +5751,7 @@ class Series:
                     right_val * (k - li) + left_val * (hi - k)
                 ) / span
             elif left_val is not None:
-                # 尾部连续段: 全部填左值 (pandas 3.1.1 实证)
+                # 尾部连续段: 全部填左值 (主流库 3.1.1 实证)
                 if limit is None or limit_count < limit:
                     result[k] = left_val
                     limit_count += 1
@@ -5780,7 +5780,7 @@ class Series:
         min_count: int = 0,
         **kwargs,
     ) -> Any:
-        """返回所有元素的乘积 (pandas 3.x 签名)。
+        """返回所有元素的乘积 (主流库 3.x 签名)。
 
         :param axis: 轴 (未使用，保持兼容性)
         :param skipna: 是否跳过 None/NaN 值 (默认 True)
@@ -5873,7 +5873,7 @@ class Series:
     # ---------- 四舍五入 ----------
 
     def round(self, decimals: int = 0, *args, **kwargs) -> _PySeries:
-        """四舍五入 (pandas 3.x: 与 np.round 等价)。
+        """四舍五入 (主流库 3.x: 与 np.round 等价)。
 
         :param decimals: 小数位数
         """
@@ -5883,7 +5883,7 @@ class Series:
             r = self._inner.round(decimals)
             if r is not None:
                 return Series._from_inner(r, self._index, "float64")
-        # pandas 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even
+        # 主流库 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even
         # (14511 样本 × 7 decimals 验证 0 失配，含 inf/-inf/nan 与负 decimals)
         from decimal import Decimal, ROUND_HALF_EVEN
 
@@ -5919,7 +5919,7 @@ class Series:
                 )
                 for v in self.values
             ]
-        # 数值 round 结果恒为 float（pandas int 列保持 int64，norm 归一后值等价）
+        # 数值 round 结果恒为 float（主流库 int 列保持 int64，norm 归一后值等价）
         return Series(out, name=self.name, dtype="float64", index=self._index)
 
     # ---------- 索引操作扩展 ----------
@@ -6077,14 +6077,14 @@ class Series:
         return self
 
     def take(self, indices, axis=0, **kwargs) -> _PySeries:
-        """按位置索引取值 (pandas 3.x 签名)。
+        """按位置索引取值 (主流库 3.x 签名)。
 
         :param indices: 位置索引列表
         :param axis: 轴 (占位, Series 仅 0)
         """
         vals = self.values
         result = [vals[i] if 0 <= i < len(vals) else None for i in indices]
-        # pandas 3.1.1: 结果索引保留原索引标签（非位置）
+        # 主流库 3.1.1: 结果索引保留原索引标签（非位置）
         idx = self._index if self._index is not None else list(range(len(vals)))
         new_index = [idx[i] for i in indices]
         return Series(result, name=self.name, index=new_index, dtype=self._dtype_str)
@@ -6134,7 +6134,7 @@ class Series:
         :param weights: 权重
         :param random_state: 随机种子
         """
-        # Python 实现（保留原索引标签；Rust 路径无法还原原始索引，与 pandas 不符）
+        # Python 实现（保留原索引标签；Rust 路径无法还原原始索引，与 主流库 不符）
         import random as _random
 
         values = self.values
@@ -6145,7 +6145,7 @@ class Series:
         elif n is None:
             n = 1
 
-        # pandas 3.1.1: 采样用 numpy RandomState（对齐 pd random_state 流）
+        # 主流库 3.1.1: 采样用 numpy RandomState（对齐 pd random_state 流）
         if random_state is not None or weights is not None:
             try:
                 import numpy as _np
@@ -6196,7 +6196,7 @@ class Series:
         order=None,
         stable=None,
     ) -> _PySeries:
-        """返回排序后的索引位置 (pandas 3.x，恒升序)。
+        """返回排序后的索引位置 (主流库 3.x，恒升序)。
 
         :param axis: 轴 (占位, Series 仅 0)
         :param kind: 排序算法
@@ -6257,7 +6257,7 @@ class Series:
         header_line = (
             sep.join(["", col_name] if index else [col_name]) if header else None
         )
-        # pandas 3.1.1: float_format 仅作用于 float 单元格（% 格式化）
+        # 主流库 3.1.1: float_format 仅作用于 float 单元格（% 格式化）
         def _fmt(v):
             if v is None:
                 return na_rep
@@ -6287,7 +6287,7 @@ class Series:
 
         if path is None:
             return text
-        # pandas 3.1.1: 支持 file-like 对象（StringIO 等）
+        # 主流库 3.1.1: 支持 file-like 对象（StringIO 等）
         if hasattr(path, "write"):
             path.write(text)
             return None
@@ -6359,7 +6359,7 @@ class Series:
     ):
         """将 Series 转换为 JSON 字符串。"""
         if orient is None:
-            # pandas 3.1.1: Series 默认 {索引: 值} 紧凑对象 (index orient)
+            # 主流库 3.1.1: Series 默认 {索引: 值} 紧凑对象 (index orient)
             orient = "index"
         if index is None:
             index = True
@@ -6373,7 +6373,7 @@ class Series:
         idx = self._index if self._index is not None else list(range(len(vals)))
 
         if orient == "records":
-            # pandas 3.1.1: Series records = values 数组（非 {索引: 值} 对象）
+            # 主流库 3.1.1: Series records = values 数组（非 {索引: 值} 对象）
             data = vals
         elif orient == "index":
             data = {str(i): v for i, v in zip(idx, vals)}
@@ -6387,7 +6387,7 @@ class Series:
         if lines:
             if orient != "records":
                 raise ValueError("'lines' is only valid with orient='records'")
-            # pandas 3.1.1: lines 模式每行（含最后一行）带行尾换行
+            # 主流库 3.1.1: lines 模式每行（含最后一行）带行尾换行
             text = "\n".join(
                 json.dumps(row, ensure_ascii=force_ascii, separators=(",", ":"))
                 for row in data
@@ -6534,7 +6534,7 @@ class Series:
     ) -> str:
         """将 Series 格式化为字符串。
 
-        pandas 3.1.1: header 默认 None（不输出 name 头），header=True 时输出。
+        主流库 3.1.1: header 默认 None（不输出 name 头），header=True 时输出。
         """
         vals = self.values
         idx = self._index if self._index is not None else list(range(len(vals)))
@@ -6558,7 +6558,7 @@ class Series:
             return str(v)
 
         def _fidx(i):
-            # pandas 3.1.1: 午夜 datetime 省略时间部分
+            # 主流库 3.1.1: 午夜 datetime 省略时间部分
             if (
                 isinstance(i, datetime)
                 and i.hour == 0
@@ -6574,7 +6574,7 @@ class Series:
             for i, v in zip(show_idx, show_vals)
         ]
         idx_width = max((len(s) for s in idx_strs), default=1)
-        # pandas 3.1.1: 索引左对齐 + 4 空格分隔 + 值右对齐最大值宽
+        # 主流库 3.1.1: 索引左对齐 + 4 空格分隔 + 值右对齐最大值宽
         val_strs = [
             "..." if v == "..." else (na_rep if v is None else fmt(v))
             for v in show_vals
@@ -6637,7 +6637,7 @@ class Series:
         :param float_format: 浮点格式化函数 (如 ``lambda x: f"{x:.2f}"``)
         :return: buf=None 时返回字符串, 否则返回 None
         """
-        # pandas 3.x 已移除的参数，保留内部兼容本地变量
+        # 主流库 3.x 已移除的参数，保留内部兼容本地变量
         index_label = None
 
         def _cell(v):
@@ -6728,7 +6728,7 @@ class Series:
         convert_floating=no_default_true,
         dtype_backend: str = "numpy_nullable",
     ) -> _PySeries:
-        """转换为最佳可能的 dtype (pandas 3.x 签名)。
+        """转换为最佳可能的 dtype (主流库 3.x 签名)。
 
         :param dtype_backend: dtype 后端 (占位)
         """
@@ -6754,7 +6754,7 @@ class Series:
         return Series(list(vals), name=self.name, dtype=dtype, index=self._index)
 
     def asfreq(self, freq, method=None, how=None, normalize: bool = False, fill_value=None):
-        """将时间序列转换为指定频率 (pandas 3.1.1 对齐)。
+        """将时间序列转换为指定频率 (主流库 3.1.1 对齐)。
 
         目标网格 = 首个索引点 + 目标步长；新增网格点取 fill_value 或 NaN，
         method 可指定 ffill/bfill 填充。
@@ -6771,7 +6771,7 @@ class Series:
         )
         if not idx or not all(isinstance(v, datetime) for v in idx):
             raise ValueError("Only valid with DatetimeIndex")
-        # pandas 3.1.1: 数字可省略（'D' = 1 天）
+        # 主流库 3.1.1: 数字可省略（'D' = 1 天）
         m = re.match(r"^(\d*)\s*([A-Za-zµ]+)$", str(freq).strip())
         if not m:
             raise ValueError(f"Invalid frequency: {freq}")
@@ -6884,7 +6884,7 @@ class Series:
 
     @property
     def flags(self):
-        """Flags 对象 (pandas 3.x 对齐，属性/下标读写均作用于父对象)。"""
+        """Flags 对象 (主流库 3.x 对齐，属性/下标读写均作用于父对象)。"""
         from .dtypes import Flags
 
         return Flags(self)
@@ -6895,17 +6895,17 @@ class Series:
         raise NotImplementedError("Series.sparse only available for SparseDtype")
 
     # ------------------------------------------------------------------
-    # pandas 3.x 对齐：axes / attrs / hasnans
+    # 主流库 3.x 对齐：axes / attrs / hasnans
     # ------------------------------------------------------------------
 
     @property
     def axes(self) -> list:
-        """轴列表 (pandas 对齐): [index]。"""
+        """轴列表 (主流库 对齐): [index]。"""
         return [self.index]
 
     @property
     def attrs(self) -> dict:
-        """全局属性字典 (pandas 对齐)。"""
+        """全局属性字典 (主流库 对齐)。"""
         if not hasattr(self, "_attrs"):
             self._attrs = {}
         return self._attrs
@@ -6918,7 +6918,7 @@ class Series:
 
     @property
     def hasnans(self) -> bool:
-        """是否包含缺失值 (pandas 对齐)。"""
+        """是否包含缺失值 (主流库 对齐)。"""
         return bool(self.isna().any())
 
     def _format_repr(self) -> str:
@@ -7348,7 +7348,7 @@ class Series:
 
         return "unknown"
 
-    # ---------- 相关性 / 协方差 (pandas 对齐) ----------
+    # ---------- 相关性 / 协方差 (主流库 对齐) ----------
 
     def corr(
         self,
@@ -7356,7 +7356,7 @@ class Series:
         method: str = "pearson",
         min_periods: Optional[int] = None,
     ) -> float:
-        """计算与 other 的相关系数 (pandas 对齐)。
+        """计算与 other 的相关系数 (主流库 对齐)。
 
         :param other: Series 或 list
         :param method: 'pearson' | 'spearman' | 'kendall'
@@ -7417,7 +7417,7 @@ class Series:
         min_periods: Optional[int] = None,
         ddof: int = 1,
     ) -> float:
-        """计算与 other 的协方差 (pandas 对齐)。
+        """计算与 other 的协方差 (主流库 对齐)。
 
         :param other: Series 或 list
         :param ddof: 自由度修正 (默认 1)
@@ -7427,7 +7427,7 @@ class Series:
         other_vals = list(other.values) if isinstance(other, Series) else list(other)
         if len(self) != len(other_vals):
             raise ValueError("lengths must match")
-        # pandas 3.1.1: 字符串（非数值）列 → ValueError（与 D.cov 同款守卫）
+        # 主流库 3.1.1: 字符串（非数值）列 → ValueError（与 D.cov 同款守卫）
         for v in list(self.values) + other_vals:
             if v is not None and not isinstance(v, (int, float)):
                 raise ValueError(
@@ -7444,7 +7444,7 @@ class Series:
         ):
             try:
                 r = self._inner.cov(other._inner, ddof)
-                # pandas 3.1.1: n-ddof<=0 时 Rust 返回 nan，fallback 到 Python
+                # 主流库 3.1.1: n-ddof<=0 时 Rust 返回 nan，fallback 到 Python
                 # （Python 区分 num=0→nan、num≠0→inf）
                 if r is not None and not (isinstance(r, float) and math.isnan(r)):
                     return float(r)
@@ -7463,7 +7463,7 @@ class Series:
         mx = sum(xs) / n
         my = sum(ys) / n
         num = sum((a - mx) * (b - my) for a, b in zip(xs, ys))
-        # pandas 3.1.1: n-ddof<=0 时 num=0→NaN、num≠0→inf
+        # 主流库 3.1.1: n-ddof<=0 时 num=0→NaN、num≠0→inf
         if n - ddof <= 0:
             return float("nan") if num == 0 else float("inf")
         return num / (n - ddof)
@@ -7509,7 +7509,7 @@ class Series:
     # ---------- 形状 / 转换 ----------
 
     def as_frame(self, name: Optional[str] = None, index=None) -> "_PyDataFrame":
-        """转为单列 DataFrame (pandas 对齐)。
+        """转为单列 DataFrame (主流库 对齐)。
 
         :param name: 列名 (默认使用 Series.name)
         :param index: 可选新索引
@@ -7531,7 +7531,7 @@ class Series:
         return list(self.values)
 
     def factorize(self, sort: bool = False, use_na_sentinel: bool = True):
-        """因子化，返回 (codes, uniques) 元组 (pandas 对齐)。
+        """因子化，返回 (codes, uniques) 元组 (主流库 对齐)。
 
         :param sort: 是否对 uniques 排序
         :param use_na_sentinel: NA 是否映射为 -1 (False 时映射为新类别)
@@ -7604,7 +7604,7 @@ class Series:
     # ---------- asof ----------
 
     def asof(self, where, subset=None):
-        """返回 <= where 的最后一个观测值 (要求索引单调, pandas 3.1.1)。
+        """返回 <= where 的最后一个观测值 (要求索引单调, 主流库 3.1.1)。
 
         :param where: 索引标签或标签列表
         :param subset: 列名列表 (DataFrame 语义占位, Series 未实现)
@@ -7679,7 +7679,7 @@ class Series:
         raise ValueError(f"unsupported period: {periods!r}")
 
     def at_time(self, time, asof: bool = False, axis=None) -> "Series":
-        """按索引的时刻筛选 (pandas 对齐)。
+        """按索引的时刻筛选 (主流库 对齐)。
 
         :param time: 'HH:MM[:SS]' 字符串 (按小时:分钟匹配) 或 (start, end) 区间
         """
@@ -7704,7 +7704,7 @@ class Series:
     def between_time(
         self, start_time, end_time, inclusive: str = "both", axis=None
     ) -> "Series":
-        """筛选索引时刻落在 [start_time, end_time] 内的行 (pandas 对齐)。
+        """筛选索引时刻落在 [start_time, end_time] 内的行 (主流库 对齐)。
 
         :param start_time: 起始时刻 'HH:MM[:SS]'
         :param end_time: 结束时刻 'HH:MM[:SS]'
@@ -7732,11 +7732,11 @@ class Series:
         )
 
     def slice_shift(self, periods: int = 1, axis: int = 0) -> "Series":
-        """相对切片起点平移 periods 个位置 (pandas 对齐，等价 shift)。"""
+        """相对切片起点平移 periods 个位置 (主流库 对齐，等价 shift)。"""
         return self.shift(periods)
 
     def xs(self, key, axis: int = 0, level=None, drop_level: bool = True) -> "Series":
-        """按索引标签选取横截面 (pandas 3.1.1: MultiIndex 与非 MultiIndex 均支持)。
+        """按索引标签选取横截面 (主流库 3.1.1: MultiIndex 与非 MultiIndex 均支持)。
 
         - MultiIndex + level 指定: 按该层匹配，drop_level 时余层作结果索引
         - 标量键单匹配 → 标量；多匹配/list 键 → Series
@@ -7772,7 +7772,7 @@ class Series:
                     if m
                 ]
             )
-            # 余层为单层时展平（pandas 对齐）
+            # 余层为单层时展平（主流库 对齐）
             if drop_level:
                 new_idx = [
                     x[0] if isinstance(x, tuple) and len(x) == 1 else x for x in new_idx
@@ -7788,7 +7788,7 @@ class Series:
         else:
             mask = [i == key for i in idx]
         if not isinstance(key, (list, set)) and sum(mask) == 1:
-            # 单匹配 → 标量（pandas 3.1.1: MultiIndex 与非 MultiIndex 均如此）
+            # 单匹配 → 标量（主流库 3.1.1: MultiIndex 与非 MultiIndex 均如此）
             return vals[[i for i, m in enumerate(mask) if m][0]]
         return type(self)(
             [v for v, m in zip(vals, mask) if m],
@@ -7797,7 +7797,7 @@ class Series:
         )
 
     def update(self, other) -> None:
-        """原地更新：用 other 的非缺失值覆盖本 Series 的对应位置 (按索引对齐, pandas 3.1.1)。"""
+        """原地更新：用 other 的非缺失值覆盖本 Series 的对应位置 (按索引对齐, 主流库 3.1.1)。"""
         idx = list(self._index) if self._index is not None else list(range(len(self)))
         if isinstance(other, type(self)):
             other_idx = (
@@ -7808,7 +7808,7 @@ class Series:
             other_map = other
         else:
             other_map = None
-        # pandas 3.1.1: other 的非缺失值覆盖对应位置（非仅填缺失）
+        # 主流库 3.1.1: other 的非缺失值覆盖对应位置（非仅填缺失）
         new_vals = []
         for i, v in zip(idx, self.values):
             if other_map is not None:
@@ -7834,7 +7834,7 @@ class Series:
     # ---------- Period / Timestamp 转换 ----------
 
     def to_period(self, freq=None, copy=no_default_true) -> _PySeries:
-        """将 datetime 索引转为 Period (pandas 3.1.1: 作用于 index，values 不变)。
+        """将 datetime 索引转为 Period (主流库 3.1.1: 作用于 index，values 不变)。
 
         :param freq: 频率字符串
         :return: Series (index 为 Period)
@@ -7853,7 +7853,7 @@ class Series:
         return Series(list(self.values), name=self.name, index=new_idx)
 
     def to_timestamp(self, freq=None, how: str = "start", copy=no_default_true) -> _PySeries:
-        """将 Period 索引转回 datetime (pandas 3.1.1: 作用于 index，values 不变)。
+        """将 Period 索引转回 datetime (主流库 3.1.1: 作用于 index，values 不变)。
 
         :param freq: 频率字符串 (签名兼容)
         :param how: 'start'/'end'/'middle' (签名兼容)
@@ -7863,7 +7863,7 @@ class Series:
         from datetime import datetime as _dt
 
         idx = list(self._index) if self._index is not None else list(range(len(self)))
-        # pandas 3.1.1: PeriodIndex 源（index 存为起点 datetime）→ 用原 freq
+        # 主流库 3.1.1: PeriodIndex 源（index 存为起点 datetime）→ 用原 freq
         # 按 how 计算 start/end/middle（_cached_index_ref 保留 PeriodIndex 引用）
         _iref = getattr(self, "_cached_index_ref", None)
         if (
@@ -7889,7 +7889,7 @@ class Series:
         return Series(list(self.values), name=self.name, index=new_idx)
 
 
-# pandas 3.1.1: 自动生成 TypeError 消息前缀用基类名 NDFrame（不改签名）
+# 主流库 3.1.1: 自动生成 TypeError 消息前缀用基类名 NDFrame（不改签名）
 Series.fillna.__qualname__ = "NDFrame.fillna"
 Series.to_csv.__qualname__ = "NDFrame.to_csv"
 Series.resample.__qualname__ = "NDFrame.resample"

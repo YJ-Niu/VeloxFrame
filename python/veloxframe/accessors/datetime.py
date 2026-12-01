@@ -101,11 +101,11 @@ class DatetimeAccessor:
         return self._apply_dt(lambda x: x.time())
 
     def day_name(self) -> Series:
-        """返回星期名称 (pandas 3.1.1 为方法)。"""
+        """返回星期名称 (主流库 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%A"))
 
     def month_name(self) -> Series:
-        """返回月份名称 (pandas 3.1.1 为方法)。"""
+        """返回月份名称 (主流库 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%B"))
 
     def strftime(self, fmt: str) -> Series:
@@ -157,7 +157,7 @@ class DatetimeAccessor:
         from datetime import timedelta
 
         if freq == "W":
-            # pandas W 以周日为边界
+            # 主流库 W 以周日为边界
             days_since_sunday = (x.weekday() + 1) % 7
             return (x - timedelta(days=days_since_sunday)).replace(
                 hour=0, minute=0, second=0, microsecond=0
@@ -213,7 +213,7 @@ class DatetimeAccessor:
         return self._apply_dt(lambda x: self._ceil_one(x, freq))
 
     def round(self, freq: Optional[str] = None) -> Series:
-        """四舍五入到 freq 边界 (freq 缺省用序列单位；平局银行家舍入，对齐 pandas)。"""
+        """四舍五入到 freq 边界 (freq 缺省用序列单位；平局银行家舍入，对齐 主流库)。"""
         if freq is None:
             freq = self._infer_unit(self._get_dt_values())
 
@@ -305,7 +305,7 @@ class DatetimeAccessor:
 
     @property
     def daysinmonth(self) -> Series:
-        """所在月份的天数 (pandas 别名)。"""
+        """所在月份的天数 (主流库 别名)。"""
         return self.days_in_month
 
     @property
@@ -349,7 +349,7 @@ class DatetimeAccessor:
 
     @property
     def freq(self):
-        """Series 索引的频率 (未知时 None, 对齐 pandas)。"""
+        """Series 索引的频率 (未知时 None, 对齐 主流库)。"""
         return getattr(self._s._index, "_freq", None)
 
     @property
@@ -432,7 +432,7 @@ class DatetimeAccessor:
         return x
 
     def to_period(self, freq: str = "D") -> Series:
-        """转换为 Period 对象 Series (截断到周期起点, 对齐 pandas)。"""
+        """转换为 Period 对象 Series (截断到周期起点, 对齐 主流库)。"""
         from .._scalars import Period
 
         return self._apply_dt(
@@ -440,7 +440,7 @@ class DatetimeAccessor:
         )
 
     def as_unit(self, unit: str) -> Series:
-        """转换到指定精度的 datetime Series (pandas 3.x 语义, 截断到单位)。"""
+        """转换到指定精度的 datetime Series (主流库 3.x 语义, 截断到单位)。"""
         unit_map = {"s": "s", "ms": "ms", "us": "us", "ns": "ns"}
         if unit not in unit_map:
             raise ValueError("Supported units are 's', 'ms', 'us', 'ns'")
@@ -448,11 +448,11 @@ class DatetimeAccessor:
 
     @property
     def timetz(self) -> Series:
-        """返回时间部分 (pandas 3.x: 带时区值附 tzinfo; 我方 naive 语义等价 time)。"""
+        """返回时间部分 (主流库 3.x: 带时区值附 tzinfo; 我方 naive 语义等价 time)。"""
         return self.time
 
     def to_pydatetime(self) -> list:
-        """转换为 Python datetime 对象列表 (对齐 pandas 返回对象数组)。"""
+        """转换为 Python datetime 对象列表 (对齐 主流库 返回对象数组)。"""
         return self._get_dt_values()
 
     def astype(self, dtype):

@@ -49,9 +49,9 @@ class Rolling:
         self._center = center
         self._win_type = win_type
         self._closed = closed or "right"
-        # pandas 3.1.1: step 稀疏化输出（位置 0, step, 2*step, ...）
+        # 主流库 3.1.1: step 稀疏化输出（位置 0, step, 2*step, ...）
         self._step = step
-        # 偏移量时间窗口 (字符串 window + datetime 索引, pandas 3.1.1)
+        # 偏移量时间窗口 (字符串 window + datetime 索引, 主流库 3.1.1)
         self._is_offset = isinstance(window, str)
         self._offset = 0.0
         self._ts: list = []
@@ -66,7 +66,7 @@ class Rolling:
 
     @staticmethod
     def _parse_offset(window: str) -> float:
-        """解析偏移量字符串为秒数 (对齐 pandas 3.1.1 window 串规则, '12H' 等非法)。"""
+        """解析偏移量字符串为秒数 (对齐 主流库 3.1.1 window 串规则, '12H' 等非法)。"""
         import re
 
         m = re.match(
@@ -106,7 +106,7 @@ class Rolling:
         return t.toordinal() * 86400.0
 
     def _bounds(self, i: int, n: int):
-        """整数窗口第 i 位的 (start, end) 边界 (对齐 pandas 3.1.1)。
+        """整数窗口第 i 位的 (start, end) 边界 (对齐 主流库 3.1.1)。
 
         right: [i-w+1, i]; left: [i-w, i-1]; both: [i-w, i]; neither: [i-w+1, i-1]
         center 时边界右移 (w-1)//2 位。
@@ -349,7 +349,7 @@ class Rolling:
         return self._apply(f)
 
     def count(self) -> _PySeries:
-        # pandas 3.1.1: min_periods 按窗口跨度 (可用位置数) 校验, 输出非空计数
+        # 主流库 3.1.1: min_periods 按窗口跨度 (可用位置数) 校验, 输出非空计数
         values = self._s.values
         n = len(values)
         out = []
@@ -423,12 +423,12 @@ class Rolling:
         engine_kwargs=None,
         *args,
     ) -> _PySeries:
-        """应用自定义窗口函数 (pandas 3.1.1: raw=False 时 func 接收窗口 Series 切片)。"""
+        """应用自定义窗口函数 (主流库 3.1.1: raw=False 时 func 接收窗口 Series 切片)。"""
         from ..series import Series
 
         def wrapper(win, w=None):
             if raw:
-                # pandas 3.1.1: raw=True → 数组（支持 .max()/.min()）
+                # 主流库 3.1.1: raw=True → 数组（支持 .max()/.min()）
                 arr = rnp.array(win)
                 return func(arr, *args) if args else func(arr)
             s = Series(list(win))
@@ -511,10 +511,10 @@ class Rolling:
         """对每个窗口应用函数 (与 apply 等价)。"""
         return self.apply(func, *args, **kwargs)
 
-    aggregate = agg  # pandas 别名
+    aggregate = agg  # 主流库 别名
 
     def ohlc(self) -> "DataFrame":
-        """滚动 OHLC (pandas 2.1): 每个窗口 open/high/low/close 四列 DataFrame。"""
+        """滚动 OHLC (主流库 2.1): 每个窗口 open/high/low/close 四列 DataFrame。"""
         from ..dataframe import DataFrame
 
         rows = None

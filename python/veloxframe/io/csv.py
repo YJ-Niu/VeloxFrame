@@ -770,7 +770,7 @@ def read_csv(
                 data[c] = _infer_column_type(data[c])
 
     def _finish(d):
-        # pandas 3.1.1: header=None 时默认列名为 int (0..n-1)
+        # 主流库 3.1.1: header=None 时默认列名为 int (0..n-1)
         if header is None:
             d._col_labels_raw = list(range(len(cols)))
         if _dtype_overrides:

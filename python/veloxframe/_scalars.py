@@ -165,7 +165,7 @@ class Period:
         return self._freq
 
     def to_timestamp(self, how: str = "start"):
-        """转为 datetime（pandas 3.1.1: period 起点/终点/中点，非原值）。"""
+        """转为 datetime（主流库 3.1.1: period 起点/终点/中点，非原值）。"""
         from datetime import timedelta as _td
 
         d = self._value

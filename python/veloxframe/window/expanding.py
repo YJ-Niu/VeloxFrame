@@ -123,7 +123,7 @@ class Expanding:
         """对每个前缀窗口应用函数 (与 apply 等价)。"""
         return self.apply(func, *args, **kwargs)
 
-    aggregate = agg  # pandas 别名
+    aggregate = agg  # 主流库 别名
 
     def median(self) -> _PySeries:
         # 优先调用 Rust 层 (median = quantile 0.5)
@@ -274,7 +274,7 @@ class Expanding:
         return Series(out, name=self._s.name, index=self._s._index)
 
     def ohlc(self) -> "DataFrame":
-        """扩展窗口 OHLC (pandas 2.1): 每个前缀窗口 open/high/low/close 四列 DataFrame。"""
+        """扩展窗口 OHLC (主流库 2.1): 每个前缀窗口 open/high/low/close 四列 DataFrame。"""
         from ..dataframe import DataFrame
 
         rows = None

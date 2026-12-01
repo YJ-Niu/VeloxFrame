@@ -152,7 +152,7 @@ _defaults: Dict[str, Any] = dict(_options)
 
 
 def set_option(pat: str, value: Any) -> None:
-    """设置全局选项 (允许创建新选项, 与 pandas 一致)。
+    """设置全局选项 (允许创建新选项, 与 主流库 一致)。
 
     :param pat: 选项名 (如 'display.max_rows')
     :param value: 选项值
@@ -223,7 +223,7 @@ _OPTION_DESCRIPTIONS: Dict[str, str] = {
 
 
 def describe_option(pat: str = "", _print_desc: bool = True):
-    """打印或返回匹配 pat 的选项描述 (pandas 对齐)。
+    """打印或返回匹配 pat 的选项描述 (主流库 对齐)。
 
     :param pat: 匹配的选项名子串（空串匹配全部）
     :param _print_desc: True 打印到 stdout 并返回 None；False 直接返回文本
@@ -245,7 +245,7 @@ def describe_option(pat: str = "", _print_desc: bool = True):
 
 
 def set_eng_float_format(accuracy: int = 3, use_eng_prefix: bool = False) -> None:
-    """设置浮点显示为科学计数法 (pandas 对齐)。
+    """设置浮点显示为科学计数法 (主流库 对齐)。
 
     :param accuracy: 有效数字位数
     :param use_eng_prefix: 是否使用工程前缀（k/M/G），当前简化为 E 计数法
@@ -254,7 +254,7 @@ def set_eng_float_format(accuracy: int = 3, use_eng_prefix: bool = False) -> Non
 
 
 class _IndexSlice:
-    """MultiIndex 切片便捷对象 (pandas 对齐)。
+    """MultiIndex 切片便捷对象 (主流库 对齐)。
 
     Examples::
 
@@ -271,7 +271,7 @@ IndexSlice = _IndexSlice()
 
 
 class NamedFunc:
-    """命名聚合辅助 (pandas 对齐)：
+    """命名聚合辅助 (主流库 对齐)：
     ``groupby.agg(alias=NamedFunc('col', 'sum'))``。
     """
 
@@ -528,7 +528,7 @@ def concat(
                 for col in all_columns
             }
             out = DataFrame(all_data)
-            # pandas 3.1.1: 保留各表原索引（ignore_index 时重置）
+            # 主流库 3.1.1: 保留各表原索引（ignore_index 时重置）
             if ignore_index:
                 return out
             all_index = list(
@@ -559,7 +559,7 @@ def concat(
                 )
             else:
                 union_idx = sorted(set.union(*index_sets) if index_sets else set())
-            # 列名并集（pandas 3.1.1: axis=1 重复列名原样保留；
+            # 列名并集（主流库 3.1.1: axis=1 重复列名原样保留；
             # 架构约束：构造器 dict 键唯一，重复列名取末次出现，记录不修）
             col_sources = [
                 (di, c) for di, df in enumerate(objs) for c in df._columns
@@ -852,7 +852,7 @@ def json_normalize(
     sep: str = ".",
     max_level=None,
 ):
-    """将嵌套 JSON 对象展平为 DataFrame (pandas 对齐)。
+    """将嵌套 JSON 对象展平为 DataFrame (主流库 对齐)。
 
     :param data: dict / list[dict] / Series
     :param record_path: 提取记录的嵌套路径（str 按 sep 拆分，或索引列表）
@@ -934,7 +934,7 @@ def json_normalize(
 
 
 def from_dummies(data, sep=None, default_category=None):
-    """get_dummies 的逆操作：独热编码列还原为分类列 (pandas 对齐)。
+    """get_dummies 的逆操作：独热编码列还原为分类列 (主流库 对齐)。
 
     :param data: 独热编码后的 DataFrame（所有列均为 0/1）
     :param sep: 列名分组分隔符（必须为单字符）；None 时全部列归为一组
@@ -1117,7 +1117,7 @@ def read_csv(
 
 
 def read_table(filepath_or_buffer, sep=None, delimiter=None, **kwargs):
-    """读取分隔符文本文件 (pandas 对齐，默认制表符分隔)。
+    """读取分隔符文本文件 (主流库 对齐，默认制表符分隔)。
 
     :param filepath_or_buffer: 文件路径或缓冲区
     :param sep: 分隔符，默认 '\\t'
@@ -1498,7 +1498,7 @@ def merge_wide_to_long(
             raise ValueError(f"no columns matching stubs {stubs!r}")
         suffix = sorted(sfx)
 
-    # iaxis 列取原行值并按后缀重复 (pandas 语义)；非列时回退为行号
+    # iaxis 列取原行值并按后缀重复 (主流库 语义)；非列时回退为行号
     iaxis_data = data.get(str(iaxis))
     if iaxis_data is None:
         iaxis_data = list(range(n))
@@ -1521,13 +1521,13 @@ def merge_wide_to_long(
 
 
 def named_agg(*args, **kwargs) -> dict:
-    """pandas named_agg: 将关键字参数转换为 NamedAgg 对象字典。
+    """主流库 named_agg: 将关键字参数转换为 NamedAgg 对象字典。
 
     用法::
 
         df.agg(veloxframe.named_agg(total=("amount", "sum"), peak=("amount", "max")))
 
-    :param args: 兼容占位 (pandas 同样忽略位置参数)
+    :param args: 兼容占位 (主流库 同样忽略位置参数)
     :param kwargs: 名称 → (column, aggfunc) 元组或 NamedAgg
     """
     out = {}

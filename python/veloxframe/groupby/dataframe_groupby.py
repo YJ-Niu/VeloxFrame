@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from ..series import Series
 
 
-# pandas 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# 主流库 3.1.1: transform(name) 白名单（transform_kernel_allowlist
 # = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
 # str name 不在白名单 → ValueError
 _TRANSFORM_KERNEL_ALLOWLIST = frozenset(
@@ -103,7 +103,7 @@ if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)
 
 
 def _key_label(key):
-    """单元素 tuple 分组键 -> 标量 label (对齐 pandas 3.x 单键输出)。"""
+    """单元素 tuple 分组键 -> 标量 label (对齐 主流库 3.x 单键输出)。"""
     if isinstance(key, tuple) and len(key) == 1:
         return key[0]
     return key
@@ -125,7 +125,7 @@ class DataFrameGroupBy:
             self._by = [by]
         else:
             by_list = list(by) if by is not None else []
-            # pandas 3.1.1: list by 元素不全是列名（或可调用）时整体作为
+            # 主流库 3.1.1: list by 元素不全是列名（或可调用）时整体作为
             # 单个键数组（array-like by，单分组维度，与单列名模式同形态）
             if by_list and not all(
                 (isinstance(c, str) and c in df._columns) or callable(c)
@@ -204,16 +204,16 @@ class DataFrameGroupBy:
 
     @property
     def ngroups(self) -> int:
-        """组数 (pandas 3.x)。"""
+        """组数 (主流库 3.x)。"""
         return len(self._groups)
 
     @property
     def ndim(self) -> int:
-        """pandas 3.x: DataFrameGroupBy 恒为 2。"""
+        """主流库 3.x: DataFrameGroupBy 恒为 2。"""
         return 2
 
     def __getattr__(self, name):
-        """列属性访问 → SeriesGroupBy (pandas 3.x)。"""
+        """列属性访问 → SeriesGroupBy (主流库 3.x)。"""
         if name.startswith("_"):
             raise AttributeError(name)
         df = self.__dict__.get("_df")
@@ -264,7 +264,7 @@ class DataFrameGroupBy:
                             }
                             for c in agg_cols:
                                 col_vals = rust_df.get_column(c).values
-                                # Rust 返回 f64：还原 int dtype（对齐 pandas）：
+                                # Rust 返回 f64：还原 int dtype（对齐 主流库）：
                                 # count 恒为 int；sum/min/max 源列全 int 时为 int
                                 src_vals = self._df._inner.get_column(c).values
                                 src_int = all(
@@ -293,7 +293,7 @@ class DataFrameGroupBy:
                                     _unstringify_key(k[0]) for k in group_keys
                                 ]
                                 return out
-                            # pandas 3.1.1: as_index=False → 组键为常规列（前置）+ 索引重置
+                            # 主流库 3.1.1: as_index=False → 组键为常规列（前置）+ 索引重置
                             data = {
                                 self._by[0]: [
                                     _unstringify_key(k[0]) if isinstance(k, tuple) else _unstringify_key(k) for k in group_keys
@@ -392,7 +392,7 @@ class DataFrameGroupBy:
         return out
 
     def boxplot(self, column=None, by=None, ax=None, subplots: bool = True, **kwargs):
-        """每组箱线图 (pandas 语义: subplots=True 时返回 {组键: axes})。"""
+        """每组箱线图 (主流库 语义: subplots=True 时返回 {组键: axes})。"""
         cols = [c for c in self._df._columns if c not in self._by]
         if subplots:
             result = {}
@@ -408,9 +408,9 @@ class DataFrameGroupBy:
         return sub.boxplot(column=column, ax=ax, **kwargs)
 
     def ohlc(self) -> "DataFrame":
-        """每组 OHLC (pandas 2.1 语义): 每个非分组列计算 open/high/low/close。
+        """每组 OHLC (主流库 2.1 语义): 每个非分组列计算 open/high/low/close。
 
-        列名扁平化为 ``{列名}_{open|high|low|close}`` (pandas MultiIndex 列形式的简化)。
+        列名扁平化为 ``{列名}_{open|high|low|close}`` (主流库 MultiIndex 列形式的简化)。
         """
         cols = [c for c in self._df._columns if c not in self._by]
         group_keys = list(self._groups.keys())
@@ -436,7 +436,7 @@ class DataFrameGroupBy:
                     else:
                         data[f"{c}_{level}"].append(vals[-1])
         out = DataFrame(data)
-        # pandas 3.1.1: columns = MI (原列, open/high/low/close)，列外层
+        # 主流库 3.1.1: columns = MI (原列, open/high/low/close)，列外层
         out._mi_columns = [
             (c, level) for c in cols for level in ("open", "high", "low", "close")
         ]
@@ -471,7 +471,7 @@ class DataFrameGroupBy:
     def agg(self, func=None, *args, **kwargs) -> "DataFrame":
         """通用聚合: 支持 str / callable / dict[列名->str] / list[func] / named agg。
 
-        pandas 3.1.1: callable 接收分组 Series；named agg 形如
+        主流库 3.1.1: callable 接收分组 Series；named agg 形如
         ``agg(new_name=(src_col, func), ...)``。
         """
         if func is None and kwargs:
@@ -505,14 +505,14 @@ class DataFrameGroupBy:
             return df
         if isinstance(func, str):
             if kwargs:
-                # pandas 3.1.1: kwargs 转发到对应聚合方法
+                # 主流库 3.1.1: kwargs 转发到对应聚合方法
                 # (3.x 已移除 as_index 参数 → 签名不匹配抛 TypeError)
                 method = getattr(self, func, None)
                 if callable(method):
                     return method(*args, **kwargs)
             return self._agg({c: func for c in self._df._columns if c not in self._by})
         if isinstance(func, dict):
-            # pandas 3.1.1: dict 值为元组 (新名, 函数) = 命名聚合已不支持
+            # 主流库 3.1.1: dict 值为元组 (新名, 函数) = 命名聚合已不支持
             # （list 值 [f1, f2] 仍为有效多函数聚合）
             for _col, _spec in func.items():
                 if isinstance(_spec, tuple):
@@ -522,7 +522,7 @@ class DataFrameGroupBy:
             has_multi = any(isinstance(f, (list, tuple)) for f in func.values())
             if not has_multi:
                 return self._agg(func)
-            # {col: [f1, f2]} / 混合 {col: f} -> MultiIndex 风格列 (pandas 3.1.1)
+            # {col: [f1, f2]} / 混合 {col: f} -> MultiIndex 风格列 (主流库 3.1.1)
             keys = list(self._groups.keys())
             col_data: Dict[str, list] = {}
             col_pairs: list = []
@@ -537,7 +537,7 @@ class DataFrameGroupBy:
             df._mi_columns = col_pairs
             return df
         if isinstance(func, (list, tuple)):
-            # 所有列都应用这些函数 (pandas 3.1.1: MultiIndex 列，外层=列名、内层=函数)
+            # 所有列都应用这些函数 (主流库 3.1.1: MultiIndex 列，外层=列名、内层=函数)
             other_cols = [c for c in self._df._columns if c not in self._by]
             keys = list(self._groups.keys())
             col_data: Dict[str, list] = {}
@@ -566,7 +566,7 @@ class DataFrameGroupBy:
         return self._agg({c: "last" for c in self._df._columns if c not in self._by})
 
     def nth(self, n: int) -> "DataFrame":
-        """返回每个分组的第 n 行 (pandas 3.1.1: 保留含分组键列的完整行；
+        """返回每个分组的第 n 行 (主流库 3.1.1: 保留含分组键列的完整行；
         索引为原始索引；行数不足的组跳过)。
 
         :param n: 行索引 (0-based, 支持负数)
@@ -697,7 +697,7 @@ class DataFrameGroupBy:
 
         :param q: 分位数 (0-1) 或其列表
         """
-        # pandas 3.1.1: q 列表 → 长格式 (MI 索引 (组键, 分位数), 列=原列)
+        # 主流库 3.1.1: q 列表 → 长格式 (MI 索引 (组键, 分位数), 列=原列)
         if isinstance(q, (list, tuple)):
             from ..indexes import MultiIndex
 
@@ -747,7 +747,7 @@ class DataFrameGroupBy:
                 frac = pos - lo
                 result[c].append(vals[lo] + (vals[hi] - vals[lo]) * frac)
 
-        # pandas 3.1.1: 结果索引为分组键（多键 → MultiIndex）
+        # 主流库 3.1.1: 结果索引为分组键（多键 → MultiIndex）
         keys = list(self._groups.keys())
         if len(self._by) == 1:
             df_index = [k[0] for k in keys]
@@ -756,7 +756,7 @@ class DataFrameGroupBy:
         return DataFrame(result, index=df_index)
 
     def corr(self, numeric_only: bool = False, min_periods: int = 1) -> "DataFrame":
-        """每个分组内数值列的两两相关系数 (pandas 3.1.1 无参签名)。
+        """每个分组内数值列的两两相关系数 (主流库 3.1.1 无参签名)。
 
         结果行索引为 (分组键, 列名)，列为各数值列。
         """
@@ -793,7 +793,7 @@ class DataFrameGroupBy:
     def cov(
         self, ddof: int = 1, numeric_only: bool = False, min_periods: int = 1
     ) -> "DataFrame":
-        """每个分组内数值列的两两协方差 (pandas 3.1.1 无参签名)。
+        """每个分组内数值列的两两协方差 (主流库 3.1.1 无参签名)。
 
         结果行索引为 (分组键, 列名)，列为各数值列。
         """
@@ -831,7 +831,7 @@ class DataFrameGroupBy:
         """
         from ..series import Series
 
-        # pandas 3.1.1: other 可为 Series（各列与该 Series 逐组相关）
+        # 主流库 3.1.1: other 可为 Series（各列与该 Series 逐组相关）
         if isinstance(other, Series):
             other_get = {c: list(other.values) for c in self._df._columns}
         else:
@@ -871,7 +871,7 @@ class DataFrameGroupBy:
             else _unstringify_key(k)
             for k in group_keys
         ]
-        # pandas 3.1.1: 结果恒为 DataFrame（单列亦然）
+        # 主流库 3.1.1: 结果恒为 DataFrame（单列亦然）
         out = DataFrame(result)
         out._index = idx
         return out
@@ -898,7 +898,7 @@ class DataFrameGroupBy:
                     ):
                         result[c][idx] = None
                     else:
-                        # pandas 3.1.1 公式: cur / prev - 1
+                        # 主流库 3.1.1 公式: cur / prev - 1
                         result[c][idx] = vals[j] / vals[j - periods] - 1
 
         df = DataFrame(result)
@@ -1092,7 +1092,7 @@ class DataFrameGroupBy:
     def nunique(self, dropna: bool = True) -> "DataFrame":
         """分组唯一值计数。
 
-        :param dropna: 是否排除 None/NaN (pandas 3.1.1: False 时缺失计为一个唯一值)
+        :param dropna: 是否排除 None/NaN (主流库 3.1.1: False 时缺失计为一个唯一值)
         """
 
         def _missing(v) -> bool:
@@ -1163,13 +1163,13 @@ class DataFrameGroupBy:
                             sizes = [p[1] for p in sorted_pairs]
                         break
 
-        # 单列分组：键为标量（pandas 语义）；多列分组保持元组键
+        # 单列分组：键为标量（主流库 语义）；多列分组保持元组键
         if len(self._by) == 1:
             keys = [k[0] if isinstance(k, tuple) else k for k in keys]
         return Series(sizes, index=keys)
 
     def describe(self) -> "DataFrame":
-        """分组描述统计 (pandas 3.1.1: index=分组键, 列=MultiIndex(数值列外层/统计量内层))。"""
+        """分组描述统计 (主流库 3.1.1: index=分组键, 列=MultiIndex(数值列外层/统计量内层))。"""
         stats = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
         other_cols = [c for c in self._df._columns if c not in self._by]
         numeric_cols = [
@@ -1199,7 +1199,7 @@ class DataFrameGroupBy:
                 return min(vals)
             if s == "max":
                 return max(vals)
-            # 25%/50%/75%: 线性插值分位数 (pandas quantile 默认)
+            # 25%/50%/75%: 线性插值分位数 (主流库 quantile 默认)
             sv = sorted(vals)
             pos = float(s.rstrip("%")) / 100.0 * (n - 1)
             lo = int(pos)
@@ -1221,14 +1221,14 @@ class DataFrameGroupBy:
                 new_data[f"{c}\x1f{s}"] = col_data
         result_df = DataFrame(new_data)
         result_df._mi_columns = [(c, s) for c in numeric_cols for s in stats]
-        # 单分组键: 1 元 tuple → 标量索引 (pandas 3.1.1)；多键: 保留 tuple (MultiIndex)
+        # 单分组键: 1 元 tuple → 标量索引 (主流库 3.1.1)；多键: 保留 tuple (MultiIndex)
         result_df._index = [
             k[0] if isinstance(k, tuple) and len(k) == 1 else k for k in group_keys
         ]
         return result_df
 
     def apply(self, func, *args, **kwargs) -> "DataFrame":
-        """对每个分组应用函数 (pandas 3.1.1: include_groups 默认 False)。
+        """对每个分组应用函数 (主流库 3.1.1: include_groups 默认 False)。
 
         :param func: 接收 DataFrame 的函数（默认不含分组键列）
         :return: 拼接结果，索引为 (分组键, 原始行索引) 的 MultiIndex
@@ -1261,7 +1261,7 @@ class DataFrameGroupBy:
         :param func: 函数名 (str)、{列: 函数} dict 或接收 DataFrame 的函数
         """
         if isinstance(func, (list, tuple)):
-            # pandas 3.1.1: list of 函数名 → 逐函数变换，列 MI (var, func)，var 外层
+            # 主流库 3.1.1: list of 函数名 → 逐函数变换，列 MI (var, func)，var 外层
             # str name 不在 transform 白名单 → ValueError（mad 不在白名单）
             for f in func:
                 if isinstance(f, str) and f not in _TRANSFORM_KERNEL_ALLOWLIST:
@@ -1289,7 +1289,7 @@ class DataFrameGroupBy:
             out._mi_columns = mi_cols
             return out
         if isinstance(func, dict):
-            # pandas 3.1.1: {列: 函数} 逐列变换，结果仅含 dict 的列（原索引）
+            # 主流库 3.1.1: {列: 函数} 逐列变换，结果仅含 dict 的列（原索引）
             result: Dict[str, list] = {c: [None] * self._df._nrows for c in func}
             for c, f in func.items():
                 sr = self[c].agg(f)
@@ -1303,13 +1303,13 @@ class DataFrameGroupBy:
             out._index = list(self._df._index)
             return out
         if isinstance(func, str):
-            # pandas 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            # 主流库 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
             if func not in _TRANSFORM_KERNEL_ALLOWLIST:
                 raise ValueError(
                     f"'{func}' is not a valid function name for transform(name)"
                 )
             if func == "cumcount":
-                # pandas 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行），非 DataFrame
+                # 主流库 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行），非 DataFrame
                 vals = [None] * self._df._nrows
                 for key, idxs in self._groups.items():
                     for j, idx in enumerate(idxs):
@@ -1320,7 +1320,7 @@ class DataFrameGroupBy:
                 c: [None] * self._df._nrows for c in other_cols
             }
             if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
-                # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 for c in other_cols:
                     for key, idxs in self._groups.items():
                         sub_s = self._df.iloc[idxs][c]
@@ -1501,7 +1501,7 @@ class DataFrameGroupBy:
         return df
 
     def _fillna_impl(self, value=None, method=None, limit=None) -> "DataFrame":
-        """分组填充缺失值（pandas 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
+        """分组填充缺失值（主流库 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
 
         :param value: 填充值
         :param method: 填充方法 ('ffill'/'bfill')
@@ -1580,7 +1580,7 @@ class DataFrameGroupBy:
         return self._df.iloc[keep_indices]
 
     def pipe(self, func, *args, **kwargs):
-        """将分组对象传递给函数（对齐 pandas）。"""
+        """将分组对象传递给函数（对齐 主流库）。"""
         return func(self, *args, **kwargs)
 
     def sample(
@@ -1591,7 +1591,7 @@ class DataFrameGroupBy:
         random_state=None,
         axis: int = 0,
     ) -> "DataFrame":
-        """每组随机抽样（对齐 pandas 语义；随机流内部实现与 pandas 不同）。"""
+        """每组随机抽样（对齐 主流库 语义；随机流内部实现与 主流库 不同）。"""
         import random as _random
 
         if n is None and frac is None:
@@ -1679,7 +1679,7 @@ class DataFrameGroupBy:
 
     @property
     def groups(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
 
         def _k(k):
             return k[0] if isinstance(k, tuple) and len(k) == 1 else k
@@ -1688,7 +1688,7 @@ class DataFrameGroupBy:
 
     @property
     def indices(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
 
         def _k(k):
             return k[0] if isinstance(k, tuple) and len(k) == 1 else k
@@ -1728,7 +1728,7 @@ class DataFrameGroupBy:
                     result[c].append((variance / n) ** 0.5)
         return DataFrame(result)
 
-    # pandas 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
+    # 主流库 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
 
     @property
     def as_index(self) -> bool:

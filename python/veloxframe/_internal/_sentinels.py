@@ -1,6 +1,6 @@
-"""哨兵值 (pandas 3.x lib.no_default 签名对齐)。
+"""哨兵值 (主流库 3.x lib.no_default 签名对齐)。
 
-pandas 3.x 将大量参数的默认值改为 ``pandas._libs.lib.no_default`` 哨兵对象
+主流库 3.x 将大量参数的默认值改为 ``主流库._libs.lib.no_default`` 哨兵对象
 (repr 为 ``<no_default>``)。本模块提供行为等价的哨兵:
 
 - :data:`no_default` — 通用哨兵 (语义为"未传入"，body 需显式归一)
@@ -10,7 +10,7 @@ pandas 3.x 将大量参数的默认值改为 ``pandas._libs.lib.no_default`` 哨
 
 
 class _NoDefaultBase:
-    """哨兵基类：repr 与 pandas lib.no_default 一致。"""
+    """哨兵基类：repr 与 主流库 lib.no_default 一致。"""
 
     def __repr__(self) -> str:
         return "<no_default>"

@@ -79,7 +79,7 @@ def _apply_dtype(values, dtype_str: str, col_idx: int = 0):
         "uint16",
         "uint8",
     ):
-        # pandas 3.1.1: float → int 非整数安全转换报错
+        # 主流库 3.1.1: float → int 非整数安全转换报错
         for v in values:
             if v is None:
                 continue
@@ -195,7 +195,7 @@ def _infer_column_type(values):
             for v in values
         ]
 
-    # pandas 3.1.1: 混合列保留原始值（str 保持 str，不做逐格 str→数值/bool
+    # 主流库 3.1.1: 混合列保留原始值（str 保持 str，不做逐格 str→数值/bool
     # 推断；全数值列已由上方 all_int/all_float 分支处理）
     # 如果列中全为 datetime 对象，不转换（保持 datetime 类型）
     if all(v is None or isinstance(v, datetime) for v in values):

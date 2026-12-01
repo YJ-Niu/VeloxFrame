@@ -47,6 +47,10 @@ class MissingData(Exception):
     """缺失数据错误。"""
 
 
+class NullFrequencyError(ValueError):
+    """需要频率 (freq) 但为 None 时抛出（如 DatetimeIndex.shift 无 freq）。"""
+
+
 class OutOfBoundsDatetime(ValueError):
     """datetime 值超出表示范围。"""
 

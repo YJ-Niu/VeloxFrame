@@ -1737,7 +1737,7 @@ impl PySeries {
         result.map(|inner| PySeries { inner })
     }
 
-    /// 各元素按指定次数重复 (pandas repeat 语义)。repeats 长度需与列长一致。
+    /// 各元素按指定次数重复 (主流库 repeat 语义)。repeats 长度需与列长一致。
     fn repeat(&self, py: Python<'_>, repeats: Vec<usize>) -> Self {
         let result = py.detach(|| self.inner.repeat(&repeats));
         PySeries { inner: result }

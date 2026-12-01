@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from ..series import Series
 
 
-# pandas 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# 主流库 3.1.1: transform(name) 白名单（transform_kernel_allowlist
 # = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
 # str name 不在白名单 → ValueError（与 DGB 共享基类 @final _transform）
 _TRANSFORM_KERNEL_ALLOWLIST = frozenset(
@@ -98,7 +98,7 @@ class SeriesGroupBy:
         """分组标准差。
 
         :param ddof: 自由度修正（默认 1）
-        :param skipna: False 时含缺失的组 → 缺失（pandas 3.1.1）
+        :param skipna: False 时含缺失的组 → 缺失（主流库 3.1.1）
         """
         return self.agg("std", ddof=ddof, skipna=skipna)
 
@@ -106,7 +106,7 @@ class SeriesGroupBy:
         """分组方差。
 
         :param ddof: 自由度修正（默认 1）
-        :param skipna: False 时含缺失的组 → 缺失（pandas 3.1.1）
+        :param skipna: False 时含缺失的组 → 缺失（主流库 3.1.1）
         """
         return self.agg("var", ddof=ddof, skipna=skipna)
 
@@ -155,7 +155,7 @@ class SeriesGroupBy:
 
         :param n: 位置索引（支持负数）
 
-        pandas 3.1.1: nth 是行选择语义——结果索引 = 选中行的原始行 label
+        主流库 3.1.1: nth 是行选择语义——结果索引 = 选中行的原始行 label
         （按组出现序），非组键聚合；n 越界的组不贡献行。
         """
         idx = self._s._index
@@ -172,7 +172,7 @@ class SeriesGroupBy:
     def idxmax(self, skipna: bool = True) -> Series:
         """分组最大值的位置索引。
 
-        :param skipna: 是否跳过 None/NaN (pandas 3.1.1: 全缺失且 skipna=True 抛 ValueError)
+        :param skipna: 是否跳过 None/NaN (主流库 3.1.1: 全缺失且 skipna=True 抛 ValueError)
         """
 
         def _idxmax(key, items):
@@ -188,7 +188,7 @@ class SeriesGroupBy:
                 raise ValueError(
                     "idxmax with skipna=True encountered all NA values in a group."
                 )
-            # pandas 3.1.1: 返回最大元素的原始索引 label（非行位置）
+            # 主流库 3.1.1: 返回最大元素的原始索引 label（非行位置）
             v, i = max(vals, key=lambda x: x[0])
             return idx[i] if idx is not None else i
 
@@ -197,7 +197,7 @@ class SeriesGroupBy:
     def idxmin(self, skipna: bool = True) -> Series:
         """分组最小值的位置索引。
 
-        :param skipna: 是否跳过 None/NaN (pandas 3.1.1: 全缺失且 skipna=True 抛 ValueError)
+        :param skipna: 是否跳过 None/NaN (主流库 3.1.1: 全缺失且 skipna=True 抛 ValueError)
         """
 
         def _idxmin(key, items):
@@ -213,7 +213,7 @@ class SeriesGroupBy:
                 raise ValueError(
                     "idxmin with skipna=True encountered all NA values in a group."
                 )
-            # pandas 3.1.1: 返回最小元素的原始索引 label（非行位置）
+            # 主流库 3.1.1: 返回最小元素的原始索引 label（非行位置）
             v, i = min(vals, key=lambda x: x[0])
             return idx[i] if idx is not None else i
 
@@ -222,7 +222,7 @@ class SeriesGroupBy:
     def nunique(self, dropna: bool = True) -> Series:
         """分组唯一值计数。
 
-        :param dropna: 是否排除 None/NaN (pandas 3.1.1: False 时缺失计为一个唯一值)
+        :param dropna: 是否排除 None/NaN (主流库 3.1.1: False 时缺失计为一个唯一值)
         """
 
         def _missing(v) -> bool:
@@ -287,7 +287,7 @@ class SeriesGroupBy:
         data: dict = {
             stat: [_compute_stat(vals, stat) for vals in group_vals] for stat in stats
         }
-        # pandas 3.1.1: 宽格式（index=组键, columns=统计量）
+        # 主流库 3.1.1: 宽格式（index=组键, columns=统计量）
         keys = list(self._groups.keys())
         out = DataFrame(
             data,
@@ -371,7 +371,7 @@ class SeriesGroupBy:
         return Series(result, name=self._s.name, index=self._s._index)
 
     def _fillna_impl(self, value=None, method=None, limit=None) -> Series:
-        """分组填充缺失值（pandas 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
+        """分组填充缺失值（主流库 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
 
         :param value: 填充值
         :param method: 填充方法 ('ffill'/'bfill')
@@ -418,7 +418,7 @@ class SeriesGroupBy:
         """分组后向填充。"""
         return self._fillna_impl(method="bfill", limit=limit)
 
-    # pandas 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
+    # 主流库 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
 
     @property
     def as_index(self) -> bool:
@@ -578,17 +578,17 @@ class SeriesGroupBy:
 
         :param name: 分组键
         """
-        # pandas 3.1.1: 不存在的分组抛 KeyError
+        # 主流库 3.1.1: 不存在的分组抛 KeyError
         if name not in self._groups:
             raise KeyError(name)
         items = self._groups[name]
-        # pandas 3.1.1: 保留原索引
+        # 主流库 3.1.1: 保留原索引
         idx = self._s._index
         index = [idx[i] for i, _ in items] if idx is not None else [i for i, _ in items]
         return Series([v for _, v in items], name=self._s.name, index=index)
 
     def pipe(self, func, *args, **kwargs):
-        """将分组对象传递给函数（对齐 pandas）。"""
+        """将分组对象传递给函数（对齐 主流库）。"""
         return func(self, *args, **kwargs)
 
     def nlargest(self, n: int = 5, keep: str = "first") -> Series:
@@ -647,7 +647,7 @@ class SeriesGroupBy:
         )
 
     def unique(self) -> Series:
-        """每组唯一值（首次出现顺序，含 NaN），结果索引为组键（对齐 pandas）。"""
+        """每组唯一值（首次出现顺序，含 NaN），结果索引为组键（对齐 主流库）。"""
         keys: list = []
         out: list = []
         for key in self._sorted_keys(list(self._groups.keys())):
@@ -670,7 +670,7 @@ class SeriesGroupBy:
         random_state=None,
         axis: int = 0,
     ) -> Series:
-        """每组随机抽样（对齐 pandas 语义；随机流内部实现与 pandas 不同）。"""
+        """每组随机抽样（对齐 主流库 语义；随机流内部实现与 主流库 不同）。"""
         import random as _random
 
         if n is None and frac is None:
@@ -713,7 +713,7 @@ class SeriesGroupBy:
 
     @property
     def groups(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
 
         def _k(k):
             return k[0] if isinstance(k, tuple) and len(k) == 1 else k
@@ -722,7 +722,7 @@ class SeriesGroupBy:
 
     @property
     def indices(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典 (pandas 3.1.1: 单键 groupby 键为标量)。"""
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
 
         def _k(k):
             return k[0] if isinstance(k, tuple) and len(k) == 1 else k
@@ -731,17 +731,17 @@ class SeriesGroupBy:
 
     @property
     def ngroups(self) -> int:
-        """组数 (pandas 3.x)。"""
+        """组数 (主流库 3.x)。"""
         return len(self._groups)
 
     @property
     def ndim(self) -> int:
-        """pandas 3.x: SeriesGroupBy 恒为 1。"""
+        """主流库 3.x: SeriesGroupBy 恒为 1。"""
         return 1
 
     @property
     def dtype(self) -> Series:
-        """每组 dtype (pandas 3.x 返回按组 Series)。"""
+        """每组 dtype (主流库 3.x 返回按组 Series)。"""
         d = self._s.dtype
         return Series({k: d for k in self._sorted_keys(list(self._groups))})
 
@@ -758,7 +758,7 @@ class SeriesGroupBy:
 
     @property
     def is_monotonic_increasing(self) -> Series:
-        """每组单调递增 (pandas 3.x 返回按组 bool Series)。"""
+        """每组单调递增 (主流库 3.x 返回按组 bool Series)。"""
         return Series(
             {
                 k: self._monotonic([v for _, v in self._groups[k]], True)
@@ -768,7 +768,7 @@ class SeriesGroupBy:
 
     @property
     def is_monotonic_decreasing(self) -> Series:
-        """每组单调递减 (pandas 3.x 返回按组 bool Series)。"""
+        """每组单调递减 (主流库 3.x 返回按组 bool Series)。"""
         return Series(
             {
                 k: self._monotonic([v for _, v in self._groups[k]], False)
@@ -821,7 +821,7 @@ class SeriesGroupBy:
                         for i in idxs:
                             result[i] = avg
                         pos += len(idxs)
-            # pandas 3.1.1: pct=True → rank / 组内非 None 数
+            # 主流库 3.1.1: pct=True → rank / 组内非 None 数
             if pct:
                 cnt = len(vals)
                 if cnt:
@@ -916,7 +916,7 @@ class SeriesGroupBy:
                     rust_keys, rust_vals = self._s._inner.groupby_agg_series(
                         by_str, func
                     )
-                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 pandas dtype）
+                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 主流库 dtype）
                     all_int = all(
                         isinstance(v, int) and not isinstance(v, bool)
                         for v in values
@@ -946,27 +946,27 @@ class SeriesGroupBy:
                 pass
 
         result = {}
-        # pandas 3.1.1: ddof/skipna 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
+        # 主流库 3.1.1: ddof/skipna 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
         ddof_kw = kwargs.pop("ddof", 1)
-        # pandas 3.1.1: quantile 默认 q=0.5（组循环前统一读取）
+        # 主流库 3.1.1: quantile 默认 q=0.5（组循环前统一读取）
         q_kw = kwargs.pop("q", 0.5)
-        # pandas 3.1.1: skipna=False → 含缺失的组 → 缺失（所有内置 str 聚合）
+        # 主流库 3.1.1: skipna=False → 含缺失的组 → 缺失（所有内置 str 聚合）
         skipna_kw = kwargs.pop("skipna", True)
-        # pandas 3.1.1: count 无 skipna 参数面（调用级 TypeError）
+        # 主流库 3.1.1: count 无 skipna 参数面（调用级 TypeError）
         if not skipna_kw and isinstance(func, str) and func == "count":
             raise TypeError(
                 "GroupBy.count() got an unexpected keyword argument 'skipna'"
             )
         for key, items in self._groups.items():
-            # pandas 3.1.1: size = 组行数（含缺失），不受 skipna/vals 影响
+            # 主流库 3.1.1: size = 组行数（含缺失），不受 skipna/vals 影响
             if isinstance(func, str) and func == "size":
                 result[key] = len(items)
                 continue
-            # pandas 3.1.1: nunique = 组内唯一非缺失值数（全缺失组返回 0），不受 skipna 影响
+            # 主流库 3.1.1: nunique = 组内唯一非缺失值数（全缺失组返回 0），不受 skipna 影响
             if isinstance(func, str) and func == "nunique":
                 result[key] = len(set(v for _, v in items if v is not None))
                 continue
-            # pandas 3.1.1: idxmin/idxmax = 组内最小/最大非缺失值的索引标签（并列取首个、全缺失组返回 None），不受 skipna 影响
+            # 主流库 3.1.1: idxmin/idxmax = 组内最小/最大非缺失值的索引标签（并列取首个、全缺失组返回 None），不受 skipna 影响
             if isinstance(func, str) and func in ("idxmin", "idxmax"):
                 cand = [(pos, v) for pos, v in items if v is not None]
                 if not cand:
@@ -975,7 +975,7 @@ class SeriesGroupBy:
                     target = min(cand, key=lambda pv: pv[1]) if func == "idxmin" else max(cand, key=lambda pv: pv[1])
                     result[key] = target[0]
                 continue
-            # pandas 3.1.1: quantile = 组内 q 分位数（默认 q=0.5、线性插值、非缺失值、无 skipna 参数）
+            # 主流库 3.1.1: quantile = 组内 q 分位数（默认 q=0.5、线性插值、非缺失值、无 skipna 参数）
             if isinstance(func, str) and func == "quantile":
                 sv = sorted(v for _, v in items if v is not None)
                 if not sv:
@@ -992,7 +992,7 @@ class SeriesGroupBy:
                         frac = pos - lo
                         result[key] = sv[lo] + (sv[hi] - sv[lo]) * frac
                 continue
-            # pandas 3.1.1: all/any = 组内非缺失值是否全/任一非零（bool 广播、全缺失组 all→True any→False）
+            # 主流库 3.1.1: all/any = 组内非缺失值是否全/任一非零（bool 广播、全缺失组 all→True any→False）
             if isinstance(func, str) and func in ("all", "any"):
                 bvals = [v for _, v in items if v is not None]
                 if func == "all":
@@ -1000,7 +1000,7 @@ class SeriesGroupBy:
                 else:
                     result[key] = any(v != 0 for v in bvals)
                 continue
-            # pandas 3.1.1: first/last(skipna=False) = 首/末原始值（含缺失）
+            # 主流库 3.1.1: first/last(skipna=False) = 首/末原始值（含缺失）
             if not skipna_kw and isinstance(func, str):
                 if func == "first":
                     result[key] = items[0][1] if items else None
@@ -1014,7 +1014,7 @@ class SeriesGroupBy:
             vals = [v for _, v in items if v is not None]
             if vals:
                 if callable(func):
-                    # pandas 3.1.1: callable 接收分组 Series（保留组内 None 与原行索引）
+                    # 主流库 3.1.1: callable 接收分组 Series（保留组内 None 与原行索引）
                     from ..series import Series as _Ser
 
                     sub = _Ser(
@@ -1136,7 +1136,7 @@ class SeriesGroupBy:
     def ohlc(self) -> "DataFrame":
         """每组 OHLC: 返回 open/high/low/close 四列 DataFrame (index=组键)。
 
-        pandas 3.1.1: 仅数值列；非数值 (datetime/str) 抛 DataError。
+        主流库 3.1.1: 仅数值列；非数值 (datetime/str) 抛 DataError。
         """
         from ..dataframe import DataFrame
         from ..errors import DataError
@@ -1184,35 +1184,34 @@ class SeriesGroupBy:
         return self._agg_single("count")
 
     def transform(self, func, *args, **kwargs) -> Series:
-        """对每个分组应用函数并返回原始长度的 Series (pandas 3.1.1 签名，无 axis)。
+        """对每个分组应用函数并返回原始长度的 Series (主流库 3.1.1 签名，无 axis)。
 
         :param func: 可调用函数，或聚合函数名字符串 ('sum'/'mean' 等)
         :param args: 传递给 func 的额外位置参数 (如 transform('diff', 2))
         :param kwargs: 传递给 func 的额外关键字参数
         """
         if isinstance(func, (list, tuple)):
-            # pandas 3.1.1: SeriesGroupBy.transform 尚不支持 list
+            # 主流库 3.1.1: SeriesGroupBy.transform 尚不支持 list
             raise NotImplementedError(
                 "Passing a list to SeriesGroupBy.transform is not yet supported "
-                "and is intended to be implemented in a future release. "
-                "See https://github.com/pandas-dev/pandas/issues/58318."
+                "and is intended to be implemented in a future release."
             )
         # 字符串形式：映射到 _agg_single 的内置聚合名，取聚合结果做广播
         if isinstance(func, str):
-            # pandas 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            # 主流库 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
             if func not in _TRANSFORM_KERNEL_ALLOWLIST:
                 raise ValueError(
                     f"'{func}' is not a valid function name for transform(name)"
                 )
             if func == "cumcount":
-                # pandas 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行）
+                # 主流库 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行）
                 result = [None] * len(self._s)
                 for key, items in self._groups.items():
                     for j, (pos, v) in enumerate(items):
                         result[pos] = j
                 return Series(result, name=self._s.name, index=self._s._index)
             if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
-                # pandas 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 result = [None] * len(self._s)
                 for key, items in self._groups.items():
                     sub_vals = [v for _, v in items]
@@ -1252,7 +1251,7 @@ class SeriesGroupBy:
                 for (i, _), tv in zip(items, transformed.values):
                     result[i] = tv
             elif isinstance(transformed, (list, tuple)):
-                # pandas 3.1.1: list/tuple 返回（长度 == 组大小）→ 逐元素放置；
+                # 主流库 3.1.1: list/tuple 返回（长度 == 组大小）→ 逐元素放置；
                 # 长度 ≠ 组大小 → ValueError
                 if len(transformed) != len(items):
                     raise ValueError(
@@ -1274,7 +1273,7 @@ class SeriesGroupBy:
         from ..dataframe import DataFrame
 
         if isinstance(q, (list, tuple)):
-            # 多分位数 -> 返回 Series（pandas 3.1.1: MultiIndex 索引 (组键, 分位值)，
+            # 多分位数 -> 返回 Series（主流库 3.1.1: MultiIndex 索引 (组键, 分位值)，
             # 组键外层、分位值内层，组键排序序）
             keys = self._sorted_keys(self._groups.keys())
             idx = [(k, qv) for k in keys for qv in q]
@@ -1394,14 +1393,14 @@ class SeriesGroupBy:
         ):
             return self._agg_single(func, *args, **kwargs)
         if isinstance(func, dict):
-            # pandas 3.1.1: SeriesGroupBy 不支持 dict 聚合 (nested renamer)
+            # 主流库 3.1.1: SeriesGroupBy 不支持 dict 聚合 (nested renamer)
             raise SpecificationError("nested renamer is not supported")
         if isinstance(func, (list, tuple)):
-            # pandas 3.1.1: list 中嵌套 dict → nested renamer 不支持
+            # 主流库 3.1.1: list 中嵌套 dict → nested renamer 不支持
             if any(isinstance(f, dict) for f in func):
                 raise SpecificationError("nested renamer is not supported")
             # list: [函数名1, 函数名2] -> 返回 MultiIndex 风格 DataFrame
-            # pandas 3.1.1: 列标签 = 函数名；lambda → <lambda_N>（出现次序）
+            # 主流库 3.1.1: 列标签 = 函数名；lambda → <lambda_N>（出现次序）
             lambda_count = 0
             result: Dict[str, list] = {}
             keys = self._sorted_keys(self._groups.keys())
@@ -1459,7 +1458,7 @@ class _SeriesGroupbyWindow:
             res = list(getattr(w, op)(*args).values)
             for (i, _), r in zip(items, res):
                 result[i] = r
-        # pandas 3.1.1: 结果索引 = (组键各级, 原索引标签)，组按排序序
+        # 主流库 3.1.1: 结果索引 = (组键各级, 原索引标签)，组按排序序
         s_idx = self._gb._s._index
         mi_tuples: list = []
         out_vals: list = []
@@ -1553,6 +1552,6 @@ if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)
     DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
 
 
-# pandas 3.1.1: unexpected kwarg 消息前缀对齐 GroupBy 基类名（51 轮 __qualname__ 技巧）
+# 主流库 3.1.1: unexpected kwarg 消息前缀对齐 GroupBy 基类名（51 轮 __qualname__ 技巧）
 SeriesGroupBy.first.__qualname__ = "GroupBy.first"
 SeriesGroupBy.last.__qualname__ = "GroupBy.last"

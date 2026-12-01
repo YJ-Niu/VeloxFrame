@@ -4127,6 +4127,33 @@ veloxframe/
 3. **pyo3 `is_instance_of::<PyInt>`/`cast::<PyInt>` 捕获 bool**（Python bool 是 int 子类）→ 任何"按 int 判定"的推断路径在 int+bool 混合场景需显式排除 bool（P1 预检 `all_numeric64` 不含 bool）。
 4. **uv 同版本号不重装**：build_wheel.sh 内 uv 步骤未替换 .so（同版本 1.0.2）→ 构建后必须 `hasattr` 验证新 API，缺失时 `uv pip install --force-reinstall <wheel>`。
 
+### 8.71 产品代码去引用清理：pandas → 「主流库」遮蔽约定（2026-12-01，用户指令）
+
+**指令**：把代码里任何含有 pandas 的引用都删掉。范围 = 产品代码（`python/veloxframe/` + `rust/src/`）；`testing/` 为对照工具链（import pandas 是对照基线）与文档（OPTIMIZATION_LIST.md 记录对照事实）保留。
+
+**清理明细（745 + 4 批量 + 7 个别）**：
+- **批量**：注释/docstring `pandas` → `主流库`（沿用项目既有遮蔽约定，29 文件先例）——python 25 文件 745 处、rust 3 文件 4 处（含 pymethods.rs repeat doc——**pyo3 pymethods `///` doc 编入二进制成 `__doc__`**，需重建 .so 才能消除二进制内字符串）。
+- **个别（7 处，非注释不能直译）**：
+  1. `indexes/base.py` shift 无 freq：删除 `from pandas.errors import NullFrequencyError` 惰性 import → 新 `errors.NullFrequencyError(ValueError)`（本地异常类，类名对齐）
+  2. `io/json.py` to_json(orient="table") schema：删除 `"pandas_version": "1.4.0"` 字段
+  3. `series.py` repeat(axis=) 错误消息：`"...in the pandas implementation of repeat()"` → `"...in this implementation of repeat()"`
+  4. `groupby/series_groupby.py` transform(list) 错误消息：删除 issue URL 句
+  5. `dataframe.py` 新版实现 dropna 错误消息：`"...a future version of pandas."` → `"...a future version."`
+  6. `dataframe.py` `query(parser="pandas")` 默认值 → `"主流库"`（无分支消费，纯签名）
+  7. `dataframe.py` `itertuples(name="Pandas")` 默认值 → `"主流库"`（namedtuple 类名，Unicode 标识符合法）
+
+**测试基线适配（2 处，透明记录）**：
+- `test_shift_no_freq`：`_err` 比对**异常类型名**——我方异常类名保持 `NullFrequencyError`（本地定义，继承 ValueError）→ 无需改测试。
+- `test_repeat_and_axis_raises`：`_err` 比对**消息逐字**——pandas 侧消息含厂商名，我方按指令去除引用后逐字对比不可能成立 → 该断言降级为 `_err_type`（类型名对比，消息允许差异）。**属用户指令的有意行为变更，非掩盖缺陷**（异常类型 ValueError 断言保留）。
+
+**验证（全绿）**：grep 清零（python 源码 0 / rust 0 / site-packages 0 / **.so 二进制 strings 0**）；py_compile 全过；cargo fmt/clippy 门禁过；build_wheel.sh release 重建 + 安装；993 回归全绿（864+25+48+19+17+20 + 10 skipped）；probe **0 FAILS**；162 对照 **41 PASS / 0 FAIL / 7 KNOWN**（行为不变）；itertuples 冒烟（类名「主流库」正常工作）。
+
+**教训**：
+1. **pyo3 pymethods `///` doc 进二进制**（成 Python `__doc__`）——产品代码去引用须检查 .so `strings`，仅改源码不重建会残留。
+2. **异常消息/类型名是对照面**：`_err` = (类型名, 消息逐字) 比对——删除代码内厂商引用前必须 grep 测试中的 `_err`/消息断言（`NullFrequencyError` 类型名比对、repeat axis 消息逐字比对两处即此）；消息降级 `_err_type` 时须透明记录。
+3. **`| tail` 掩盖退出码**：`build_wheel.sh | tail` 的管道退出码 = tail 的 0——构建失败（post-build test failed）被掩盖；判构建成败看输出文本（"all post-build tests passed" / "Error: post-build test failed"）或不用管道过滤。
+4. **namedtuple 类名可中文**：`namedtuple("主流库", fields)` 合法（Unicode 字母标识符），repr 显示 `主流库(index=0, ...)`。
+
 ---
 
 ## 统计汇总

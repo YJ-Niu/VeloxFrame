@@ -1,7 +1,7 @@
 """EWM 指数加权
 
 由 veloxframe/series.py 拆分而来。
-公式对齐 pandas 3.1.1 (cython/numba 状态机 + 权重公式, 含 comass==1 哨兵分支)。
+公式对齐 主流库 3.1.1 (cython/numba 状态机 + 权重公式, 含 comass==1 哨兵分支)。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 class EWM:
-    """指数加权移动窗口 (pandas 3.1.1 对齐)。
+    """指数加权移动窗口 (主流库 3.1.1 对齐)。
 
     Parameters
     ----------
@@ -64,7 +64,7 @@ class EWM:
         self._ignore_na = ignore_na
         self._min_periods = 1 if min_periods is None else max(int(min_periods), 1)
 
-        # 解析衰减参数 (报错文案与 pandas 3.1.1 逐字一致)
+        # 解析衰减参数 (报错文案与 主流库 3.1.1 逐字一致)
         n_specified = sum(v is not None for v in (com, span, halflife, alpha))
         if n_specified > 1:
             raise ValueError(
@@ -94,7 +94,7 @@ class EWM:
         self._alpha = 1.0 / (1.0 + comass)
         self._beta = 1.0 - self._alpha
         # comass == 1 哨兵 (等价 span=3 / alpha=0.5):
-        # pandas 非调整分支改用 new_wt = 1 - old_wt
+        # 主流库 非调整分支改用 new_wt = 1 - old_wt
         self._com_eq_1 = comass == 1.0
 
     # ---------- mean / sum (cython/numba 状态机) ----------
@@ -287,7 +287,7 @@ class EWM:
         return Series(self._mean_values(), name=self._s.name, index=self._s._index)
 
     def sum(self):
-        """指数加权和 (adjust=False 未实现, 与 pandas 3.1.1 一致)。"""
+        """指数加权和 (adjust=False 未实现, 与 主流库 3.1.1 一致)。"""
         if not self._adjust:
             raise NotImplementedError(
                 "sum is not implemented with adjust=False"
@@ -329,7 +329,7 @@ class EWM:
         )
 
     def corr(self, other, bias: bool = False):
-        """指数加权相关系数 (内部用 bias=True 协方差, 与 pandas 3.1.1 一致)。"""
+        """指数加权相关系数 (内部用 bias=True 协方差, 与 主流库 3.1.1 一致)。"""
         values_a = self._s.values
         values_b = other.values
         if len(values_a) != len(values_b):
@@ -356,7 +356,7 @@ class EWM:
     # ---------- agg ----------
 
     def agg(self, func, *args, **kwargs):
-        """聚合 (函数名列表 -> DataFrame); 可调用对象不支持 (对齐 pandas 3.1.1)。"""
+        """聚合 (函数名列表 -> DataFrame); 可调用对象不支持 (对齐 主流库 3.1.1)。"""
         if callable(func):
             raise NotImplementedError(
                 "ExponentialMovingWindow.aggregate does not support arbitrary "
@@ -381,7 +381,7 @@ class EWM:
             f"invalid function for {type(self).__name__}.agg: {func!r}"
         )
 
-    aggregate = agg  # pandas 别名
+    aggregate = agg  # 主流库 别名
 
 
 def __getattr__(name: str):

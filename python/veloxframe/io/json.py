@@ -10,11 +10,11 @@ from typing import Optional
 
 
 def _json_text_to_df(text, orient):
-    """pandas 3.1.1: JSON 文本解析为 DataFrame (records/columns/split/index/values)。"""
+    """主流库 3.1.1: JSON 文本解析为 DataFrame (records/columns/split/index/values)。"""
     import json as _json
 
     root = _json.loads(text)
-    # pandas 3.1.1: 未显式指定 orient 时自动检测格式
+    # 主流库 3.1.1: 未显式指定 orient 时自动检测格式
     o = orient
     if o == "records" and not (
         isinstance(root, list) and root and isinstance(root[0], dict)
@@ -100,11 +100,11 @@ def read_json(
     from ..veloxframe import _DataFrame
     from ..veloxframe import read_json as _read_json_rust
 
-    # pandas 3.1.1: 支持 file-like 对象（StringIO 等）
+    # 主流库 3.1.1: 支持 file-like 对象（StringIO 等）
     if hasattr(path, "read"):
         path = path.read()
 
-    # pandas 3.1.1: 形如 JSON 文本的 str → 直接解析（不当作文件路径）
+    # 主流库 3.1.1: 形如 JSON 文本的 str → 直接解析（不当作文件路径）
     if isinstance(path, str) and path.lstrip()[:1] in ("{", "["):
         return _json_text_to_df(path, orient)
 
@@ -113,7 +113,7 @@ def read_json(
 
 
 def _iso_index_labels(idx, date_format):
-    """pandas 3.1.1 date_format='iso': datetime 索引标签 → 'YYYY-MM-DDTHH:MM:SS.SSS'。"""
+    """主流库 3.1.1 date_format='iso': datetime 索引标签 → 'YYYY-MM-DDTHH:MM:SS.SSS'。"""
     from datetime import datetime as _dt
 
     if date_format != "iso":
@@ -127,7 +127,7 @@ def _iso_index_labels(idx, date_format):
 
 
 def _iso_datetime_df(df):
-    """pandas 3.1.1 date_format='iso': datetime 列 → 'YYYY-MM-DDTHH:MM:SS.SSS' 字符串。"""
+    """主流库 3.1.1 date_format='iso': datetime 列 → 'YYYY-MM-DDTHH:MM:SS.SSS' 字符串。"""
     from datetime import datetime as _dt
 
     from ..dataframe import DataFrame as _DF
@@ -218,12 +218,12 @@ def to_json(
     if orient is None:
         orient = "columns"
 
-    # pandas 3.1.1: date_format='iso' → datetime 列序列化为 'YYYY-MM-DDTHH:MM:SS.SSS'
+    # 主流库 3.1.1: date_format='iso' → datetime 列序列化为 'YYYY-MM-DDTHH:MM:SS.SSS'
     if date_format == "iso":
         df = _iso_datetime_df(df)
 
     cols = list(df.columns)
-    # pandas 3.1.1: table orient {schema, data}（数值保真）
+    # 主流库 3.1.1: table orient {schema, data}（数值保真）
     if orient == "table":
         import json
         from datetime import datetime as _dt
@@ -281,7 +281,6 @@ def to_json(
             "schema": {
                 "fields": fields,
                 "primaryKey": ["index"],
-                "pandas_version": "1.4.0",
             },
             "data": rows_out,
         }
@@ -297,7 +296,7 @@ def to_json(
             f.write(text)
         return None
 
-    # pandas 3.1.1: values orient [[...], ...]（数值保真）
+    # 主流库 3.1.1: values orient [[...], ...]（数值保真）
     if orient == "values":
         import json
 
@@ -315,7 +314,7 @@ def to_json(
             f.write(text)
         return None
 
-    # pandas 3.1.1: split orient {columns, index, data}（数值保真）
+    # 主流库 3.1.1: split orient {columns, index, data}（数值保真）
     if orient == "split":
         import json
 
@@ -339,7 +338,7 @@ def to_json(
             f.write(text)
         return None
 
-    # pandas 3.1.1: columns orient {列: {索引标签: 值}}
+    # 主流库 3.1.1: columns orient {列: {索引标签: 值}}
     if orient == "columns":
         import json
 
@@ -362,7 +361,7 @@ def to_json(
             f.write(text)
         return None
 
-    # pandas 3.1.1: records orient 走 Python 层 JSON 序列化
+    # 主流库 3.1.1: records orient 走 Python 层 JSON 序列化
     # (Rust 路径将数值字符串化，与 pd 的数值输出不符)
     if orient == "records":
         import json
