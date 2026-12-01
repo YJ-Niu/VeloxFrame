@@ -4355,6 +4355,47 @@ to_dict+genexpr 0.089s（19%）、_filter_mask 0.050s（11%）、_is_range_index
 - apply 剩余 ~48ms：1M 次 Python lambda 调用固有（Rust 无法替代任意回调）
 - ctor 组 ~0.05s：1M list → Rust 提取固有（P1 快路径已做）
 
+### 8.76 Rust 侧低优项专项：dropna 单趟化 + dot_list 批量提取（2026-12-01）
+
+**背景**：8.74/8.75 记录的 3 个 Rust 侧低优项（replace dict 0.71x、dropna 内核
+63ns/op、dot(list) 0.03x），一次重建批量处理。
+
+**1. 实证诊断**
+
+- **replace dict 0.71x = 冷态假象**：内核热态 0.18ms/100k（1.8ns/op，已最优）；
+  冷态 2.85ms 是一次性 rayon/HashMap 预热（~2.7ms），verify 单次测量命中冷态。
+  热态对 Python 参考 = **14.7x**。**不改内核**（仅记录）
+- dropna_with_index 100k 2.12ms（21ns/op）/ 1M 7.59ms（7.6ns/op）：三趟
+  （notnull + indices + filter）+ 两次中间分配，小 n 时开销占比高
+- dot_list 100k 1.71ms（17ns/op）：GIL 持锁逐元素 get_item + extract
+
+**2. 优化实施（2 处 Rust 改动）**
+
+1. **dropna_with_index 单趟重构**（5 dtype 分支）：单趟 enumerate 同时生成
+   过滤列 + 保留位置（免 notnull mask 分配 + 免 filter 第二趟）。
+   100k 2.12ms → **0.53ms**（4x）；Series.dropna 0.30x → **1.03x**
+2. **dot_list 三层批量提取**：纯 float list → `Vec<f64>` 批量 / 纯 int list →
+   `Vec<i64>` 批量（C 级迭代器，免逐元素 Bound 创建）/ 含 None 混合或非数值
+   回退逐元素提取（非数值非 None 仍返回 None 让 Python 回退，语义不变）。
+   100k 1.71ms → **~0.7ms**（2.5x）；1M 单位成本 17ns/op → **6.8ns/op**
+   （Python 对象边界固有限值附近）
+
+**3. 验证（全绿）**
+
+- build（fmt/clippy/release/smoke/6 verify/993）：`all post-build tests passed.`
+- verify_rust_ops：dropna 0.30x → 1.03x（一致=True）；其余项无回退
+  （replace scalar 6.86x 热态 / diff 16.84x / combine_first 3.85x / fillna 9.74x）
+- `run_all_probes.py`：131 文件，TOTAL FAILS 13（已知 13/13），NEW FAILS: 0
+- round153：TOTAL FAILS: 0
+- perf（同机同刻）：vf **0.354s** vs pandas **0.727s** = **2.05x**
+
+**4. 记录**
+
+- 机器热状态波动 ±20%（8.75 测得 0.447s 为不同机器状态）；性能比值以同机
+  同刻对比为准，绝对值仅作趋势参考
+- dot(list) 0.02x（vs dot(Series) 自对比项）= Python 对象边界固有
+  （6.8ns/op 读 Python list 元素），非优化项
+
 ## 优先级排序
 
 ### P0 — 立即执行

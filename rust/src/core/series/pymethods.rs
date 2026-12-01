@@ -1822,26 +1822,35 @@ impl PySeries {
         if n == 0 {
             return Some(0.0);
         }
-        // 逐元素提取：None 跳过（与旧行为一致）；非数值非 None（str/complex 等）
-        // 返回 None 让 Python 回退（回退循环对 str 抛 TypeError / 对 complex 正常计算）
-        let mut vals: Vec<Option<f64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let item = match other.get_item(i) {
-                Ok(v) => v,
-                Err(_) => return None,
-            };
-            if item.is_none() {
-                vals.push(None);
-                continue;
-            }
-            match item
-                .extract::<f64>()
-                .or_else(|_| item.extract::<i64>().map(|x| x as f64))
-            {
-                Ok(y) => vals.push(Some(y)),
-                Err(_) => return None,
-            }
-        }
+        // 快路径: 纯 float / 纯 int list 批量提取 (C 级迭代器，免逐元素 Bound 创建)；
+        // 含 None 混合或非数值回退逐元素提取（非数值非 None 返回 None 让 Python 回退）
+        let vals: Vec<Option<f64>> = match other.extract::<Vec<f64>>() {
+            Ok(v) => v.into_iter().map(Some).collect(),
+            Err(_) => match other.extract::<Vec<i64>>() {
+                Ok(v) => v.into_iter().map(|x| Some(x as f64)).collect(),
+                Err(_) => {
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let item = match other.get_item(i) {
+                            Ok(v) => v,
+                            Err(_) => return None,
+                        };
+                        if item.is_none() {
+                            vals.push(None);
+                            continue;
+                        }
+                        match item
+                            .extract::<f64>()
+                            .or_else(|_| item.extract::<i64>().map(|x| x as f64))
+                        {
+                            Ok(y) => vals.push(Some(y)),
+                            Err(_) => return None,
+                        }
+                    }
+                    vals
+                }
+            },
+        };
         // NaN 传播 (主流库 dot: 任一侧含 NaN 结果为 NaN)
         let self_has_nan = matches!(&self.inner.data, ColumnData::Float(v)
             if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
