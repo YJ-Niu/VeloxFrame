@@ -268,7 +268,38 @@ class DataFrame:
             # 替代原 non_null 列表 + 多次 all() / 循环的多遍扫描
             col_dtype = norm_dtype
             all_basic = True  # 与 _convert_to_basic 原样返回条件一致（None 或 int/float/str/bool 及子类）
+            s0 = None  # P1 快路径候选：Rust C 速度推断的列 Series
             if col_dtype is None:
+                # P1 快路径预检：前 64 个非 None 元素皆基础类型 → Rust 推断（C 速度）。
+                # 快路径仅用于纯数值（int/float）样本或全 str 样本；样本含 bool
+                # （int+bool 混合原路径判 object 混合列，Rust 推断会误捕为数值）→ 全扫。
+                all_basic64 = True
+                all_str64 = True
+                all_numeric64 = True
+                seen64 = 0
+                for v in vs[:64]:
+                    if v is None:
+                        continue
+                    t = type(v)
+                    if t is not bool and t is not int and t is not float and t is not str:
+                        all_basic64 = False
+                        break
+                    if t is not str:
+                        all_str64 = False
+                    if t is not int and t is not float:
+                        all_numeric64 = False
+                    seen64 += 1
+                    if seen64 >= 64:
+                        break
+                if all_basic64 and seen64 > 0 and (all_numeric64 or all_str64):
+                    s0 = _PySeries(vs, c, dtype=None)
+                    if (all_numeric64 and s0.dtype != "object") or (
+                        all_str64 and s0.dtype == "object"
+                    ):
+                        # 纯数值列（非 Object 结果）或全 str 列 → 快路径成功
+                        rust_series_list.append(s0)
+                        continue
+                    # Object + 非全 str：复扫区分（str+数值混合可复用 s0；dt/td/混合走原路径）
                 has_non_null = False
                 all_dt = True
                 all_td = True
@@ -338,7 +369,12 @@ class DataFrame:
                 # datetime/timedelta/非基础类型（或用户指定特殊 dtype）→ 转基础类型
                 vs = _convert_list_to_basic(vs)
             converted_vs = vs
-            rust_series_list.append(_PySeries(converted_vs, c, dtype=col_dtype))
+            # P1：预检通过且复扫判定全基础类型（无 dt/td/混合覆盖）→ s0 即
+            # _PySeries(vs, c, dtype=None) 的同参结果，直接复用（免二次构造）
+            if s0 is not None and col_dtype is None and all_basic:
+                rust_series_list.append(s0)
+            else:
+                rust_series_list.append(_PySeries(converted_vs, c, dtype=col_dtype))
 
         # 构造 Rust 端 DataFrame
         self._inner = _PyDataFrame(str_col_names, rust_series_list)
@@ -1547,9 +1583,22 @@ class DataFrame:
             return
 
         # 原有逻辑：df['col'] = values
+        _zc = False
         if isinstance(value, Series):
-            values = list(value.values)
-            if len(values) < self._nrows:
+            _series_dtype = getattr(value, "_dtype_str", None)
+            # P3 零穿越快路径：长度匹配 + 基础 dtype + (新列或同 dtype 列)
+            # → set_column 直接替换 Rust 列，避免全列物化 + 全量重建
+            _zc = (
+                isinstance(key, str)
+                and len(value) == self._nrows
+                and _series_dtype in ("int64", "float64", "bool")
+                and (
+                    key not in self._columns
+                    or self._inner.get_column(key).dtype == _series_dtype
+                )
+            )
+            values = None if _zc else list(value.values)
+            if not _zc and len(values) < self._nrows:
                 values = values + [None] * (self._nrows - len(values))
             if value.dtype == "category":
                 self._col_dtypes[key] = "category"
@@ -1644,6 +1693,14 @@ class DataFrame:
                 del self._col_dtypes[key]
             if key in self._col_categories:
                 del self._col_categories[key]
+
+        # P3 零穿越：set_column 原位添加/替换单列（零物化、零全量重建）
+        if _zc:
+            self._inner.set_column(key, value._inner)
+            if key not in self._columns:
+                self._columns.append(key)
+                self._raw_columns.append(key)
+            return
 
         if len(values) != self._nrows:
             raise ValueError(
@@ -2445,24 +2502,24 @@ class DataFrame:
             is_sfx_r = bool(suffixes and suffixes[1]) and c.endswith(suffixes[1])
             if is_sfx_l:
                 col_data[c] = [
-                    l.get(base_c) if l is not None else None for l, _ in merged_rows
+                    l_.get(base_c) if l_ is not None else None for l_, _ in merged_rows
                 ]
             elif is_sfx_r:
                 col_data[c] = [
-                    r.get(base_c) if r is not None else None for _, r in merged_rows
+                    r_.get(base_c) if r_ is not None else None for _, r_ in merged_rows
                 ]
             elif base_c in left_cols and base_c in right_cols:
                 col_data[c] = [
-                    (r or l).get(base_c) if (l is not None or r is not None) else None
-                    for l, r in merged_rows
+                    (r_ or l_).get(base_c) if (l_ is not None or r_ is not None) else None
+                    for l_, r_ in merged_rows
                 ]
             elif base_c in left_cols:
                 col_data[c] = [
-                    l.get(base_c) if l is not None else None for l, _ in merged_rows
+                    l_.get(base_c) if l_ is not None else None for l_, _ in merged_rows
                 ]
             else:
                 col_data[c] = [
-                    r.get(base_c) if r is not None else None for _, r in merged_rows
+                    r_.get(base_c) if r_ is not None else None for _, r_ in merged_rows
                 ]
 
         # 添加 merge indicator 数据
@@ -3247,7 +3304,7 @@ class DataFrame:
                 take = n - si
                 if take < seg_end - si:
                     # n 切断段：取段尾 take 个（原序）
-                    order = order[:si] + order[seg_end - take : seg_end]
+                    order = order[:si] + order[seg_end - take:seg_end]
             order = order[:n]
         elif keep == "all":
             if len(order) > n:
@@ -7122,7 +7179,7 @@ class DataFrame:
         :param observed: 是否仅使用观察到的分类值
         :param dropna: 是否删除 NaN 组
         """
-        axis = 0  # pandas 3.x 已移除 axis 参数，保留内部兼容
+        axis = 0  # noqa: F841  # pandas 3.x 已移除 axis 参数，保留内部兼容
         from .groupby.grouper import Grouper, _check_grouper_level, resolve_groupers
 
         if by is not None:
@@ -7925,7 +7982,7 @@ class DataFrame:
         for i in range(len(idx)):
             if is_mi:
                 t = list(idx[i])
-                rest = tuple(t[:pos] + t[pos + 1 :])
+                rest = tuple(t[:pos] + t[pos + 1:])
                 lv = t[pos]
             else:
                 rest = ()
@@ -10133,9 +10190,6 @@ class DataFrame:
         """
         from .series import Series
 
-        import sys
-
-        # pandas 顺序：Index 项在前，随后各列
         result: Dict[str, int] = {}
         if index:
             cached = getattr(self, "_cached_index_ref", None)
@@ -10798,14 +10852,6 @@ class DataFrame:
         :param na_rep: 缺失值显示字符串
         :param float_format: 浮点格式化 callable
         """
-        # pandas 3.x 已移除的参数，保留内部兼容本地变量
-        index_label = None
-        table_float = "table"
-        justify = None
-        hrules = None
-        multicol_align = "l"
-        multirow_align = "t"
-        repeat_rows = None
         cols = list(self._columns) if columns is None else list(columns)
 
         def _fmt(v):

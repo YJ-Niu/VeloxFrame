@@ -18,6 +18,7 @@ from ._internal._series_helpers import (  # noqa: F401
     _PySeries_filter,
     _dtype_to_str,
     _format_timedelta,
+    _guess_dtype_sample,
     _infer_dtype,
     _is_missing,
     _is_range_index,
@@ -187,9 +188,16 @@ class Series:
                 if td_items:
                     self._td_values = td_items
 
-        # 推断 dtype
+        # 推断 dtype（P2 快路径：抽样猜测 + 构造校验；回退：全量扫描推断）
+        inferred_inner = None
         if dtype is None:
-            dtype = _infer_dtype(values)
+            guess = _guess_dtype_sample(values)
+            if guess is not None:
+                try:
+                    inferred_inner = _PySeries(values, name, dtype=guess)
+                except TypeError:
+                    inferred_inner = None
+            dtype = guess if inferred_inner is not None else _infer_dtype(values)
 
         # 规范化 dtype：type 对象（如 np.uint8/bool/int）→ 字符串
         # Rust 层 _PySeries 要求 dtype: Option<&str>，不能接受 type 对象
@@ -205,7 +213,11 @@ class Series:
             values = [str(v) if v is not None else None for v in values]
 
         # 构造 Rust 端 Series (传递 dtype 以支持 category 等类型)
-        self._inner = _PySeries(values, name, dtype=dtype_str)
+        # P2：快推断已验证成功时复用 inferred_inner，避免二次构造
+        if inferred_inner is not None:
+            self._inner = inferred_inner
+        else:
+            self._inner = _PySeries(values, name, dtype=dtype_str)
 
         # 缓存 dtype
         if dtype is not None:
@@ -1614,30 +1626,50 @@ class Series:
         return CatAccessor(self)
 
     def isin(self, values) -> _PySeries:
-        """判断每个元素是否在 values 中 (pandas 参数名)。"""
-        # 快路径：int/float/bool/str 列 + list-like values → Rust 内核（零物化零重建）。
-        # float 列 values 含 NaN 时回退（内核 to_bits 位匹配会命中标准 NaN，
-        # 与旧 Python set 路径 nan 不命中的锁定行为不一致）。
+        """判断每个元素是否在 values 中 (pandas 参数名)。
+
+        pandas 3.1.1 语义（按列 dtype 分化）：
+        - int/float 列：None/NA 永不命中（float 列 None=NaN；int+None 列同 float 语义）；
+          NaN 命中 NaN（values 含 NaN 时 self 的 NaN 位为 True）。
+        - bool/str/object 列：pandas 对应列为 nullable/object，None 位置命中
+          （values 含 None 时 self 的 None 位为 True）。
+        """
         dt = self._dtype_str
         if dt in ("int64", "float64", "bool", "str"):
-            if isinstance(values, (set, frozenset)) or not isinstance(values, (list, tuple)):
-                values = list(values)
-            if dt == "float64" and any(
-                v is not None and isinstance(v, float) and v != v for v in values
-            ):
-                pass
-            else:
+            vals = values if isinstance(values, (list, tuple)) else list(values)
+            if dt in ("int64", "float64"):
+                # 数值列：None 永不命中 → 过滤（同时避免内核类型提取失败）
+                vals = [v for v in vals if v is not None]
+                if not vals:
+                    return Series(
+                        [False] * len(self),
+                        name=self.name,
+                        dtype="bool",
+                        index=self._index,
+                    )
+            elif any(v is None for v in vals):
+                # bool/str 列 values 含 None：内核 None→False 与 pandas（命中）不符 → 回退
+                vals = None
+            if vals is not None:
                 kern = {
                     "int64": "isin_i64",
                     "float64": "isin_f64",
                     "bool": "isin_bool",
                     "str": "isin_string",
                 }[dt]
-                r = getattr(self._inner, kern)(values)
+                r = getattr(self._inner, kern)(vals)
                 if r is not None:
                     return Series._from_inner(r, self._index, "bool")
         s = set(values)
-        out = [v in s for v in self.values]
+        if dt in ("int64", "float64"):
+            s.discard(None)  # 数值列：None 永不命中
+        has_nan = any(isinstance(x, float) and x != x for x in s)
+        if has_nan:
+            out = [
+                (v in s) or (isinstance(v, float) and v != v) for v in self.values
+            ]
+        else:
+            out = [v in s for v in self.values]
         return Series(out, name=self.name, index=self._index, dtype="bool")
 
     def between(self, left, right, inclusive: str = "both") -> _PySeries:

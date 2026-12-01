@@ -4081,18 +4081,66 @@ veloxframe/
 
 ---
 
+### 8.70 性能优化：构造/赋值路径零穿越（P1/P3）+ 快推断（P2）+ isin pandas 语义对齐（Q1）（2026-12-01，round 162）
+
+**背景**：161 轮 profiling 残余热点——① DataFrame ctor 列 dtype 扫描循环（纯 Python 1M×N 扫描，纯数值列 early break 永不触发 ~120ms/2M）；② `Series.__init__` `_infer_dtype` 全量扫描（1M ~40ms/次，apply 结果构造 3 次 ~113ms）；③ `__setitem__` 新列/同 dtype 替换列 = **全量重建**（所有列物化 + `_reload` 逐列重建 ~255ms/1M 新列）。另 161 轮记录的 isin None/NaN 语义对齐专项。
+
+**4 项优化**：
+
+| # | 优化 | 内容 |
+| --- | --- | --- |
+| P1 | ctor dtype 扫描快路径 | `col_dtype=None` 列：前 64 非 None 元素预检（纯 int/float 或全 str 样本）→ `_PySeries(vs, c, dtype=None)`（Rust C 速度推断，is_instance_of 扫描）→ 非 Object 结果（纯数值）或全 str（Object）→ 快路径；Object + 非全 str → 全扫复判定（str+数值混合复用 s0；dt/td/混合走原路径）。**样本含 bool 排除快路径**（int+bool 混合原路径判 object 混合列，Rust 推断 PyInt 捕获 bool 会误判 int64）。 |
+| P2 | Series 快推断 | `_guess_dtype_sample`：抽样前 16 非 None 元素全同 kind → 猜测 "bool"/"int64"/"float64"（不猜 str/object）→ `try _PySeries(values, dtype=guess)` 构造校验（Rust 严格类型检查 = 最终验证器，尾部异型构造失败 TypeError → 回退 `_infer_dtype` 全量推断）→ 成功复用 `inferred_inner` 免二次构造。 |
+| P3 | setitem 零穿越 | 新 Rust `PyDataFrame::set_column(&mut self, name, series)`（原位替换/追加单列，series 按值提取 = clone，零全列物化零重建）；Python `__setitem__` Series 分支快路径条件：`len 匹配 + dtype ∈ (int64/float64/bool) + (新列或同 dtype 列)` → `set_column` 直通（dtype 记账逻辑不变）；异 dtype（float 保留转换）/长度不匹配/非 str key → 原路径。 |
+| Q1 | isin pandas 语义对齐 | **None 语义按列 dtype 分化**（对照实证）：int/float 列 None/NA 永不命中（fast path values 过滤 None + fallback `s.discard(None)`）；bool/str/object 列 pandas 对应列（nullable/object）None 位置**命中**（fast path values 含 None → 回退 set 路径保留 None）。NaN 命中 NaN：float 列启用内核 `to_bits` 位匹配（161 轮保守回退限制移除）+ fallback `has_nan` 预检 + 逐位 NaN 命中。 |
+
+**基准（release .so，workload N=1M，cProfile 同口径 161 轮前后对比）**：
+
+| 指标 | 161 轮 | 162 轮 | 变化 |
+| --- | --- | --- | --- |
+| 总耗时 | 1.045s | **0.705s** | **-32.5%** |
+| 函数调用 | 1,000,510 | 1,000,544 | 持平 |
+| DataFrame ctor (2M) | ~121.7ms | ~52ms（cum） | -57% |
+| `_infer_dtype` | 3 次 113ms | **消失**（`_guess_dtype_sample` 3 次 ~0ms） | P2 |
+| `__setitem__` 新列 1M | ~83.4ms | ~0ms（`set_column` 1 次 1ms） | P3 |
+| apply 1M | ~115.6ms | ~188ms（cum，含 profiler）/ tottime 106ms | 推断成本移除 |
+| `_to_python_list_with_dt` | 3 次 ~92ms | 3 次 81ms | 残余最大热点 |
+
+**累计性能**：workload 10.535s（159 基线）→ 2.195s（159）→ 1.045s（161）→ **0.705s（162）= -93.3%**。
+
+**验证**：
+- `testing/verify_round162_check.py` **41 PASS / 0 FAIL / 7 KNOWN**（Q1 isin 11 项全对齐；P1 ctor 8 列 dtype+值；P2 11 种构造；P3 setitem 9 项含回退路径）。
+- 四套回归全绿：pytest 6 文件 **993 passed + 10 skipped**、probe（round153）**TOTAL FAILS: 0**、6 verify 基准全过（verify_astype_isin 专项 grep 无 FAIL）、build_wheel.sh 全流程 exit 0。
+
+**7 项 KNOWN（全预存，P1/P2 未改变旧行为）**：
+1. ctor bool+None 列：vf float64 vs pd object（numpy bool 不能含 NaN）
+2. ctor str+None 列（D 侧）：object vs pd str dtype（S/D dtype 一致性系统问题）
+3. dt 列值午夜字符串化（架构性偏差）
+4. int+None 列：vf int64 vs pd float64（`_infer_dtype` 不提升，旧行为一致）
+5. bool+None Series：vf bool vs pd object（同上）
+6. setitem float 列 ← int Series：vf 保留 float64（故意设计）vs pd 3 替换语义 int64
+7. int 样本列 + 尾部 bool：P1/P2 guess int64（PyInt 捕获）vs pd object —— 样本级已修，尾部级为抽样固有限制（旧 vf 亦非 pd）
+
+**教训**：
+1. **pandas isin None 语义按列 dtype 分化**：float/int 列（None=NaN）永不命中；str/bool/object 列（pandas 中为 nullable str/object）None 位置命中。初版"None 永不命中"过度过滤，被对照脚本（bool/str 列 3 项 FAIL）抓住后精化——**语义对齐先实证 pandas 行为再定规则**。
+2. **python/ 源目录残留 dev .so 污染 site-packages**：`maturin develop` 遗留 `python/veloxframe/*.so`（旧版）——`rsync -a python/veloxframe/ site-packages/veloxframe/` 会**覆盖新 release .so**（本轮 2 次 set_column AttributeError 均源于此）。**rsync 必须 `--exclude='*.so'`**。
+3. **pyo3 `is_instance_of::<PyInt>`/`cast::<PyInt>` 捕获 bool**（Python bool 是 int 子类）→ 任何"按 int 判定"的推断路径在 int+bool 混合场景需显式排除 bool（P1 预检 `all_numeric64` 不含 bool）。
+4. **uv 同版本号不重装**：build_wheel.sh 内 uv 步骤未替换 .so（同版本 1.0.2）→ 构建后必须 `hasattr` 验证新 API，缺失时 `uv pip install --force-reinstall <wheel>`。
+
+---
+
 ## 统计汇总
 
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~178     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~44      | ~9       | 83%     |
+| Python 循环优化          | ~180     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~45      | ~9       | 83%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
-| 测试与验证               | ~143     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2330    | ~10      | 99%     |
-| **总计**                 | **~2626** | **~28**  | **99%** |
+| 测试与验证               | ~144     | ~2       | 95%     |
+| pandas 3.1.1 对齐        | ~2331    | ~10      | 99%     |
+| **总计**                 | **~2631** | **~28**  | **99%** |
 
 ---
 

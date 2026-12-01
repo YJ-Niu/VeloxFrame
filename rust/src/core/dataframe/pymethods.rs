@@ -105,6 +105,19 @@ impl PyDataFrame {
         Ok(PyDataFrame { inner })
     }
 
+    /// 原位添加/替换单列（零穿越）：列存在则替换，不存在则追加。
+    /// 调用方须保证 series 长度与 nrows 一致（Python 侧校验）。
+    fn set_column(&mut self, name: &str, series: PySeries) {
+        let mut s = series.inner;
+        s.name = Some(name.to_string());
+        if let Some(i) = self.inner.columns.iter().position(|c| c == name) {
+            self.inner.data[i] = s;
+        } else {
+            self.inner.columns.push(name.to_string());
+            self.inner.data.push(s);
+        }
+    }
+
     // ---------- 缺失值 ----------
 
     fn dropna(&self, py: Python<'_>) -> Self {

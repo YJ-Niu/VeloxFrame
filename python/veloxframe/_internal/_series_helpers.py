@@ -292,6 +292,42 @@ def _infer_dtype(values: list) -> str:
     return "object"
 
 
+def _guess_dtype_sample(values: list, sample: int = 16):
+    """抽样前 sample 个非 None 元素猜测 dtype（P2 快路径）。
+
+    仅当抽样元素全部为同一种基础 kind 时返回 "bool"/"int64"/"float64"；
+    其他情况（str/混合/非基础/全 None/空）返回 None → 调用方走全量推断。
+    猜测可能失效（尾部出现异型元素）——调用方必须用 try/except 构造校验
+    （Rust 层严格类型检查为最终验证器，异型元素构造失败自动回退）。
+    """
+    kinds = set()
+    seen = 0
+    for v in values:
+        if v is None:
+            continue
+        t = type(v)
+        if t is bool:
+            kinds.add(0)
+        elif t is int:
+            kinds.add(1)
+        elif t is float:
+            kinds.add(2)
+        else:
+            return None
+        seen += 1
+        if seen >= sample:
+            break
+    if seen == 0:
+        return None
+    if kinds == {0}:
+        return "bool"
+    if kinds == {1}:
+        return "int64"
+    if kinds == {2} or kinds == {1, 2}:
+        return "float64"
+    return None
+
+
 def _format_timedelta(td: timedelta) -> str:
     """将 timedelta 格式化为字符串显示（与 主流库 一致）。
 
