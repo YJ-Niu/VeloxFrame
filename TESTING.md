@@ -115,10 +115,10 @@ NEW FAIL 即真实回归，退出码 1**。
 
 | 实现 | 总耗时（当前基线） | 函数调用数 |
 |---|---|---|
-| veloxframe | **0.481s** | 1,000,440 |
+| veloxframe | **0.447s** | 1,000,386 |
 | pandas 3.1.1 | **0.734s** | 4,003,211 |
 
-**通过判据**：`veloxframe 总耗时 < pandas 总耗时`（当前 1.53x 更快）。
+**通过判据**：`veloxframe 总耗时 < pandas 总耗时`（当前 1.64x 更快）。
 回归线：vf 单测 > 0.6s（较基线劣化 >20%）须用
 `.venv/bin/python testing/perf/perf_hotspots.py` 定位热点后处理。
 

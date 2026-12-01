@@ -4309,6 +4309,52 @@ replace/dropna/dot/mode/fillna 均在 pymethods 清单），根因 = Python 层�
 - dropna 0.76x：内核 dropna_with_index 本身 1.58ms/100k（~63ns/op）可查；
   基线为纯 Python 循环（免 index 重建）相对强
 
+### 8.75 workload 热点专项：5 处 Python 层优化（2026-12-01）
+
+**背景**：8.74 接线后重剖析 perf cProfile（vf 0.481s）：apply 0.109s（23%）、
+to_dict+genexpr 0.089s（19%）、_filter_mask 0.050s（11%）、_is_range_index
+0.018s（3.8%）、ctor 组 ~0.05s。
+
+**1. 优化实施（5 处，纯 Python 层，无 Rust 改动）**
+
+1. **apply 无缺失快路径**（109ms → 48ms，-56%）：`count()` 内核预判无缺失 →
+   直接 `[_f(v) for v in vals]`（免 1M 次 `v if v is not None else float("nan")`
+   分支 + 免 args/kwargs 解包）。**不早退**——func 逐元素返回 Series 时仍须走
+   组合 DataFrame 判定（回归教训：test_apply_dynamic_columns）
+2. **__getitem__ 布尔 Series 直传**（`s[mask]` 65.6ms → 12.9ms，4.4x）：
+   `self._filter_mask(key)` 直传（原 `list(key.values)` 先物化 1M bool list）
+3. **_filter_mask true_positions**：bool mask + 非 None index →
+   `mask._inner.true_positions()` 内核一趟拿 True 位置（免 1M bool 物化 +
+   zip 过滤）。**非 bool mask 回退 list 物化路径**（filter_series 内核对非
+   Bool 列处理与 Python 真值转换不一致——回归教训：int mask 语义）
+4. **_is_range_index O(1) 探针 + 实例指纹缓存**：首尾元素探针（非 RangeIndex
+   立即返回）；`_check_range_index` 实例缓存（对象同一性 + len 指纹，_index
+   换新对象即失效；已确认无 index 原地修改点）；4 调用点替换
+   （index property/__getitem__/__setitem__/sort_index）
+5. **缓存预热**：构造器默认 RangeIndex 分支 + `_from_inner(index=None)` 直接
+   置 `_cached_range_check`（免首次 1M 全扫，18ms → 0.02ms）
+
+**2. 性能结果**
+
+| 项 | 前 → 后 |
+|---|---|
+| perf vf 总耗时 | **0.481s → 0.447s**（-7.1%；1.64x vs pandas 0.734s） |
+| `s[mask]`（1M，bool Series） | 56.5ms → **12.9ms**（4.4x） |
+| apply（1M 无缺失） | 109ms → **48ms**（-56%） |
+| index 首次访问（1M 默认） | 18ms → **0.02ms** |
+
+**3. 验证（全绿）**
+
+- 993 passed + 10 skipped（apply 回归修复后全过）
+- `run_all_probes.py`：131 文件，TOTAL FAILS 13（已知 13/13），NEW FAILS: 0
+- round153：TOTAL FAILS: 0
+
+**4. 搁置（固有成本，非优化项）**
+
+- to_dict 0.089s：1M dict 条目物化是返回结构固有成本
+- apply 剩余 ~48ms：1M 次 Python lambda 调用固有（Rust 无法替代任意回调）
+- ctor 组 ~0.05s：1M list → Rust 提取固有（P1 快路径已做）
+
 ## 优先级排序
 
 ### P0 — 立即执行

@@ -516,7 +516,17 @@ def _is_range_index(index) -> bool:
     """判断 index 是否为默认的 RangeIndex (0, 1, 2, ...)。"""
     if not index:
         return True
-    return list(index) == list(range(len(index)))
+    n = len(index)
+    # O(1) 探针：典型非 RangeIndex（过滤/自定义索引）首尾不匹配立即返回，
+    # 免去 1M 级 list 双构建 + 逐元素比较
+    try:
+        if index[0] != 0 or index[n - 1] != n - 1:
+            return False
+        if n > 1 and index[1] != 1:
+            return False
+    except (IndexError, TypeError):
+        return False
+    return list(index) == list(range(n))
 
 
 # ---------------------------------------------------------------------------

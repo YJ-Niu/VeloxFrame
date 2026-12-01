@@ -292,6 +292,8 @@ class Series:
             self._index = list(index)
         else:
             self._index = list(range(len(values)))
+            # 默认 RangeIndex 已知，预热指纹缓存免首次 1M 全扫
+            self._cached_range_check = (self._index, len(values), True)
 
         # 频率信息（从 DatetimeIndex 等传入）
         self._freq: Optional[str] = (
@@ -375,7 +377,11 @@ class Series:
         s._period_freq = None
         s._td_values = None
         s._object_values = None
-        s._index = list(index) if index is not None else list(range(inner.size))
+        if index is not None:
+            s._index = list(index)
+        else:
+            s._index = list(range(inner.size))
+            s._cached_range_check = (s._index, inner.size, True)
         s._cached_index_ref = None
         s._index_name = getattr(index, "name", None) if index is not None else None
         s._freq = getattr(index, "_freq", None) if index is not None else None
@@ -445,7 +451,7 @@ class Series:
         # 优先返回缓存的 Index 对象引用，实现索引共享
         if self._cached_index_ref is not None:
             return self._cached_index_ref
-        if _is_range_index(self._index):
+        if self._check_range_index():
             result = RangeIndex(len(self._index))
         else:
             result = Index(self._index)
@@ -539,7 +545,7 @@ class Series:
 
     def __getitem__(self, key):
         # 自定义 index: 优先按 label 查找
-        if self._index is not None and not _is_range_index(self._index):
+        if self._index is not None and not self._check_range_index():
             if isinstance(key, (str, int, float, bool)):
                 try:
                     pos = self._index.index(key)
@@ -575,8 +581,9 @@ class Series:
             vals = [self.values[old_index_map[lbl]] for lbl in key]
             return Series(vals, name=self.name, index=list(key))
         if isinstance(key, Series):
-            # 布尔 Series mask
-            return self._filter_mask(list(key.values))
+            # 布尔 Series mask: 直传 Series 走 _filter_mask 快路径
+            # （免 1M bool list 物化 + 免 Vec<bool> 边界穿越）
+            return self._filter_mask(key)
         raise TypeError(f"Cannot index Series with {type(key).__name__}")
 
     def __setitem__(self, key, value):
@@ -599,7 +606,7 @@ class Series:
                 for i in indices:
                     self._inner.set_value(i, value)
             return
-        if self._index is not None and not _is_range_index(self._index):
+        if self._index is not None and not self._check_range_index():
             # 自定义 index: 按 label 查找
             if isinstance(key, (str, int, float, bool)):
                 try:
@@ -625,15 +632,31 @@ class Series:
         except (KeyError, IndexError):
             return default
 
+    def _check_range_index(self) -> bool:
+        """_index 是否为默认 RangeIndex（实例级指纹缓存，_index 换新对象即失效）。"""
+        idx = self._index
+        if idx is None:
+            return True
+        cached = getattr(self, "_cached_range_check", None)
+        if cached is not None and cached[0] is idx and cached[1] == len(idx):
+            return cached[2]
+        r = _is_range_index(idx)
+        self._cached_range_check = (idx, len(idx), r)
+        return r
+
     def _filter_mask(self, mask, preserve_dtype: bool = False) -> _PySeries:
         if len(mask) != len(self):
             raise ValueError(f"mask length {len(mask)} != series length {len(self)}")
-        # 快路径：mask 为 bool Series → filter_by_series 零穿越
+        # 快路径：mask 为 bool Series → filter_series 零穿越
         # （免 list 物化 + 免 Vec<bool> 边界穿越 + 免结果重建）
         if isinstance(mask, Series):
+            if mask._dtype_str != "bool":
+                # 非 bool mask: 保留既有语义（物化 list 走真值过滤）
+                return self._filter_mask(list(mask.values))
             if self._index is not None:
-                mask_vals = [bool(x) for x in mask.values]
-                new_index = [idx for idx, m in zip(self._index, mask_vals) if m]
+                # True 位置由 Rust 内核一趟扫描给出，免 1M bool 物化 + zip 过滤
+                positions = mask._inner.true_positions()
+                new_index = [self._index[p] for p in positions]
             else:
                 new_index = None
             r = self._inner.filter_series(mask._inner)
@@ -2237,7 +2260,17 @@ class Series:
 
         # 对齐 主流库 3.1.1: 缺失值以 NaN 参与计算、字符串 func 属性查找、
         # func 异常向上传播、**kwargs 透传给 func
-        if isinstance(func, str):
+        # 无缺失列快路径: 免逐元素 None 检查与 float("nan") 分支
+        # （count 为 Rust 内核单次扫描，远快于 1M 次 Python 分支判断）；
+        # 不早退——func 逐元素返回 Series 时仍须走下方组合 DataFrame 判定
+        try:
+            _no_na = self._inner.count() == len(self)
+        except Exception:
+            _no_na = False
+        if _no_na and not args and not kwargs:
+            _f = func
+            out = [_f(v) for v in self.values]
+        elif isinstance(func, str):
             def _str_call(v):
                 x = v if v is not None else float("nan")
                 try:
@@ -3250,7 +3283,7 @@ class Series:
         # 尝试调用 Rust 层加速（仅在默认 RangeIndex 时）
         # Rust 层 sort_index: ascending=True 保持原顺序，ascending=False 反转
         # 对默认 RangeIndex 而言，按索引值排序等价于保持/反转原顺序
-        if _is_range_index(self._index) and key is None:
+        if self._check_range_index() and key is None:
             try:
                 new_inner = self._inner.sort_index(ascending=ascending)
                 new_values = list(new_inner.values)
