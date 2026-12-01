@@ -4154,6 +4154,32 @@ veloxframe/
 3. **`| tail` 掩盖退出码**：`build_wheel.sh | tail` 的管道退出码 = tail 的 0——构建失败（post-build test failed）被掩盖；判构建成败看输出文本（"all post-build tests passed" / "Error: post-build test failed"）或不用管道过滤。
 4. **namedtuple 类名可中文**：`namedtuple("主流库", fields)` 合法（Unicode 字母标识符），repr 显示 `主流库(index=0, ...)`。
 
+### 8.72 性能优化：dt 检测下沉（R2）+ DataFrame 过滤零穿越（R1）（2026-12-01，round 163）
+
+**R2：dt/td 检测下沉 Rust（消除 `_to_python_list_with_dt` 的 Python 全扫残余）**：
+- 新 `#[pyfunction] detect_dt_types(values) -> (bool, bool)`（rust/src/core/series/mod.rs，C 速度 `is_instance_of::<PyDate/PyDelta>` 扫描 + 双命中早退，lib.rs 注册）。
+- `_to_python_list_with_dt`（_series_helpers.py）替换 161 B 快路径：原「纯基础类型 list（Python identity 全扫 ~25ms/1M）」→ `detect_dt_types(data)`（C 速度 ~6ms/1M），无 dt/td → 直接返回原 list（零 Python 扫描）。
+- **比旧条件更宽且安全**（旧 = 全 None/int/float/str/bool；新 = 无 date/datetime/timedelta，isinstance 语义）：int 子类/非基础非 dt 类型也走快路径（下游只读安全，161 已证）；date 元素命中 PyDate（datetime 是 date 子类，一并命中）→ 原全扫（ISO 转换）✓。
+- **零行为变化**：dt/td/混合 list 照走原全扫（转换/tz 收集/td_items 回填）；纯 int/float/str/bool/None 快路径完全等价。
+
+**R1：DataFrame bool Series 过滤零穿越（filter_rows_series + true_positions + `_from_inner` 合并）**：
+- 旧路径（`_filter_with_mask`）开销：① `__getitem__` 把 Series mask 物化成 list（1M bool ~30ms）；② `mask_bool` 再物化一次；③ 逐列 `filter_series(...).values` 物化（4M）；④ ctor 全量重建（重推断 dtype）。
+- 新 Rust API：`PyDataFrame::filter_rows_series(&self, mask: &PySeries) -> PyResult<Self>`（dataframe/pymethods.rs，Bool 列→Vec<bool>→既有 `DataFrame::filter_rows`，GIL detach）；`PySeries::true_positions<'a>(py) -> PyResult<Bound<'a, PyList>>`（series/pymethods.rs，Bool True 位置，C 速度 ~5ms/1M）。
+- Python 接线：`__getitem__` 直传 Series（不物化）；`_filter_with_mask` bool Series 快路径 = `true_positions` + `filter_rows_series` + `_from_inner(new_inner, index, src=self, positions)`；new_index：`if not self._index_explicit: list(positions) else [self._index[i] for i in positions]`（默认索引零成本）。
+- **既有 1 参版 `DataFrame._from_inner` 合并**（见教训 1）：加默认值参数 `index=None, src=None, positions=None`（既有 5 处调用行为不变）；src 给定时继承 `_col_dtypes/_col_categories/_col_object_values`（混合列原始值按 positions 过滤）/索引元数据。
+- **附带修复（预存 gap）**：dt/td 列过滤后 dtype 不再降为 object——旧路径 ctor 重建（ISO 字符串→推断 object），pandas 保留 datetime64[us]；新路径继承 `_col_dtypes` → **对齐 pandas**（163 对照 `filter dt 列 dtype 继承` PASS）。
+- to_dict genexpr（4 次 0.063s）：`into(zip(...))` 已 C 级，1M dict 条目为固有物化成本（与 pandas 同量级）→ 不优化（记录）。
+
+**基准（release .so，workload N=1M，cProfile 总耗时同口径）**：总耗时 **0.705s → 0.539s（-23.5%）**，累计 10.535s → 0.539s = **-94.9%**；调用 1,000,544 → 1,000,440（持平）。`detect_dt_types` 2 次 0.012s（进 top）；`_to_python_list_with_dt` 出 top（81ms → top15 外）；DF ctor 0.052 → 0.044s；df filter 1M 主路径 = `filter_rows_series`（Rust 4×1M ~30ms）+ `true_positions`（~5ms）+ `_from_inner`（~0ms）。
+
+**验证（全绿）**：`testing/verify_round163_check.py` **29 PASS / 0 FAIL / 5 KNOWN**（KNOWN 全预存：date/td 格式化、int+None、int+dt 混合、td 前导零）；993 全绿（864+25+48+19+17+20 + 10sk）+ probe **TOTAL FAILS: 0**；161 对照（4 预存 DIFF + 1 KNOWN）/ 162 对照 **41/0/7**；6 verify 基准全过；fmt/clippy 过；build_wheel.sh release 重建 + 安装 + 内置测试全绿。
+
+**教训**：
+1. **同名方法重定义陷阱**：dataframe.py :4804 既有 1 参版 `DataFrame._from_inner`（`# noqa 811` 表明故意重定义），新增定义在前（:418）被**后定义覆盖**（Python 类体 last-wins）→ 运行期 `unexpected keyword argument 'index'`。新增方法前必须 `grep -n "def <名>"` 全文件查重（160 轮教训在 163 轮违反——同名方法相距 :418/:4804，非相邻，grep 是唯一可靠手段）。
+2. **`PyDataFrame.nrows` 是 property 非方法**（`'int' object is not callable`）：pyo3 暴露风格须实证（`inner.nrows` 无括号；`columns` 返回 PyList 须 `list(inner.columns)` 调用）——不能按名字推断调用形式。
+3. **快路径接线须端到端实证生效**：R1 初版在 `_filter_with_mask` 内实现快路径，但上游 `__getitem__` 把 Series mask 物化成 list → 条件 `isinstance(mask, Series)` 永假 → 快路径从未生效（values 正确但 dtype 继承失效）。**接线后须实测快路径特征输出**（此处 `_col_dtypes` 继承），不能只靠值等价判断（慢路径值也等价）。
+4. **零穿越快路径兼作语义修复**：R1 `_from_inner` src 继承使 dt/td 列过滤后保留 dtype（旧路径降 object）——零穿越重建（绕开 ctor 重推断）顺带修复预存 gap；此类变更验证须专门列「行为改进点」对照项（163 对照 `filter dt 列 dtype 继承`）。
+
 ---
 
 ## 统计汇总
@@ -4161,13 +4187,13 @@ veloxframe/
 | 类别                     | 已完成 ✓ | 待开发 ☐ | 完成率  |
 | ------------------------ | -------- | -------- | ------- |
 | 薄 Python 层 + 参数完整  | ~60      | ~2       | 97%     |
-| Python 循环优化          | ~180     | ~3       | 98%     |
-| Rust 层高性能 + 内存安全 | ~45      | ~9       | 83%     |
+| Python 循环优化          | ~181     | ~3       | 98%     |
+| Rust 层高性能 + 内存安全 | ~48      | ~9       | 84%     |
 | 分目录组织               | ~11      | ~0       | 100%    |
 | 扩展功能                 | ~20      | ~0       | 100%    |
 | 测试与验证               | ~144     | ~2       | 95%     |
-| pandas 3.1.1 对齐        | ~2331    | ~10      | 99%     |
-| **总计**                 | **~2631** | **~28**  | **99%** |
+| pandas 3.1.1 对齐        | ~2332    | ~10      | 99%     |
+| **总计**                 | **~2635** | **~28**  | **99%** |
 
 ---
 

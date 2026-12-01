@@ -33,7 +33,7 @@ pub mod window;
 
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
-use pyo3::types::{PyBool, PyBoolMethods, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyBoolMethods, PyDate, PyDelta, PyFloat, PyInt, PyList, PyString};
 use std::collections::HashMap;
 
 use crate::core::dtype::{CategoricalData, ColumnData, DType};
@@ -197,6 +197,29 @@ impl PySeries {
 
 /// 对输入值进行 factorize 编码 (类似 factorize)
 /// 返回 (codes, categories)
+/// 检测 list 是否含 datetime/date 或 timedelta 元素（R2，C 速度）。
+/// 返回 (has_dt_or_date, has_td)；isinstance 语义（datetime 是 date 子类，一并命中）。
+#[pyfunction]
+pub fn detect_dt_types(values: &Bound<'_, PyList>) -> (bool, bool) {
+    let mut has_dt = false;
+    let mut has_td = false;
+    for item in values.iter() {
+        if item.is_none() {
+            continue;
+        }
+        if !has_dt && item.is_instance_of::<PyDate>() {
+            has_dt = true;
+        }
+        if !has_td && item.is_instance_of::<PyDelta>() {
+            has_td = true;
+        }
+        if has_dt && has_td {
+            break;
+        }
+    }
+    (has_dt, has_td)
+}
+
 #[pyfunction]
 pub fn factorize<'py>(
     py: Python<'py>,

@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..veloxframe import _Series as _PySeries
+from ..veloxframe import detect_dt_types as _detect_dt_types
 
 if TYPE_CHECKING:
     from ..series import Series  # noqa: F401  # 类型注解使用
@@ -430,16 +431,12 @@ def _to_python_list_with_dt(data: Any):
         raise TypeError(f"Cannot convert {type(data).__name__} to Series")
 
     raw_list = data if isinstance(data, (list, tuple)) else list(data)
-    # 快路径：纯基础类型 list（无 datetime/timedelta，经单遍 identity 预检确认）
-    # → 直接返回原 list，省掉逐元素 append 复制（1M×13 次构造 ≈ 900 万 append）。
-    # 返回原 list 安全：下游只读（_PySeries 提取拷贝 / _infer_dtype 只读 /
-    # object 分支 list(values) 自行复制）。
+    # 快路径（R2）：Rust C 速度检测无 datetime/date/timedelta 元素 → 直接返回
+    # 原 list，省掉 Python 逐元素扫描/append 复制。返回原 list 安全：
+    # 下游只读（_PySeries 提取拷贝 / _infer_dtype 只读 / object 分支自行复制）。
     if type(data) is list:
-        for v in data:
-            t = type(v)
-            if not (v is None or t is int or t is float or t is str or t is bool):
-                break
-        else:
+        has_dt_r, has_td_r = _detect_dt_types(data)
+        if not has_dt_r and not has_td_r:
             return data, False, [], set(), data
     # 内联逐元素转换（消除闭包列表推导的逐元素函数调用开销）：
     # 常见基础类型直接 append，仅 datetime/timedelta 走转换，子类经 isinstance 回落

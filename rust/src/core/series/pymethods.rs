@@ -384,6 +384,24 @@ impl PySeries {
         PySeries { inner }
     }
 
+    /// bool Series 中为 True 的位置（0-based，None→false）。
+    fn true_positions<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyList>> {
+        let pos: Vec<usize> = match &self.inner.data {
+            ColumnData::Bool(v) => v
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.unwrap_or(false))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "true_positions requires a bool Series",
+                ));
+            }
+        };
+        PyList::new(py, pos)
+    }
+
     // ---------- 比较 (零穿越：返回 Bool Series；类型不支持返回 None，Python 回退/报错) ----------
 
     fn eq_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {

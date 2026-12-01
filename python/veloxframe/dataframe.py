@@ -1406,8 +1406,10 @@ class DataFrame:
         if isinstance(key, DataFrame):
             return self._filter_with_dataframe_mask(key)
         # list[bool] / Series -> 行 mask 过滤
+        # Series 直传（不物化 list）：_filter_with_mask 内部分派 bool Series
+        # 零穿越快路径 / 非 bool Series 回退物化慢路径
         if isinstance(key, Series):
-            return self._filter_with_mask(list(key.values))
+            return self._filter_with_mask(key)
         if isinstance(key, list) and all(isinstance(x, bool) for x in key):
             return self._filter_with_mask(key)
         # int 列名 -> 单列 (主流库 标签语义; 列名内部按 str 存储); 否则按行位置
@@ -1484,6 +1486,20 @@ class DataFrame:
     def _filter_with_mask(self, mask) -> "DataFrame":
         if len(mask) != self._nrows:
             raise ValueError(f"mask length {len(mask)} != nrows {self._nrows}")
+        if isinstance(mask, Series) and mask._dtype_str == "bool":
+            # 163 零穿越：Rust 行过滤 + True 位置 + _from_inner（免 mask 物化、
+            # 免逐列 .values 物化、免 ctor 全量重建；dtype 记账继承 → dt/td 列
+            # 过滤后保留原 dtype，对齐主流库）
+            positions = mask._inner.true_positions()
+            new_inner = self._inner.filter_rows_series(mask._inner)
+            new_index = (
+                list(positions)
+                if not self._index_explicit
+                else [self._index[i] for i in positions]
+            )
+            return DataFrame._from_inner(
+                new_inner, index=new_index, src=self, positions=positions
+            )
         cols = self._columns
         mask_inner = None
         if isinstance(mask, Series):
@@ -4739,22 +4755,52 @@ class DataFrame:
         return _read_sql(query, conn, **kwargs)
 
     @classmethod
-    def _from_inner(cls, inner) -> "DataFrame":
-        """从 Rust DataFrame 直接构造 Python DataFrame。"""
+    def _from_inner(
+        cls,
+        inner,
+        index: Optional[list] = None,
+        src: "DataFrame" = None,
+        positions: Optional[list] = None,
+    ) -> "DataFrame":
+        """从 Rust DataFrame 直接构造 Python DataFrame（零穿越包装）。
+
+        - 无参（既有 5 处调用）：默认 index + 空记账。
+        - src 给定（163 行过滤快路径）：继承 src 的 dtype/记账/索引元数据，
+          混合列原始值按 positions 过滤；dt/td 列过滤后保留原 dtype。
+        """
         cols = list(inner.columns)
         df = cls.__new__(cls)
         df._inner = inner
         df._columns = cols
-        df._raw_columns: List[Any] = list(cols)
+        df._raw_columns: List[Any] = (
+            list(src._raw_columns) if src is not None else list(cols)
+        )
         df._nrows = inner.nrows
-        df._index = list(range(df._nrows))
-        df._col_dtypes = {}
-        df._col_categories: Dict[str, list] = {}
-        df._index_name_val = None
-        df._index_names: Optional[list] = None
-        df._columns_name = None
-        df._col_object_values: Dict[str, list] = {}
+        df._index = list(range(df._nrows)) if index is None else index
+        df._index_explicit = index is not None
         df._cached_index_ref = None
+        if src is not None:
+            df._col_dtypes = dict(src._col_dtypes)
+            df._col_categories = {k: list(v) for k, v in src._col_categories.items()}
+            obj_vals = src._col_object_values
+            if positions is not None and obj_vals:
+                df._col_object_values = {
+                    c: [vals[i] for i in positions] for c, vals in obj_vals.items()
+                }
+            else:
+                df._col_object_values = {}
+            df._index_names = src._index_names
+            df._index_freq = src._index_freq
+            df._index_name_val = src._index_name_val
+            df._columns_name = src._columns_name
+        else:
+            df._col_dtypes = {}
+            df._col_categories: Dict[str, list] = {}
+            df._col_object_values: Dict[str, list] = {}
+            df._index_names: Optional[list] = None
+            df._index_freq = None
+            df._index_name_val = None
+            df._columns_name = None
         return df
 
     @classmethod

@@ -243,8 +243,8 @@ class Styler:
 
     @staticmethod
     def _mix_hex(a: str, b: str, t: float) -> str:
-        ai = tuple(int(a[i : i + 2], 16) for i in (1, 3, 5))
-        bi = tuple(int(b[i : i + 2], 16) for i in (1, 3, 5))
+        ai = tuple(int(a[i:i + 2], 16) for i in (1, 3, 5))
+        bi = tuple(int(b[i:i + 2], 16) for i in (1, 3, 5))
         mi = tuple(round(x + (y - x) * t) for x, y in zip(ai, bi))
         return "#%02x%02x%02x" % mi
 
@@ -344,7 +344,7 @@ class Styler:
         return f' style="{"; ".join(parts)}"' if parts else ""
 
     def _attr_str(self) -> str:
-        bits = [f' class="dataframe"', f' id="T_{self._uuid}"']
+        bits = [' class="dataframe"', f' id="T_{self._uuid}"']
         if self._table_attributes:
             bits.append(f" {self._table_attributes}")
         return "".join(bits)
