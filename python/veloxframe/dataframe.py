@@ -2741,9 +2741,35 @@ class DataFrame:
                 return self
             return DataFrame(new_data, index=self._index)
 
-        # 标量: 对每列单独调用 fillna（Python 层实现，避免 Rust 层跨边界类型不匹配）
-        # 注意：Rust 层 _PySeries.fillna 对 Object 列要求 value 必须是字符串，
-        # 对 Int64 列要求 value 必须是整数，此处统一用 Python 实现以兼容 value=0.0 等标量
+        # 标量: 快路径 - 无 limit → Rust 内核逐列 fillna（零穿越组装；
+        # 按列 dtype 归一 value：int 列收 int、float 列收 float、object 列收 str；
+        # 任何类型不匹配回退下方 Python 实现以兼容 value=0.0 等混合标量）
+        if limit is None:
+            try:
+                series_list = []
+                for c in self._columns:
+                    col = self._inner.get_column(c)
+                    d = col.dtype
+                    if d == "int64":
+                        v = int(value)
+                    elif d == "float64":
+                        v = float(value)
+                    elif d == "bool":
+                        v = bool(value)
+                    else:
+                        if not isinstance(value, str):
+                            raise TypeError
+                        v = value
+                    series_list.append(col.fillna(v))
+                new_inner = _DataFrame(list(self._columns), series_list)
+                if inplace:
+                    self._inner = new_inner
+                    return self
+                return DataFrame._from_inner(
+                    new_inner, index=self._index
+                )
+            except (TypeError, ValueError):
+                pass
         col_cache = self._cache_columns(self._columns)
         if limit is not None:
             # 限制填充数量 - 显式循环（涉及 fill_count 状态）

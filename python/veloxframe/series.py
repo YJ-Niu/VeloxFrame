@@ -375,7 +375,7 @@ class Series:
         s._period_freq = None
         s._td_values = None
         s._object_values = None
-        s._index = list(index) if index is not None else list(range(len(inner)))
+        s._index = list(index) if index is not None else list(range(inner.size))
         s._cached_index_ref = None
         s._index_name = getattr(index, "name", None) if index is not None else None
         s._freq = getattr(index, "_freq", None) if index is not None else None
@@ -1593,6 +1593,26 @@ class Series:
             except TypeError:
                 return False
 
+        # 快路径: 等长 + 同索引 + 同 dtype → Rust 内核（零穿越）
+        if (
+            isinstance(other, Series)
+            and len(self) == len(other)
+            and self._dtype_str == other._dtype_str
+            and (
+                (self._index is None and other._index is None)
+                or self._index is other._index
+                or (
+                    self._index is not None
+                    and other._index is not None
+                    and self._index == other._index
+                )
+            )
+        ):
+            r = self._inner.combine_first(other._inner)
+            if r is not None:
+                return Series._from_inner(
+                    r, self._index, dtype_str=self._dtype_str
+                )
         self_index = (
             list(self._index) if self._index is not None else list(range(len(self)))
         )
@@ -2360,6 +2380,38 @@ class Series:
             else:
                 raise TypeError("regex replace requires str or dict patterns")
         else:
+            # 快路径: 数值/bool 列 + value 非 None → Rust 内核（零穿越；
+            # str 列 / 缺失值替换 / 内核不支持的组合回退下方 Python 路径）
+            if value is not None and self._dtype_str in (
+                "int64",
+                "float64",
+                "bool",
+            ):
+                if not isinstance(to_replace, (list, tuple, dict)):
+                    r = self._inner.replace_scalar(str(to_replace), str(value))
+                elif isinstance(to_replace, dict):
+                    r = self._inner.replace_dict(
+                        [(str(k), str(v)) for k, v in to_replace.items()]
+                    )
+                elif isinstance(value, (list, tuple)):
+                    if len(to_replace) != len(value):
+                        raise ValueError(
+                            "to_replace and value must have the same length"
+                        )
+                    r = self._inner.replace_dict(
+                        [(str(k), str(v)) for k, v in zip(to_replace, value)]
+                    )
+                else:
+                    r = self._inner.replace_dict(
+                        [(str(k), str(value)) for k in to_replace]
+                    )
+                if r is not None:
+                    if inplace:
+                        self._inner = r
+                        return self
+                    return Series._from_inner(
+                        r, self._index, dtype_str=self._dtype_str
+                    )
             # 形式 1: scalar
             if not isinstance(to_replace, (list, tuple, dict)):
                 out = [value if v == to_replace else v for v in self.values]
@@ -2539,6 +2591,13 @@ class Series:
                 self.values, name=self.name, dtype=dtype_str, index=self._index
             )
 
+        # 快路径: 数值列转换 → Rust 内核（零穿越，免 values 物化/重建）
+        # str 列（可能解析失败，保留 errors 语义）与 category 走下方路径
+        if self._dtype_str in ("int64", "float64", "bool"):
+            r = self._inner.astype(dtype_str)
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=dtype_str)
+
         vals = []
         try:
             if target in (
@@ -2707,10 +2766,10 @@ class Series:
         thresh = None  # 主流库 3.x 已移除 thresh 参数，保留内部兼容
         if how is None:
             how = "any"
-        values = self.values
-        index = self._index or list(range(len(values)))
+        index = self._index
 
         if thresh is not None:
+            values = self.values
             # thresh 模式: 保留至少 thresh 个非 NaN 值
             non_null_count = sum(1 for v in values if v is not None)
             if non_null_count < thresh:
@@ -2724,8 +2783,21 @@ class Series:
             return self if inplace else self.copy()
 
         if how == "any":
-            mask = [v is not None for v in values]
+            # 快路径: Rust 内核（零穿越 + 保留位置回查 index）
+            inner_r, positions = self._inner.dropna_with_index()
+            idx_src = index if index is not None else list(range(len(self)))
+            if ignore_index:
+                new_index = list(range(len(positions)))
+            else:
+                new_index = [idx_src[p] for p in positions]
+            if inplace:
+                self._inner = inner_r
+                self._index = new_index
+                self._cached_index_ref = None
+                return None
+            return Series._from_inner(inner_r, new_index, dtype_str=self._dtype_str)
         elif how == "all":
+            values = self.values
             mask = [True] * len(values)  # Series 不会全是 NaN 除非全是
             if all(v is None for v in values):
                 mask = [False] * len(values)
@@ -3231,6 +3303,25 @@ class Series:
         :param axis: 轴 (占位, Series 仅 0)
         :param inplace: 是否原地修改
         """
+        # 快路径: 数值列 → Rust 内核（零穿越）
+        if self._dtype_str in ("int64", "float64"):
+            r = self._inner.clip(
+                None if lower is None else float(lower),
+                None if upper is None else float(upper),
+                lower is not None
+                and isinstance(lower, int)
+                and not isinstance(lower, bool),
+                upper is not None
+                and isinstance(upper, int)
+                and not isinstance(upper, bool),
+            )
+            if r is not None:
+                result = Series._from_inner(r, self._index, dtype_str=self._dtype_str)
+                if inplace:
+                    self._inner = result._inner
+                    self._dtype_str = result._dtype_str
+                    return self
+                return result
         out = [
             (
                 None
@@ -4544,7 +4635,7 @@ class Series:
             inner = self._inner.mode()
             if inner is None:
                 return Series([])
-            return Series(inner.values, name=self.name)
+            return Series._from_inner(inner, None, dtype_str=self._dtype_str)
         from collections import Counter
 
         values = self.values
@@ -5012,6 +5103,11 @@ class Series:
                 raise TypeError("cannot shift with freq on non-datetime index")
             new_idx = [v + step for v in idx]
             return Series(list(self.values), name=self.name, index=new_idx)
+        # 快路径: fill_value 缺省 → Rust 内核（零穿越；fill 固定 None 与缺省一致）
+        if fill_value is None:
+            r = self._inner.shift(periods)
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         values = self.values
         n = len(values)
         out: list = [fill_value] * n
@@ -5028,6 +5124,11 @@ class Series:
         """计算相邻元素的差。
         :param periods: 间隔位数
         """
+        # 快路径: 数值列 + periods≠0 → Rust 内核（零穿越；
+        # datetime 列/periods==0 语义不同，走下方路径）
+        if periods != 0 and self._dtype_str in ("int64", "float64"):
+            r = self._inner.diff(periods)
+            return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         from datetime import datetime as _dt, timedelta as _td
 
         values = self.values
@@ -5216,6 +5317,11 @@ class Series:
             raise TypeError(
                 f"cumsum() got an unexpected keyword argument '{next(iter(kwargs))}'"
             )
+        # 快路径: skipna=True 数值列 → Rust 内核（零穿越）
+        if skipna and self._dtype_str in ("int64", "float64"):
+            r = self._inner.cumsum()
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         from itertools import accumulate
 
         values = self.values
@@ -5255,6 +5361,11 @@ class Series:
             raise TypeError(
                 f"cumprod() got an unexpected keyword argument '{next(iter(kwargs))}'"
             )
+        # 快路径: skipna=True 数值列 → Rust 内核（零穿越）
+        if skipna and self._dtype_str in ("int64", "float64"):
+            r = self._inner.cumprod()
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         from itertools import accumulate
 
         values = self.values
@@ -5292,6 +5403,11 @@ class Series:
             raise TypeError(
                 f"cummax() got an unexpected keyword argument '{next(iter(kwargs))}'"
             )
+        # 快路径: skipna=True 数值列 → Rust 内核（零穿越）
+        if skipna and self._dtype_str in ("int64", "float64"):
+            r = self._inner.cummax()
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         from itertools import accumulate
 
         values = self.values
@@ -5330,6 +5446,11 @@ class Series:
             raise TypeError(
                 f"cummin() got an unexpected keyword argument '{next(iter(kwargs))}'"
             )
+        # 快路径: skipna=True 数值列 → Rust 内核（零穿越）
+        if skipna and self._dtype_str in ("int64", "float64"):
+            r = self._inner.cummin()
+            if r is not None:
+                return Series._from_inner(r, self._index, dtype_str=self._dtype_str)
         from itertools import accumulate
 
         values = self.values
@@ -5827,14 +5948,18 @@ class Series:
         if (
             isinstance(other, Series)
             and len(self) == len(other)
-            and self._dtype_str in ("int64", "bool")
+            and self._dtype_str in ("int64", "float64", "bool")
             and other._dtype_str in ("int64", "float64", "bool")
         ):
             r = self._inner.dot_series(other._inner)
             if r is not None:
                 return r
         elif isinstance(other, (list, tuple)):
-            if len(self) == len(other) and self._dtype_str in ("int64", "bool"):
+            if len(self) == len(other) and self._dtype_str in (
+                "int64",
+                "float64",
+                "bool",
+            ):
                 # dot_list 直接从 PyList 提取融合计算（None 跳过；str/complex 等
                 # 非数值元素返回 None → 回退，与旧行为一致），免中间 Series 构造
                 r = self._inner.dot_list(
