@@ -293,21 +293,22 @@ impl Series {
     // ---------- 累积运算 ----------
 
     /// 累积求和。仅 Int64/Float64 列加速；其他列返回 None。
-    /// None 位置保持当前累积值不变（前导 None 返回 None，匹配 主流库 skipna=True 行为）。
+    /// None 位置输出 None（前导/中间 None 均保持缺失，匹配 主流库 skipna=True 行为）。
     pub fn cumsum(&self) -> Option<Series> {
         let data = match &self.data {
             ColumnData::Int(v) => {
                 let mut acc: Option<i64> = None;
                 let result: Vec<Option<i64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.wrapping_add(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Int(result)
@@ -316,14 +317,15 @@ impl Series {
                 let mut acc: Option<f64> = None;
                 let result: Vec<Option<f64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a + val,
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Float(result)
@@ -337,21 +339,22 @@ impl Series {
     }
 
     /// 累积乘积。仅 Int64/Float64 列加速；其他列返回 None。
-    /// None 位置保持当前累积值不变（前导 None 返回 None）。
+    /// None 位置输出 None（前导/中间 None 均保持缺失）。
     pub fn cumprod(&self) -> Option<Series> {
         let data = match &self.data {
             ColumnData::Int(v) => {
                 let mut acc: Option<i64> = None;
                 let result: Vec<Option<i64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.wrapping_mul(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Int(result)
@@ -360,14 +363,15 @@ impl Series {
                 let mut acc: Option<f64> = None;
                 let result: Vec<Option<f64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a * val,
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Float(result)
@@ -381,21 +385,22 @@ impl Series {
     }
 
     /// 累积最小值。仅 Int64/Float64 列加速；其他列返回 None。
-    /// None 跳过（不影响累积值）。
+    /// None 跳过累积（不影响 acc），但输出位置保持 None。
     pub fn cummin(&self) -> Option<Series> {
         let data = match &self.data {
             ColumnData::Int(v) => {
                 let mut acc: Option<i64> = None;
                 let result: Vec<Option<i64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.min(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Int(result)
@@ -404,14 +409,15 @@ impl Series {
                 let mut acc: Option<f64> = None;
                 let result: Vec<Option<f64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.min(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Float(result)
@@ -425,21 +431,22 @@ impl Series {
     }
 
     /// 累积最大值。仅 Int64/Float64 列加速；其他列返回 None。
-    /// None 跳过（不影响累积值）。
+    /// None 跳过累积（不影响 acc），但输出位置保持 None。
     pub fn cummax(&self) -> Option<Series> {
         let data = match &self.data {
             ColumnData::Int(v) => {
                 let mut acc: Option<i64> = None;
                 let result: Vec<Option<i64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.max(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Int(result)
@@ -448,14 +455,15 @@ impl Series {
                 let mut acc: Option<f64> = None;
                 let result: Vec<Option<f64>> = v
                     .iter()
-                    .map(|x| {
-                        if let Some(val) = x {
+                    .map(|x| match x {
+                        Some(val) => {
                             acc = Some(match acc {
                                 Some(a) => a.max(*val),
                                 None => *val,
                             });
+                            Some(acc.unwrap())
                         }
-                        acc
+                        None => None,
                     })
                     .collect();
                 ColumnData::Float(result)
@@ -940,6 +948,15 @@ impl Series {
         if n == 0 {
             return Some(0.0);
         }
+        // NaN 传播 (主流库 dot: 任一侧含 NaN 结果为 NaN)
+        let self_has_nan = matches!(&self.data, ColumnData::Float(v)
+            if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
+        let other_has_nan = (0..n)
+            .into_par_iter()
+            .any(|i| matches!(other[i], Some(y) if y.is_nan()));
+        if self_has_nan || other_has_nan {
+            return Some(f64::NAN);
+        }
         let result = match &self.data {
             ColumnData::Int(v) => (0..n)
                 .into_par_iter()
@@ -951,7 +968,7 @@ impl Series {
             ColumnData::Float(v) => (0..n)
                 .into_par_iter()
                 .map(|i| match (v[i], other[i]) {
-                    (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => x * y,
+                    (Some(x), Some(y)) => x * y,
                     _ => 0.0,
                 })
                 .sum(),
@@ -971,8 +988,7 @@ impl Series {
     ///
     /// - Int64/Float64/Bool 列的任意组合加速；String/Categorical 返回 None。
     /// - 长度不匹配返回 None（由 Python 层抛 ValueError）。
-    /// - Float 侧跳过 NaN（与 :meth:`dot_f64` 一致）；Python 层对含 NaN 语义敏感
-    ///   的 Float 组合自行回退。
+    /// - Float 侧传播 NaN（主流库 dot 语义：任一侧含 NaN 结果为 NaN）。
     pub fn dot_series(&self, other: &Series) -> Option<f64> {
         if self.len() != other.len() {
             return None;
@@ -980,6 +996,14 @@ impl Series {
         let n = self.len();
         if n == 0 {
             return Some(0.0);
+        }
+        // NaN 传播 (主流库 dot: 任一侧含 NaN 结果为 NaN)
+        let self_has_nan = matches!(&self.data, ColumnData::Float(v)
+            if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
+        let other_has_nan = matches!(&other.data, ColumnData::Float(v)
+            if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
+        if self_has_nan || other_has_nan {
+            return Some(f64::NAN);
         }
         let result = match (&self.data, &other.data) {
             (ColumnData::Int(a), ColumnData::Int(b)) => (0..n)
@@ -992,21 +1016,21 @@ impl Series {
             (ColumnData::Int(a), ColumnData::Float(b)) => (0..n)
                 .into_par_iter()
                 .map(|i| match (a[i], b[i]) {
-                    (Some(x), Some(y)) if !y.is_nan() => x as f64 * y,
+                    (Some(x), Some(y)) => x as f64 * y,
                     _ => 0.0,
                 })
                 .sum(),
             (ColumnData::Float(a), ColumnData::Int(b)) => (0..n)
                 .into_par_iter()
                 .map(|i| match (a[i], b[i]) {
-                    (Some(x), Some(y)) if !x.is_nan() => x * y as f64,
+                    (Some(x), Some(y)) => x * y as f64,
                     _ => 0.0,
                 })
                 .sum(),
             (ColumnData::Float(a), ColumnData::Float(b)) => (0..n)
                 .into_par_iter()
                 .map(|i| match (a[i], b[i]) {
-                    (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => x * y,
+                    (Some(x), Some(y)) => x * y,
                     _ => 0.0,
                 })
                 .sum(),
@@ -1034,14 +1058,14 @@ impl Series {
             (ColumnData::Bool(a), ColumnData::Float(b)) => (0..n)
                 .into_par_iter()
                 .map(|i| match (a[i], b[i]) {
-                    (Some(x), Some(y)) if !y.is_nan() => (x as i64 as f64) * y,
+                    (Some(x), Some(y)) => (x as i64 as f64) * y,
                     _ => 0.0,
                 })
                 .sum(),
             (ColumnData::Float(a), ColumnData::Bool(b)) => (0..n)
                 .into_par_iter()
                 .map(|i| match (a[i], b[i]) {
-                    (Some(x), Some(y)) if !x.is_nan() => x * (y as i64 as f64),
+                    (Some(x), Some(y)) => x * (y as i64 as f64),
                     _ => 0.0,
                 })
                 .sum(),

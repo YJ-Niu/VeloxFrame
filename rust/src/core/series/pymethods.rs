@@ -1842,6 +1842,15 @@ impl PySeries {
                 Err(_) => return None,
             }
         }
+        // NaN 传播 (主流库 dot: 任一侧含 NaN 结果为 NaN)
+        let self_has_nan = matches!(&self.inner.data, ColumnData::Float(v)
+            if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
+        let other_has_nan = (0..n)
+            .into_par_iter()
+            .any(|i| matches!(vals[i], Some(y) if y.is_nan()));
+        if self_has_nan || other_has_nan {
+            return Some(f64::NAN);
+        }
         let result = match &self.inner.data {
             ColumnData::Int(a) => (0..n)
                 .filter_map(|i| match (a[i], vals[i]) {
@@ -1851,7 +1860,7 @@ impl PySeries {
                 .sum(),
             ColumnData::Float(a) => (0..n)
                 .filter_map(|i| match (a[i], vals[i]) {
-                    (Some(x), Some(y)) if !x.is_nan() && !y.is_nan() => Some(x * y),
+                    (Some(x), Some(y)) => Some(x * y),
                     _ => None,
                 })
                 .sum(),

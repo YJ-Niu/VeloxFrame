@@ -4253,6 +4253,62 @@ veloxframe/
 - DF 侧其余 `_index` 修改点（droplevel/swaplevel 外 20+ 处）同类缓存
   遮蔽潜在风险（S 侧已全部修复；D 侧未暴露于探针）
 
+### 8.74 ≈1x 提速方法接线专项：12 方法 Rust 内核接线 + 2 内核语义修复（2026-12-01）
+
+**背景**：6 verify 脚本中多方法加速比 ≈1（Rust ≈ 纯 Python）。排查发现
+**对应 Rust 内核全部已存在**（astype/clip/cum*/shift/diff/combine_first/
+replace/dropna/dot/mode/fillna 均在 pymethods 清单），根因 = Python 层未接线
+（纯 Python 3 趟：values 穿越 + 循环 + Series 重建）。
+
+**1. Python 层接线（13 处，零穿越 `_from_inner` 包装）**
+
+| 方法 | 加速比 前→后 | 接线条件（不满足 = 回退原 Python 路径） |
+|---|---|---|
+| astype | 1.14x/1.07x → **24.28x/12.45x** | int/float/bool 列（str 列可能解析失败，保 errors 语义） |
+| clip | 1.13x → **28.34x** | int/float 列（lower/upper_is_int 保持 int 语义） |
+| cumsum | 1.00x → **19.43x** | skipna=True + int/float 列 |
+| cumprod/cummin/cummax | 同上 | 同 cumsum |
+| shift | 1.08x → **19.06x** | fill_value 缺省（内核 fill 固定 None） |
+| diff | 0.93x → **12.81x** | int/float 列 + periods≠0（dt 列/periods=0 语义不同） |
+| combine_first | 0.21x → **3.95x** | 等长 + 同索引 + 同 dtype |
+| replace（标量/列表/字典） | 0.60x/0.70x → **4.68x/0.71x** | int/float/bool 列 + value≠None |
+| dropna（how="any"） | 0.30x → **0.76x** | 默认 how（dropna_with_index + 保留位置回查 index；values 惰性物化） |
+| dot（Series/list） | 0.03x（list vs Series 对比） | 快路径条件扩至 float 列（内核本已支持） |
+| mode | （已接线但物化） | `inner.values` 物化+重建 → `_from_inner` 零穿越 |
+| DF.fillna（标量） | 0.57x → **11.28x** | limit=None + 全列类型化（value 按列 dtype 归一：int→int/float→float/bool→bool/object→str；任一不匹配整体回退） |
+
+- 顺带修 `Series._from_inner(index=None)` 潜伏 bug：`len(inner)`（Rust 对象无
+  len）→ `inner.size`
+- inplace 变体随各方法一并接线（dropna/clip/replace/DF.fillna）
+
+**2. Rust 内核语义修复（2 项，接线时实证暴露的既有 bug）**
+
+1. **cumsum/cumprod/cummin/cummax None 语义**：原实现 None 位置输出携带累积值
+   （如 [1,2,None,4] → [1,3,**3**,7]）；修复为 None 位置输出 None（累积跳过
+   该位置但输出保持缺失），对齐主流库 skipna=True。修 8 闭包（4 函数 × Int/Float）
+2. **dot NaN 传播（dot_series/dot_f64/dot_list 三入口）**：原实现跳过 NaN
+   位置贡献 0（如 [1,nan,3]·[10,20,30] = 100.0）；修复为预扫描 NaN → 返回
+   NaN（对齐主流库 dot 语义）。int/bool 列 None 位置跳过语义不变
+   （历史约定，pandas int64 无缺失）
+
+**3. 验证（全绿）**
+
+- build（fmt/clippy/release/smoke/6 verify/993）：`all post-build tests passed.`
+  （含 dot NaN 传播断言）
+- `run_all_probes.py`：131 文件，TOTAL FAILS 13（已知 13/13），NEW FAILS: 0
+- round153：TOTAL FAILS: 0
+- perf vf：**0.481s**（0.504s → -4.6%；workload 含 cumsum/astype 等改走 Rust
+  内核；回归线仍 >0.6s）vs pandas 0.734s = **1.53x**（原 1.45x）
+
+**4. 低优候选（记录未修）**
+
+- replace dict 0.71x：内核 replace_dict 逐元素字符串解析匹配
+  （100k ~3.7ms）；可加类型化键解析（int/float 快路径）
+- dot(list) 0.03x（vs dot(Series)）：PyList 逐元素 get_item+extract
+  （GIL 不可释放，Python 对象边界固有）；list 输入场景低频
+- dropna 0.76x：内核 dropna_with_index 本身 1.58ms/100k（~63ns/op）可查；
+  基线为纯 Python 循环（免 index 重建）相对强
+
 ## 优先级排序
 
 ### P0 — 立即执行

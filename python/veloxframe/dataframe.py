@@ -2746,6 +2746,8 @@ class DataFrame:
         # 任何类型不匹配回退下方 Python 实现以兼容 value=0.0 等混合标量）
         if limit is None:
             try:
+                from .veloxframe import _DataFrame
+
                 series_list = []
                 for c in self._columns:
                     col = self._inner.get_column(c)
