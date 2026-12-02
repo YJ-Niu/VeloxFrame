@@ -5,11 +5,10 @@
 
 from __future__ import annotations
 
-import calendar
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Optional, Union
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
 
-from ..series import Series
 
 # ---------------------------------------------------------------------------
 # 频率 -> timedelta 映射
@@ -45,19 +44,65 @@ def _freq_to_timedelta(freq: str) -> timedelta:
 
 
 def _parse_iso(s: str) -> datetime:
-    """解析常见日期格式字符串。"""
+    """解析常见日期格式字符串（对齐 主流库 的 ISO 8601 变体）。"""
     if not isinstance(s, str):
         raise TypeError(f"expected str, got {type(s).__name__}")
     s = s.strip()
     if not s:
         raise ValueError("empty date string")
+    # 特殊关键字（对齐 主流库）：now/today 等
+    lower_s = s.lower()
+    if lower_s in ("now", "today"):
+        return datetime.now()
+    if lower_s == "yesterday":
+        return datetime.now() - timedelta(days=1)
+    if lower_s == "tomorrow":
+        return datetime.now() + timedelta(days=1)
+
+    # 时区后缀：Z / ±HH:MM / ±HHMM / ±HH（仅在含时间部分时检测，
+    # 避免纯日期尾部 "-01" 被误判；小写 z 按 naive 解析，对齐 主流库）
+    tzinfo = None
+    if ":" in s or re.search(r"[Tt]\d", s):
+        m = re.search(r"(Z|z|[+-]\d{2}:?\d{2}|[+-]\d{2})$", s)
+        if m:
+            suffix = m.group(1)
+            if suffix == "Z":
+                tzinfo = timezone.utc
+            elif suffix != "z":
+                sign = 1 if suffix[0] == "+" else -1
+                rest = suffix[1:].replace(":", "")
+                hours = int(rest[:2])
+                minutes = int(rest[2:4]) if len(rest) >= 4 else 0
+                tzinfo = timezone(sign * timedelta(hours=hours, minutes=minutes))
+            s = s[: m.start()].strip()
+
+    # 尾部 T/t 分隔符但无时间部分："2026-01-01T" -> 日期
+    if len(s) >= 11 and s[-1] in ("T", "t"):
+        s = s[:-1]
+
+    # ISO 无冒号时间：2026-01-01T1000 / 2026-01-01T100000
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[Tt](\d{4}|\d{6})", s)
+    if m:
+        base = datetime.strptime(m.group(1), "%Y-%m-%d")
+        t = m.group(2)
+        if len(t) == 4:
+            base = base.replace(hour=int(t[:2]), minute=int(t[2:]))
+        else:
+            base = base.replace(
+                hour=int(t[:2]), minute=int(t[2:4]), second=int(t[4:6])
+            )
+        return base if tzinfo is None else base.replace(tzinfo=tzinfo)
+
     # 尝试常见格式 (顺序: 从精确到宽泛)
     fmts = [
         "%Y-%m-%dT%H:%M:%S.%f",
         "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H",
         "%Y-%m-%d %H:%M:%S.%f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H",
         "%Y-%m-%d",
         "%Y/%m/%d %H:%M:%S",
         "%Y/%m/%d %H:%M",
@@ -68,6 +113,12 @@ def _parse_iso(s: str) -> datetime:
         "%d/%m/%Y %H:%M:%S",
         "%d/%m/%Y %H:%M",
         "%d/%m/%Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d %b %Y",
+        "%d %B %Y",
         "%Y%m%d %H:%M:%S.%f",
         "%Y%m%d %H:%M:%S",
         "%Y%m%d %H:%M",
@@ -84,18 +135,11 @@ def _parse_iso(s: str) -> datetime:
     last_err: Optional[Exception] = None
     for fmt in fmts:
         try:
-            return datetime.strptime(s, fmt)
+            result = datetime.strptime(s, fmt)
+            return result if tzinfo is None else result.replace(tzinfo=tzinfo)
         except ValueError as e:
             last_err = e
             continue
-    # 尝试解析特殊关键字（对齐 主流库）：now/today 等
-    lower_s = s.lower().strip()
-    if lower_s in ("now", "today"):
-        return datetime.now()
-    if lower_s == "yesterday":
-        return datetime.now() - timedelta(days=1)
-    if lower_s == "tomorrow":
-        return datetime.now() + timedelta(days=1)
     raise ValueError(f"cannot parse date string: {s!r}") from last_err
 
 

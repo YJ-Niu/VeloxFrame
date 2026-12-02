@@ -32,9 +32,11 @@ from .csv import read_csv, read_csv_chunked, to_csv
 from .excel import ExcelWriter, read_excel, to_excel
 from .json import read_json, to_json
 from .other import (
+    read_fwf,
     read_gbq,
     read_hdf,
     read_orc,
+    read_sas,
     read_spss,
     read_stata,
     to_gbq,
@@ -54,6 +56,7 @@ __all__ = [
     "read_clipboard",
     "read_excel",
     "read_feather",
+    "read_fwf",
     "read_gbq",
     "read_hdf",
     "read_html",
@@ -61,6 +64,7 @@ __all__ = [
     "read_orc",
     "read_parquet",
     "read_pickle",
+    "read_sas",
     "read_spss",
     "read_sql",
     "read_sql_query",
@@ -82,4 +86,13 @@ __all__ = [
     "to_stata",
     "to_xml",
     "to_csv",
+    "to_csv_chunked",
+    "_TextFileReader",
+    "_NoDefault",
+    "_apply_dtype",
+    "_infer_column_type",
+    "_parse_cols_items",
+    "_parse_date_series",
+    "_read_content",
+    "_rows_to_dict",
 ]

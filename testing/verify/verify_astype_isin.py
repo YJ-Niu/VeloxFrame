@@ -291,11 +291,11 @@ def test_numeric_correctness() -> None:
         "round float 2",
     )
 
-    # cumsum
+    # cumsum（pandas 3.x：None 位置保持缺失，不前值传播）
     s = Series([1, 2, None, 4, 5], name="x", dtype="int64")
     _check_equal(
         s.cumsum(),
-        Series([1, 3, 3, 7, 12], name="x", dtype="int64"),
+        Series([1, 3, None, 7, 12], name="x", dtype="int64"),
         "cumsum int",
     )
 
@@ -303,31 +303,31 @@ def test_numeric_correctness() -> None:
     s = Series([None, 1, 2, None, 4], name="x", dtype="int64")
     _check_equal(
         s.cumsum(),
-        Series([None, 1, 3, 3, 7], name="x", dtype="int64"),
+        Series([None, 1, 3, None, 7], name="x", dtype="int64"),
         "cumsum 前导 None",
     )
 
-    # cumprod
+    # cumprod（pandas 3.x：None 位置保持缺失）
     s = Series([2, 3, None, 4], name="x", dtype="int64")
     _check_equal(
         s.cumprod(),
-        Series([2, 6, 6, 24], name="x", dtype="int64"),
+        Series([2, 6, None, 24], name="x", dtype="int64"),
         "cumprod int",
     )
 
-    # cummax
+    # cummax（pandas 3.x：None 位置保持缺失）
     s = Series([3, 1, 5, None, 2], name="x", dtype="int64")
     _check_equal(
         s.cummax(),
-        Series([3, 3, 5, 5, 5], name="x", dtype="int64"),
+        Series([3, 3, 5, None, 5], name="x", dtype="int64"),
         "cummax int",
     )
 
-    # cummin
+    # cummin（pandas 3.x：None 位置保持缺失）
     s = Series([3, 1, 5, None, 2], name="x", dtype="int64")
     _check_equal(
         s.cummin(),
-        Series([3, 1, 1, 1, 1], name="x", dtype="int64"),
+        Series([3, 1, 1, None, 1], name="x", dtype="int64"),
         "cummin int",
     )
 

@@ -35,12 +35,20 @@ class IncompatibilityWarning(UserWarning):
     """版本轻微不兼容警告。"""
 
 
+class IndexingError(Exception):
+    """索引错误：例如 filter 的布尔 cond 索引与目标不匹配。"""
+
+
 class MergeError(ValueError):
     """merge 操作错误：键冲突、列缺失等。"""
 
 
 class MissingData(Exception):
     """缺失数据错误。"""
+
+
+class NullFrequencyError(ValueError):
+    """需要频率 (freq) 但为 None 时抛出（如 DatetimeIndex.shift 无 freq）。"""
 
 
 class OutOfBoundsDatetime(ValueError):
@@ -57,6 +65,10 @@ class PerformanceWarning(UserWarning):
 
 class SettingWithCopyError(ValueError):
     """SettingWithCopy 场景：对切片修改可能无效。"""
+
+
+class SpecificationError(ValueError):
+    """聚合规范错误：例如 SeriesGroupBy.agg 传 dict (nested renamer)。"""
 
 
 class DatabaseError(IOError):

@@ -259,17 +259,29 @@ def test_mode_performance():
 def test_where_mask_performance():
     print("\n=== where/mask 性能 (500k 整数) ===")
     s = _make_int_series(500_000)
-    random.seed(123)
-    cond = [random.random() > 0.5 for _ in range(500_000)]
     vals = s.values
+    # cond 为布尔 Series（pandas 真实用法形态：比较表达式产生 Series cond），
+    # 可命中 Rust 零边界穿越内核；Python 参考用物化列表
+    cond_s = s > 0
+    cond = list(cond_s.values)
+    other_list = [v * 2 for v in vals]
 
-    t_rust_where = _measure(lambda: s.where(cond, other=99), "Rust where")
+    t_rust_where = _measure(lambda: s.where(cond_s, other=99), "Rust where")
     t_py_where = _measure(lambda: _py_where(vals, cond, 99), "Python where")
     print(f"  where 加速比: {t_py_where / t_rust_where:.2f}x")
 
-    t_rust_mask = _measure(lambda: s.mask(cond, other=99), "Rust mask")
+    t_rust_mask = _measure(lambda: s.mask(cond_s, other=99), "Rust mask")
     t_py_mask = _measure(lambda: _py_mask(vals, cond, 99), "Python mask")
     print(f"  mask 加速比: {t_py_mask / t_rust_mask:.2f}x")
+
+    other_s = s * 2
+    t_rust_where_ser = _measure(
+        lambda: s.where(cond_s, other_s), "Rust where(other=Series)"
+    )
+    t_py_where_ser = _measure(
+        lambda: _py_where(vals, cond, other_list), "Python where(other=Series)"
+    )
+    print(f"  where(Series) 加速比: {t_py_where_ser / t_rust_where_ser:.2f}x")
 
 
 def main():

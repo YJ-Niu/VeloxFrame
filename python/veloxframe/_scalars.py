@@ -5,11 +5,6 @@
 
 from __future__ import annotations
 
-import math
-from datetime import datetime, timedelta
-
-from ._datetime import DatetimeSeries, to_datetime, to_timedelta
-
 
 class Timestamp:
     """时间戳（简化版，包装 datetime.datetime）。"""
@@ -141,14 +136,84 @@ class Period:
         self._freq = freq
 
     def __repr__(self) -> str:
-        return f"Period('{self._value}', freq='{self._freq}')"
+        return f"Period('{self._value}', '{self._freq}')"
 
     def __str__(self) -> str:
-        return str(self._value)
+        from datetime import date as _date
+        from datetime import datetime as _dt
+
+        v, f = self._value, self._freq
+        if isinstance(v, _dt):
+            if f in ("D", "d") or f[:1] in ("W", "w"):
+                return v.strftime("%Y-%m-%d")
+            if f in ("H", "h"):
+                return v.strftime("%Y-%m-%d %H:00")
+            if f in ("T", "min", "Min", "m"):
+                return v.strftime("%Y-%m-%d %H:%M")
+            if f in ("S", "s"):
+                return v.strftime("%Y-%m-%d %H:%M:%S")
+            if f in ("M", "ME"):
+                return v.strftime("%Y-%m")
+            if f in ("Y", "YE"):
+                return str(v.year)
+        if isinstance(v, _date) and f in ("M", "ME"):
+            return v.strftime("%Y-%m")
+        return str(v)
 
     @property
     def freq(self):
         return self._freq
+
+    def to_timestamp(self, how: str = "start"):
+        """转为 datetime（主流库 3.1.1: period 起点/终点/中点，非原值）。"""
+        from datetime import timedelta as _td
+
+        d = self._value
+        f = self._freq
+        if isinstance(d, str):
+            # 对象缓存字符串化的 Period（_value 为日期串）→ 反解析
+            try:
+                from datetime import datetime as _dt
+
+                d = _dt.fromisoformat(d)
+            except ValueError:
+                return d
+        if f in ("M", "ME") and hasattr(d, "year"):
+            start = d.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            import calendar as _cal
+
+            last = _cal.monthrange(d.year, d.month)[1]
+            end = d.replace(day=last, hour=23, minute=59, second=59, microsecond=999999)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("Y", "YE") and hasattr(d, "year"):
+            start = d.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = d.replace(month=12, day=31, hour=23, minute=59, second=59, microsecond=999999)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("H", "h") and hasattr(d, "hour"):
+            start = d.replace(minute=0, second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = start + _td(hours=1) - _td(microseconds=1)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        if f in ("T", "min", "Min") and hasattr(d, "hour"):
+            start = d.replace(second=0, microsecond=0)
+            if how == "start":
+                return start
+            end = start + _td(minutes=1) - _td(microseconds=1)
+            if how == "end":
+                return end
+            return start + (end - start) / 2
+        return d
 
 
 class Interval:

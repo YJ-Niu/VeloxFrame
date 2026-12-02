@@ -6,7 +6,6 @@ IntervalIndex/CategoricalIndex/DatetimeIndex/TimedeltaIndex/PeriodIndex。
 
 from __future__ import annotations
 
-from ..veloxframe import _DataFrame as veloxframe_DataFrame  # type: ignore
 from ..series import Series
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Union
@@ -47,6 +46,26 @@ class Index:
     @name.setter
     def name(self, value: Optional[str]):
         self._name = value
+
+    @property
+    def names(self):
+        # 主流库 3.1.1: 单级 Index.names = [name]（MultiIndex 子类有自己的 names）
+        return [self._name]
+
+    def tz_localize(self, tz, ambiguous: str = "raise", nonexistent: str = "raise"):
+        """本地化时区 (主流库 3.1.1): 返回带 tz 的 DatetimeIndex。"""
+        from zoneinfo import ZoneInfo
+
+        tz_obj = ZoneInfo(tz) if isinstance(tz, str) else tz
+        vals = []
+        for v in self._data:
+            if v is None:
+                vals.append(None)
+            elif isinstance(v, datetime) and v.tzinfo is None:
+                vals.append(v.replace(tzinfo=tz_obj))
+            else:
+                vals.append(v)
+        return DatetimeIndex(vals, name=self._name, tz=tz_obj)
 
     @property
     def values(self) -> list:
@@ -322,7 +341,13 @@ class Index:
     def difference(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
         other_set = set(other_data)
-        return Index([v for v in self._data if v not in other_set])
+        result = [v for v in self._data if v not in other_set]
+        # 主流库 3.1.1: 集合运算结果为排序去重
+        try:
+            result = sorted(result)
+        except TypeError:
+            pass
+        return Index(result, name=self._name)
 
     def intersection(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
@@ -332,9 +357,13 @@ class Index:
 
     def union(self, other) -> "Index":
         other_data = other._data if hasattr(other, "_data") else list(other)
-        # 合并后利用 dict.fromkeys 保序去重（与 主流库 union 语义一致）
-        merged = list(self._data) + list(other_data)
-        return Index(list(dict.fromkeys(merged)))
+        # 合并后去重再排序（主流库 3.1.1 union 结果排序）
+        merged = list(dict.fromkeys(list(self._data) + list(other_data)))
+        try:
+            merged = sorted(merged)
+        except TypeError:
+            pass
+        return Index(merged, name=self._name)
 
     def unique(self) -> "Index":
         # 使用 dict.fromkeys 保留首次出现顺序并去重
@@ -417,7 +446,8 @@ class Index:
         if callable(mapper):
             new_data = [mapper(v) for v in self._data]
         elif isinstance(mapper, dict):
-            new_data = [mapper.get(v, v) for v in self._data]
+            # 主流库 3.1.1: dict 中不存在的值替换为 NaN（与 Series.map 一致）
+            new_data = [mapper.get(v) for v in self._data]
         else:
             raise TypeError("mapper must be a dict or callable")
         return Index(new_data, name=self._name)
@@ -458,9 +488,14 @@ class Index:
 
         :param other: 另一个 Index
         """
-        other_set = set(other._data)
+        other_data = other._data if hasattr(other, "_data") else list(other)
+        other_set = set(other_data)
         self_set = set(self._data)
         result = list(self_set.symmetric_difference(other_set))
+        try:
+            result = sorted(result)
+        except TypeError:
+            pass
         return Index(result)
 
     def any(self) -> bool:
@@ -478,13 +513,17 @@ class Index:
         return rnp.array(self._data)
 
     def to_frame(self, index: bool = True, name: Optional[str] = None):
-        """转换为 DataFrame。"""
+        """转换为 DataFrame。
+
+        主流库 3.1.1: index=True 时以 Index 本身作为 DataFrame 索引，
+        index=False 时使用 RangeIndex。
+        """
         from ..dataframe import DataFrame
 
         col_name = name or self._name or "index"
-        df = DataFrame({col_name: self._data})
-        if not index:
-            df._index = list(range(len(self._data)))
+        df = DataFrame({col_name: list(self._data)})
+        if index:
+            df._index = list(self._data)
         return df
 
     # ---------- v2.1.0: Index 补全方法 ----------
@@ -678,14 +717,17 @@ class Index:
         return True
 
     def memory_usage(self, deep: bool = False) -> int:
-        """估算内存占用字节数 (主流库对齐，简化版：64 位元素估算)。"""
+        """估算内存占用字节数 (对齐 主流库 3.1.1: 64 位元素估算, str 缺失按 24 字节)。"""
         n = len(self._data)
         if not n:
             return 0
         if deep:
             import sys
 
-            return 8 * n + sum(sys.getsizeof(v) for v in self._data)
+            missing = 24 if self.dtype == "str" else 16
+            return 8 * n + sum(
+                sys.getsizeof(v) if v is not None else missing for v in self._data
+            )
         return 8 * n
 
     def get_indexer(self, target, method=None, limit=None) -> list:
@@ -703,11 +745,10 @@ class Index:
                 pos[v] = i
         return [pos.get(t, -1) for t in list(target)]
 
-
-    # ---------- pandas 对齐扩展方法 ----------
-
-    def argsort(self, ascending: bool = True, kind=None, na_position: str = "last") -> list:
-        """返回使 Index 有序的索引序列 (pandas argsort 语义)。
+    def argsort(
+        self, ascending: bool = True, kind=None, na_position: str = "last"
+    ) -> list:
+        """返回使 Index 有序的索引序列 (主流库 argsort 语义)。
 
         :param ascending: 升序 (默认 True)
         :param kind: 排序算法 (兼容占位，未使用)
@@ -731,6 +772,195 @@ class Index:
         """各元素是否非缺失值的 bool 列表。"""
         return [v is not None for v in self._data]
 
+    def isnull(self) -> list:
+        """各元素是否为缺失值的 bool 列表 (isna 别名, 对齐 主流库)。"""
+        return self.isna()
+
+    def notnull(self) -> list:
+        """各元素是否非缺失值的 bool 列表 (notna 别名, 对齐 主流库)。"""
+        return self.notna()
+
+    def diff(self, periods: int = 1) -> "Index":
+        """相邻元素差值 (首位/含缺失处为 NaN, 对齐 主流库)。"""
+        out: list = [None]
+        for i in range(1, len(self._data)):
+            prev, cur = self._data[i - 1], self._data[i]
+            if prev is None or cur is None:
+                out.append(None)
+            else:
+                out.append(cur - prev)
+        return Index(out, name=self._name)
+
+    def replace(self, to_replace, value=None) -> "Index":
+        """替换元素 (dict 或等长列表, 对齐 主流库 3.1.1)。"""
+        if isinstance(to_replace, dict):
+            out = [to_replace.get(v, v) for v in self._data]
+            return Index(out, name=self._name)
+        to_replace = list(to_replace)
+        values = list(value) if not isinstance(value, (str, bytes)) else [value]
+        if len(to_replace) != len(values):
+            raise ValueError(
+                f"Replacement lists must match in length. Expecting "
+                f"{len(to_replace)} got {len(values)} "
+            )
+        mapping = dict(zip(to_replace, values))
+        return Index([mapping.get(v, v) for v in self._data], name=self._name)
+
+    def reindex(
+        self, target, method=None, limit=None, level=None
+    ) -> Tuple["Index", list]:
+        """对齐目标标签, 返回 (新 Index, indexer) (对齐 主流库 3.1.1)。"""
+        target = list(target)
+        data = self._data
+        n = len(data)
+        pos = {}
+        for i, v in enumerate(data):
+            if v is not None and v not in pos:
+                pos[v] = i
+        indexer = [-1] * len(target)
+        for i, lab in enumerate(target):
+            if lab is None:
+                if None in data:
+                    indexer[i] = data.index(None)
+            else:
+                p = pos.get(lab)
+                if p is not None:
+                    indexer[i] = p
+                elif method in ("pad", "ffill", "backfill", "bfill"):
+                    # 前缀和/后缀和近似: 仅在有序标签上有效
+                    j = None
+                    for k in range(n):
+                        a, b = data[k], lab
+                        if a is None or b is None:
+                            break
+                        try:
+                            if method in ("pad", "ffill"):
+                                if a < b:
+                                    j = k
+                                else:
+                                    break
+                            else:
+                                if a > b:
+                                    j = k
+                                    break
+                        except TypeError:
+                            break
+                    if j is not None:
+                        indexer[i] = j
+        return Index(list(target), name=self._name), indexer
+
+    def groupby(self, keys) -> Dict:
+        """按键列表分组, 返回 {键: Index} (首现顺序, 对齐 主流库)。"""
+        keys = list(keys)
+        if len(keys) != len(self._data):
+            raise ValueError("keys 长度必须与 Index 相同")
+        out: Dict = {}
+        for k, v in zip(keys, self._data):
+            out.setdefault(k, []).append(v)
+        return {k: Index(vs, name=self._name) for k, vs in out.items()}
+
+    def get_level_values(self, level) -> "Index":
+        """取指定层级的值 (单层 Index: 0/名称, 对齐 主流库)。"""
+        if level in (0, "0"):
+            return Index(list(self._data), name=self._name)
+        if not isinstance(level, int):
+            if self._name is not None and level == self._name:
+                return Index(list(self._data), name=self._name)
+            raise KeyError(
+                f"Requested level ({level}) does not match index name "
+                f"({self._name})"
+            )
+        if level < 0:
+            level += 1
+        if not 0 <= level < 1:
+            raise IndexError(
+                f"Too many levels: Index has only 1 level, not {level + 1}"
+            )
+        return Index(list(self._data), name=self._name)
+
+    def sortlevel(
+        self,
+        level=None,
+        ascending: bool = True,
+        sort_remaining: bool = True,
+        kind: str = "quicksort",
+        na_position: str = "last",
+    ) -> Tuple["Index", list]:
+        """按层级排序, 返回 (新 Index, indexer) (对齐 主流库 3.1.1)。
+
+        主流库 3.1.1 行为: 缺失值恒排在最前 (na_position 参数无效,
+        降序时缺失值仍居首)。
+        """
+
+        def _mark(x):
+            if x is None:
+                return (-1, 0)
+            return (0, x)
+
+        values = list(self)
+        is_mi = isinstance(self, MultiIndex)
+        if is_mi and level is not None:
+
+            def _key(i):
+                v = values[i]
+                parts = [_mark(v[level])]
+                if sort_remaining:
+                    parts.extend(_mark(v[j]) for j in range(len(v)) if j != level)
+                return tuple(parts)
+
+        else:
+
+            def _key(i):
+                v = values[i]
+                if is_mi:
+                    return tuple(_mark(x) for x in v)
+                return _mark(v)
+
+        order = sorted(range(len(values)), key=_key)
+        if not ascending:
+            order = order[::-1]
+        out_vals = [values[i] for i in order]
+        if is_mi:
+            new_index = MultiIndex.from_tuples(out_vals, names=list(self.names))
+        else:
+            new_index = Index(out_vals, name=self._name)
+        return new_index, order
+
+    def infer_objects(self, copy: bool = True) -> "Index":
+        """推断元素类型 (对齐 主流库, 返回新 Index)。"""
+        return Index(list(self._data), name=self._name)
+
+    def putmask(self, cond, value) -> "Index":
+        """按布尔条件替换, 返回新 Index (对齐 主流库)。"""
+        cond = list(cond)
+        if len(cond) != len(self._data):
+            raise ValueError("cond 长度必须与 Index 相同")
+        out = [value if (c and c is not None) else v for v, c in zip(self._data, cond)]
+        return Index(out, name=self._name)
+
+    def view(self, dtype=None) -> "Index":
+        """返回视图 (对齐 主流库, 返回新 Index 对象)。"""
+        return Index(list(self._data), name=self._name)
+
+    def is_(self, other) -> bool:
+        """身份比较 (对齐 主流库)。"""
+        return self is other
+
+    def round(self, freq=None) -> "Index":
+        """四舍五入 (通用 Index: 无参返回副本; str freq 报 TypeError, 对齐 主流库)。"""
+        if freq is None:
+            return Index(list(self._data), name=self._name)
+        if isinstance(freq, str):
+            raise TypeError("'str' object cannot be interpreted as an integer")
+        return Index(list(self._data), name=self._name)
+
+    def shift(self, periods: int = 1, freq=None) -> "Index":
+        """平移 (对齐 主流库: 通用 Index 未实现, 抛 NotImplementedError)。"""
+        raise NotImplementedError(
+            "This method is only implemented for DatetimeIndex, PeriodIndex "
+            f"and TimedeltaIndex; Got type {type(self).__name__}"
+        )
+
     def nunique(self, dropna: bool = True) -> int:
         """唯一元素个数 (dropna=True 时排除缺失值)。"""
         seen = set()
@@ -743,7 +973,7 @@ class Index:
         return len(seen)
 
     def repeat(self, repeats) -> "Index":
-        """各元素按指定次数重复 (pandas 语义)。"""
+        """各元素按指定次数重复 (主流库 语义)。"""
         if isinstance(repeats, int):
             reps = [repeats] * len(self._data)
         else:
@@ -784,7 +1014,7 @@ class Index:
         lsuffix: str = "_left",
         validate=None,
     ):
-        """Index 连接 (pandas 语义: how='left'/'inner'/'right'/'outer')。"""
+        """Index 连接 (主流库 语义: how='left'/'inner'/'right'/'outer')。"""
         other_idx = other if isinstance(other, Index) else Index(other)
         if len(set(self._data)) != len(self._data) or len(set(other_idx._data)) != len(
             other_idx._data
@@ -821,7 +1051,7 @@ class Index:
         bins=None,
         dropna: bool = True,
     ) -> "Series":
-        """元素出现次数统计 (pandas 语义，返回 Series)。"""
+        """元素出现次数统计 (主流库 语义，返回 Series)。"""
         from ..series import Series
 
         counts: dict = {}
@@ -917,6 +1147,22 @@ class _IndexStringAccessor:
 
         return wrapper
 
+    def contains(self, pat, case: bool = True, na=None):
+        """覆写 contains：Index 为 object dtype 语义，缺失位置传播 na（默认 None）。
+
+        与 主流库 一致——Index.str.contains 的 na 默认值与 Series（StringDtype 推断）
+        不同：object dtype 的 Index 缺失值返回 NaN 而非 False。
+        """
+        needle = pat if case else pat.lower()
+
+        def _one(v):
+            if v is None:
+                return na
+            target = str(v) if case else str(v).lower()
+            return needle in target
+
+        return Index([_one(v) for v in self._index._data], name=self._index.name)
+
 
 class RangeIndex(Index):
     """优化的范围索引，类似 RangeIndex。
@@ -940,6 +1186,10 @@ class RangeIndex(Index):
         self._stop = stop
         self._step = step
         self._name = name
+
+    def memory_usage(self, deep: bool = False) -> int:
+        """内存占用 (对齐 主流库: 常量 132 字节)。"""
+        return 132
 
     @property
     def start(self) -> int:
@@ -2053,6 +2303,115 @@ class DatetimeIndex(Index):
         return DatetimeIndex(
             [_round(v) for v in self._data], name=self._name, tz=self._tz
         )
+
+    def shift(self, periods: int = 1, freq=None) -> "DatetimeIndex":
+        """平移 N 个频率 (对齐 主流库 DateOffset 语义: ME 月末 / YE 年末 / W 周末)。"""
+        import calendar
+        import re as _re
+
+        if freq is None:
+            freq = getattr(self, "_freq", None)
+        if freq is None:
+            from ..errors import NullFrequencyError
+
+            raise NullFrequencyError("Cannot shift with no freq")
+        m = _re.match(r"^(\d+)?\s*([A-Za-z]+(?:-[A-Z]+)?)$", str(freq).strip())
+        if not m:
+            raise ValueError(f"Invalid frequency: {freq}")
+        num = int(m.group(1)) if m.group(1) else 1
+        unit = m.group(2)
+
+        def _month_end(dt):
+            last = calendar.monthrange(dt.year, dt.month)[1]
+            return dt.replace(day=last)
+
+        def _add_months(dt, months):
+            y = dt.year + (dt.month - 1 + months) // 12
+            mo = (dt.month - 1 + months) % 12 + 1
+            last = calendar.monthrange(y, mo)[1]
+            return dt.replace(year=y, month=mo, day=min(dt.day, last))
+
+        tick = None
+        if unit in ("D", "d"):
+            tick = timedelta(days=num)
+        elif unit in ("h", "H"):
+            tick = timedelta(hours=num)
+        elif unit in ("min", "T", "m"):
+            tick = timedelta(minutes=num)
+        elif unit in ("s", "S"):
+            tick = timedelta(seconds=num)
+        elif unit == "ms":
+            tick = timedelta(milliseconds=num)
+
+        out = []
+        for dt in self._data:
+            if dt is None:
+                out.append(None)
+                continue
+            if tick is not None:
+                out.append(dt + tick * periods)
+                continue
+            if unit in ("ME", "M"):
+                me = _month_end(dt)
+                is_me = dt.day == me.day
+                if periods > 0:
+                    out.append(_add_months(me, periods if is_me else periods - 1))
+                elif periods < 0:
+                    if is_me:
+                        out.append(_add_months(me, periods))
+                    else:
+                        out.append(_add_months(_add_months(me, -1), periods + 1))
+                else:
+                    out.append(dt)
+            elif unit in ("YE", "Y"):
+                ye = dt.replace(month=12, day=31)
+                is_ye = dt.month == 12 and dt.day == 31
+                if periods > 0:
+                    out.append(
+                        _add_months(ye, 12 * periods if is_ye else 12 * (periods - 1))
+                    )
+                elif periods < 0:
+                    if is_ye:
+                        out.append(_add_months(ye, 12 * periods))
+                    else:
+                        out.append(
+                            _add_months(_add_months(ye, -12), 12 * (periods + 1))
+                        )
+                else:
+                    out.append(dt)
+            elif unit in ("W", "w") or unit.startswith(("W-", "w-")):
+                dow = 6
+                if "-" in unit:
+                    _DOW = {
+                        "MON": 0,
+                        "TUE": 1,
+                        "WED": 2,
+                        "THU": 3,
+                        "FRI": 4,
+                        "SAT": 5,
+                        "SUN": 6,
+                    }
+                    dow = _DOW[unit[2:].upper()]
+                is_end = dt.weekday() == dow
+                if periods > 0:
+                    if is_end:
+                        out.append(dt + timedelta(days=7 * num * periods))
+                    else:
+                        delta = (dow - dt.weekday()) % 7 or 7
+                        out.append(dt + timedelta(days=delta + 7 * num * (periods - 1)))
+                elif periods < 0:
+                    if is_end:
+                        out.append(dt - timedelta(days=7 * num * (-periods)))
+                    else:
+                        delta = (dt.weekday() - dow) % 7 or 7
+                        out.append(
+                            dt - timedelta(days=delta + 7 * num * (-periods - 1))
+                        )
+                else:
+                    out.append(dt)
+            else:
+                raise ValueError(f"Invalid frequency: {freq}")
+        return DatetimeIndex(out, name=self._name, tz=self._tz)
 
 
 # ============================================================================

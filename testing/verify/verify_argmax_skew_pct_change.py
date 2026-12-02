@@ -177,12 +177,14 @@ def test_skew_kurt_correctness():
     assert sk_r > 0, f"右偏分布 skew 应>0, got {sk_r}"
     print(f"  右偏分布 skew={sk_r:.6f} ✓")
 
-    # kurt 对比 Fisher vs Pearson
+    # kurt: 默认 Fisher + 无偏 (pandas 3.x 语义, bias/fisher 参数已移除)
+    import pandas as _pd
+
     s_k = Series([float(i) for i in range(1, 21)], name="x", dtype="float64")
-    f = s_k.kurt(bias=True, fisher=True)
-    p = s_k.kurt(bias=True, fisher=False)
-    assert abs((p - f) - 3.0) < 1e-9, f"Pearson - Fisher 应为 3, got {p - f}"
-    print(f"  Fisher={f:.6f}, Pearson={p:.6f}, 差={p - f:.6f} ✓")
+    k = s_k.kurt()
+    kp = _pd.Series([float(i) for i in range(1, 21)]).kurtosis()
+    assert abs(k - kp) < 1e-9, f"kurt 应与 pandas 一致, got {k} vs {kp}"
+    print(f"  Fisher(unbiased)={k:.6f} == pandas {kp:.6f} ✓")
 
     # n < 3 → None
     s_short = Series([1.0, 2.0], name="x", dtype="float64")
@@ -259,11 +261,11 @@ def test_pct_change_correctness():
         assert v == 0.0 or (isinstance(v, float) and abs(v) < 1e-9), f"位置 {i} 应为 0.0, got {v!r}"
     print("  periods=0 → 全 0.0 ✓")
 
-    # 前值为 0 → None
+    # 前值为 0 → inf（5/0=inf，pandas numpy 浮点除语义一致）
     s_zero = Series([0, 5, 10], name="x", dtype="int64")
     r_zero = s_zero.pct_change(1)
     assert r_zero.values[0] is None
-    assert r_zero.values[1] is None  # 前值为 0
+    assert r_zero.values[1] == float("inf")  # 前值为 0 → 5/0 = inf（与 pandas 一致）
     assert r_zero.values[2] == 1.0  # (10-5)/5
     print(f"  前值为 0: {r_zero.values} ✓")
 
@@ -271,17 +273,21 @@ def test_pct_change_correctness():
 def test_argsort_correctness():
     print("\n=== argsort 正确性 ===")
     s = Series([30, 10, 20, 10], name="x", dtype="int64")
-    asc = list(s.argsort(ascending=True).values)
+    asc = list(s.argsort().values)
     assert asc == [1, 3, 2, 0], f"升序应为 [1,3,2,0], got {asc}"
     print(f"  升序: {asc} ✓")
 
-    desc = list(s.argsort(ascending=False).values)
-    assert desc == [0, 2, 1, 3], f"降序应为 [0,2,1,3], got {desc}"
-    print(f"  降序: {desc} ✓")
+    # pandas 3.x: 无降序 argsort，传入 ascending 抛 TypeError
+    try:
+        s.argsort(ascending=False)
+        assert False, "ascending= 应抛 TypeError (pandas 3.x 已移除)"
+    except TypeError:
+        pass
+    print("  ascending= 已移除 (对齐 pandas 3.x) ✓")
 
     # 含 None
     s_n = Series([3, None, 1, 2, None], name="x", dtype="int64")
-    asc_n = list(s_n.argsort(ascending=True).values)
+    asc_n = list(s_n.argsort().values)
     # 1 (idx=2), 2 (idx=3), 3 (idx=0), None(idx=1), None(idx=4)
     assert asc_n == [2, 3, 0, 1, 4], f"含 None 升序应为 [2,3,0,1,4], got {asc_n}"
     print(f"  含 None 升序: {asc_n} ✓")
@@ -353,8 +359,8 @@ def test_argsort_performance():
     print("\n=== argsort 性能 (100k 整数) ===")
     s = _make_int_series(100_000)
     vals = s.values
-    t_rust = _measure(lambda: s.argsort(True), "Rust argsort")
-    t_py = _measure(lambda: _py_argsort(vals, True), "Python argsort", repeats=2)
+    t_rust = _measure(lambda: s.argsort(), "Rust argsort")
+    t_py = _measure(lambda: _py_argsort(vals), "Python argsort", repeats=2)
     print(f"  加速比: {t_py / t_rust:.2f}x")
 
 

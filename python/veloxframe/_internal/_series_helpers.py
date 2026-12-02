@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any
 
-from ..veloxframe import _DataFrame as _PyDataFrame  # type: ignore
-from ..veloxframe import _Series as _PySeries  # type: ignore
+from ..veloxframe import _Series as _PySeries
+from ..veloxframe import detect_dt_types as _detect_dt_types
 
 if TYPE_CHECKING:
     from ..series import Series  # noqa: F401  # 类型注解使用
@@ -111,6 +111,39 @@ class _DtypeScalar:
         ov = other._value if isinstance(other, _DtypeScalar) else other
         return self._value / ov
 
+    def __radd__(self, other):
+        return other + self._value
+
+    def __rsub__(self, other):
+        return other - self._value
+
+    def __rmul__(self, other):
+        return other * self._value
+
+    def __rtruediv__(self, other):
+        return other / self._value
+
+    def __floordiv__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value // ov
+
+    def __rfloordiv__(self, other):
+        return other // self._value
+
+    def __mod__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value % ov
+
+    def __rmod__(self, other):
+        return other % self._value
+
+    def __pow__(self, other):
+        ov = other._value if isinstance(other, _DtypeScalar) else other
+        return self._value ** ov
+
+    def __rpow__(self, other):
+        return other ** self._value
+
     def __neg__(self):
         return -self._value
 
@@ -119,6 +152,10 @@ class _DtypeScalar:
 
     def __abs__(self):
         return abs(self._value)
+
+    def __iter__(self):
+        # 代理可迭代性到包装值（如 object 序列取出的 list），与裸标量语义一致
+        return iter(self._value)
 
     def __getattr__(self, name):
         """代理到包装的原始值，使标量可访问其属性（如 Period.freq / datetime.year）。
@@ -204,31 +241,43 @@ def _infer_dtype(values: list) -> str:
         if v is None:
             continue
         has_non_null = True
-        # bool 优先于 int（True/False is int in Python）
-        if isinstance(v, bool):
-            all_int = False
-            all_float_or_int = False
-            all_str = False
+        # type identity 快路径覆盖常见标量，非常见类型回落 isinstance
+        t = type(v)
+        if t is bool:
+            kind = 0
+        elif t is int:
+            kind = 1
+        elif t is float:
+            kind = 2
+        elif t is str:
+            kind = 3
+        elif isinstance(v, bool):
+            kind = 0
         elif isinstance(v, int):
-            all_bool = False
-            all_str = False
-            # all_int 保持 True，但 all_float_or_int 也保持 True（int 可被 float 兼容）
+            kind = 1
         elif isinstance(v, float):
-            all_bool = False
-            all_int = False
-            all_str = False
-            # all_float_or_int 保持 True
+            kind = 2
         elif isinstance(v, str):
-            all_bool = False
-            all_int = False
-            all_float_or_int = False
+            kind = 3
         else:
             # 不支持类型 -> object
-            all_bool = False
+            return "object"
+        if kind == 0:
             all_int = False
             all_float_or_int = False
             all_str = False
-            return "object"
+        elif kind == 1:
+            all_bool = False
+            all_str = False
+            # all_int / all_float_or_int 保持 True（int 可被 float 兼容）
+        elif kind == 2:
+            all_bool = False
+            all_int = False
+            all_str = False
+        else:
+            all_bool = False
+            all_int = False
+            all_float_or_int = False
 
     # 全 None -> object
     if not has_non_null:
@@ -242,6 +291,42 @@ def _infer_dtype(values: list) -> str:
     if all_str:
         return "str"
     return "object"
+
+
+def _guess_dtype_sample(values: list, sample: int = 16):
+    """抽样前 sample 个非 None 元素猜测 dtype（P2 快路径）。
+
+    仅当抽样元素全部为同一种基础 kind 时返回 "bool"/"int64"/"float64"；
+    其他情况（str/混合/非基础/全 None/空）返回 None → 调用方走全量推断。
+    猜测可能失效（尾部出现异型元素）——调用方必须用 try/except 构造校验
+    （Rust 层严格类型检查为最终验证器，异型元素构造失败自动回退）。
+    """
+    kinds = set()
+    seen = 0
+    for v in values:
+        if v is None:
+            continue
+        t = type(v)
+        if t is bool:
+            kinds.add(0)
+        elif t is int:
+            kinds.add(1)
+        elif t is float:
+            kinds.add(2)
+        else:
+            return None
+        seen += 1
+        if seen >= sample:
+            break
+    if seen == 0:
+        return None
+    if kinds == {0}:
+        return "bool"
+    if kinds == {1}:
+        return "int64"
+    if kinds == {2} or kinds == {1, 2}:
+        return "float64"
+    return None
 
 
 def _format_timedelta(td: timedelta) -> str:
@@ -306,6 +391,87 @@ def _to_python_list(data: Any) -> list:
     raise TypeError(f"Cannot convert {type(data).__name__} to Series")
 
 
+def _to_python_list_with_dt(data: Any):
+    """将输入标准化为 Python list，单遍完成 datetime/timedelta 检测。
+
+    返回 (values, has_dt, td_items, tz_infos, raw_list)：
+    - values: 转换后列表 (datetime/date -> ISO 字符串, timedelta -> 格式化字符串)
+    - has_dt: 是否含 datetime/date 元素
+    - td_items: timedelta 对象列表（按出现顺序）
+    - tz_infos: tz-aware datetime 元素的 tzinfo 集合
+    - raw_list: 执行检测时的原始列表 (list/tuple/其他可迭代)，否则 None
+
+    仅 list/tuple 与 __iter__（无 tolist）输入执行检测，与 Series.__init__ 原行为一致；
+    numpy 数组等 tolist 对象不执行检测。
+    """
+    from .._datetime import DatetimeSeries, _to_iso
+
+    def _conv_plain(v):
+        """单值转换（不检测），常见类型走 type identity 快路径。"""
+        t = type(v)
+        if v is None or t is int or t is float or t is str or t is bool:
+            return v
+        if isinstance(v, (datetime, date, timedelta)):
+            if isinstance(v, timedelta):
+                return _format_timedelta(v)
+            return _to_iso(v)
+        return v
+
+    if isinstance(data, DatetimeSeries):
+        return list(data._inner.values), False, [], set(), None
+    if isinstance(data, _PySeries):
+        return list(data.values), False, [], set(), None
+    if isinstance(data, dict):
+        return list(data.values()), False, [], set(), None
+    if hasattr(data, "tolist"):
+        return [_conv_plain(v) for v in data.tolist()], False, [], set(), None
+    if data is None:
+        return [], False, [], set(), None
+    if not hasattr(data, "__iter__"):
+        raise TypeError(f"Cannot convert {type(data).__name__} to Series")
+
+    raw_list = data if isinstance(data, (list, tuple)) else list(data)
+    # 快路径（R2）：Rust C 速度检测无 datetime/date/timedelta 元素 → 直接返回
+    # 原 list，省掉 Python 逐元素扫描/append 复制。返回原 list 安全：
+    # 下游只读（_PySeries 提取拷贝 / _infer_dtype 只读 / object 分支自行复制）。
+    if type(data) is list:
+        has_dt_r, has_td_r = _detect_dt_types(data)
+        if not has_dt_r and not has_td_r:
+            return data, False, [], set(), data
+    # 内联逐元素转换（消除闭包列表推导的逐元素函数调用开销）：
+    # 常见基础类型直接 append，仅 datetime/timedelta 走转换，子类经 isinstance 回落
+    out = []
+    append = out.append
+    has_dt = False
+    has_td = False
+    td_items: list = []  # 位置对齐（None 占位），首个 timedelta 出现时回填前导
+    tz_infos: set = set()
+    for v in raw_list:
+        t = type(v)
+        if v is None or t is int or t is float or t is str or t is bool:
+            append(v)
+            if has_td:
+                td_items.append(None)
+        elif t is timedelta or isinstance(v, timedelta):
+            if not has_td:
+                has_td = True
+                td_items = [None] * len(out)  # 回填前导占位
+            td_items.append(v)
+            append(_format_timedelta(v))
+        elif t is datetime or t is date or isinstance(v, (datetime, date)):
+            has_dt = True
+            if isinstance(v, datetime) and v.tzinfo is not None:
+                tz_infos.add(v.tzinfo)
+            if has_td:
+                td_items.append(None)
+            append(_to_iso(v))
+        else:
+            append(v)
+            if has_td:
+                td_items.append(None)
+    return out, has_dt, td_items, tz_infos, raw_list
+
+
 def _to_python_list_and_index(data: Any, index=None):
     """将输入标准化为 (values, index)。
 
@@ -350,7 +516,17 @@ def _is_range_index(index) -> bool:
     """判断 index 是否为默认的 RangeIndex (0, 1, 2, ...)。"""
     if not index:
         return True
-    return list(index) == list(range(len(index)))
+    n = len(index)
+    # O(1) 探针：典型非 RangeIndex（过滤/自定义索引）首尾不匹配立即返回，
+    # 免去 1M 级 list 双构建 + 逐元素比较
+    try:
+        if index[0] != 0 or index[n - 1] != n - 1:
+            return False
+        if n > 1 and index[1] != 1:
+            return False
+    except (IndexError, TypeError):
+        return False
+    return list(index) == list(range(n))
 
 
 # ---------------------------------------------------------------------------

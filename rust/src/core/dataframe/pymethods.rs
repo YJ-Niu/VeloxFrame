@@ -105,6 +105,33 @@ impl PyDataFrame {
         Ok(PyDataFrame { inner })
     }
 
+    /// 按 bool Series 行过滤（零穿越）：mask None→false。调用方须保证 mask 长度与 nrows 一致。
+    fn filter_rows_series(&self, py: Python<'_>, mask: &PySeries) -> PyResult<Self> {
+        let mask_vec: Vec<bool> = match &mask.inner.data {
+            ColumnData::Bool(v) => v.iter().map(|b| b.unwrap_or(false)).collect(),
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "filter_rows_series requires a bool mask",
+                ));
+            }
+        };
+        let inner = py.detach(|| self.inner.filter_rows(&mask_vec))?;
+        Ok(PyDataFrame { inner })
+    }
+
+    /// 原位添加/替换单列（零穿越）：列存在则替换，不存在则追加。
+    /// 调用方须保证 series 长度与 nrows 一致（Python 侧校验）。
+    fn set_column(&mut self, name: &str, series: PySeries) {
+        let mut s = series.inner;
+        s.name = Some(name.to_string());
+        if let Some(i) = self.inner.columns.iter().position(|c| c == name) {
+            self.inner.data[i] = s;
+        } else {
+            self.inner.columns.push(name.to_string());
+            self.inner.data.push(s);
+        }
+    }
+
     // ---------- 缺失值 ----------
 
     fn dropna(&self, py: Python<'_>) -> Self {

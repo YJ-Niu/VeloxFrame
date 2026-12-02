@@ -4,12 +4,30 @@
 """
 
 from __future__ import annotations
+from typing import TYPE_CHECKING, Dict
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
+
+
+# 主流库 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
+# str name 不在白名单 → ValueError
+_TRANSFORM_KERNEL_ALLOWLIST = frozenset(
+    [
+        "all", "any", "corrwith", "count", "first", "idxmax", "idxmin",
+        "last", "max", "mean", "median", "min", "nunique", "prod",
+        "quantile", "sem", "size", "skew", "kurt", "std", "sum", "var",
+        "bfill", "cumcount", "cummax", "cummin", "cumprod", "cumsum",
+        "diff", "ffill", "ngroup", "pct_change", "rank", "shift",
+    ]
+)
 
 
 def __getattr__(name: str):
@@ -25,10 +43,32 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
+def _unstringify_key(k):
+    """还原被构造器字符串化的组键 (str tuple → 真 tuple)。
+
+    构造器将 tuple 值字符串化为 ``str(tuple)`` 形式（元素无引号，
+    如 ``(a, x)``），``ast.literal_eval`` 无法解析，需按顶层逗号回退拆分。
+    """
+    if isinstance(k, str) and k.startswith("(") and k.endswith(")"):
+        try:
+            import ast
+
+            v = ast.literal_eval(k)
+            if isinstance(v, tuple):
+                return v
+        except Exception:
+            pass
+        inner = k[1:-1]
+        if "," in inner or " " in inner:
+            parts = [p.strip() for p in inner.split(",")]
+            vals = []
+            for p in parts:
+                if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+                    vals.append(p[1:-1])
+                else:
+                    vals.append(p)
+            return tuple(vals)
+    return k
 
 
 class _LazyProxy:
@@ -57,9 +97,16 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
+
+
+def _key_label(key):
+    """单元素 tuple 分组键 -> 标量 label (对齐 主流库 3.x 单键输出)。"""
+    if isinstance(key, tuple) and len(key) == 1:
+        return key[0]
+    return key
 
 
 class DataFrameGroupBy:
@@ -77,7 +124,16 @@ class DataFrameGroupBy:
         if isinstance(by, str):
             self._by = [by]
         else:
-            self._by = list(by) if by is not None else []
+            by_list = list(by) if by is not None else []
+            # 主流库 3.1.1: list by 元素不全是列名（或可调用）时整体作为
+            # 单个键数组（array-like by，单分组维度，与单列名模式同形态）
+            if by_list and not all(
+                (isinstance(c, str) and c in df._columns) or callable(c)
+                for c in by_list
+            ):
+                self._by = [by_list]
+            else:
+                self._by = by_list
         self._df = df
         self._as_index = as_index
         self._sort = sort
@@ -87,7 +143,11 @@ class DataFrameGroupBy:
         # 分组: { key_tuple: [row_indices] } （优化：预取列 + 列表推导式提取 key）
         self._groups: Dict[tuple, list] = {}
         n = df._nrows
-        by_cols = [df._inner.get_column(c).values for c in self._by]
+        # 键数组模式: self._by[0] 是键数组（单分组维度）；否则为列名
+        if self._by and isinstance(self._by[0], (list, tuple)):
+            by_cols = [self._by[0]]
+        else:
+            by_cols = [df._inner.get_column(c).values for c in self._by]
 
         for i in range(n):
             key = tuple(col[i] for col in by_cols)
@@ -112,8 +172,10 @@ class DataFrameGroupBy:
             from ..series import SeriesGroupBy
 
             n = self._df._nrows
-            if len(self._by) == 1:
+            if len(self._by) == 1 and not isinstance(self._by[0], (list, tuple)):
                 by = list(self._df[self._by[0]].values)
+            elif len(self._by) == 1:
+                by = list(self._by[0])
             else:
                 by_cols = [self._df[c].values for c in self._by]
                 by = [tuple(col[i] for col in by_cols) for i in range(n)]
@@ -140,6 +202,25 @@ class DataFrameGroupBy:
         else:
             raise TypeError(f"GroupBy 不支持的 key 类型: {type(key).__name__}")
 
+    @property
+    def ngroups(self) -> int:
+        """组数 (主流库 3.x)。"""
+        return len(self._groups)
+
+    @property
+    def ndim(self) -> int:
+        """主流库 3.x: DataFrameGroupBy 恒为 2。"""
+        return 2
+
+    def __getattr__(self, name):
+        """列属性访问 → SeriesGroupBy (主流库 3.x)。"""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        df = self.__dict__.get("_df")
+        if df is None or name not in df._columns:
+            raise AttributeError(name)
+        return self[name]
+
     def _agg(self, agg_funcs: Dict[str, str]) -> "DataFrame":
         """对每列应用聚合函数。
 
@@ -150,7 +231,12 @@ class DataFrameGroupBy:
         agg_cols = list(agg_funcs.keys())
         group_keys = list(self._groups.keys())
         # 优先调用 Rust 层（仅支持单列 by、所有列同一 agg 且在 Rust 支持列表中）
-        if len(self._by) == 1 and len(set(agg_funcs.values())) == 1:
+        # 键数组模式（self._by[0] 为 list/tuple）非列名，不能走 Rust 单列快路径
+        if (
+            len(self._by) == 1
+            and not isinstance(self._by[0], (list, tuple))
+            and len(set(agg_funcs.values())) == 1
+        ):
             single_agg = agg_funcs[agg_cols[0]]
             if single_agg in ("sum", "mean", "count", "min", "max"):
                 by_col = self._by[0]
@@ -178,11 +264,43 @@ class DataFrameGroupBy:
                             }
                             for c in agg_cols:
                                 col_vals = rust_df.get_column(c).values
-                                new_data[c] = [col_vals[i] for i in ordered_indices]
-                            out = DataFrame(new_data)
+                                # Rust 返回 f64：还原 int dtype（对齐 主流库）：
+                                # count 恒为 int；sum/min/max 源列全 int 时为 int
+                                src_vals = self._df._inner.get_column(c).values
+                                src_int = all(
+                                    isinstance(v, int) and not isinstance(v, bool)
+                                    for v in src_vals
+                                    if v is not None
+                                )
+                                keep_int = single_agg == "count" or (
+                                    single_agg in ("sum", "min", "max") and src_int
+                                )
+                                new_data[c] = [
+                                    (
+                                        int(col_vals[i])
+                                        if (
+                                            keep_int
+                                            and isinstance(col_vals[i], float)
+                                            and col_vals[i] == int(col_vals[i])
+                                        )
+                                        else col_vals[i]
+                                    )
+                                    for i in ordered_indices
+                                ]
                             if self._as_index:
-                                out._index = [k[0] for k in group_keys]
-                            return out
+                                out = DataFrame(new_data)
+                                out._index = [
+                                    _unstringify_key(k[0]) for k in group_keys
+                                ]
+                                return out
+                            # 主流库 3.1.1: as_index=False → 组键为常规列（前置）+ 索引重置
+                            data = {
+                                self._by[0]: [
+                                    _unstringify_key(k[0]) if isinstance(k, tuple) else _unstringify_key(k) for k in group_keys
+                                ]
+                            }
+                            data.update(new_data)
+                            return DataFrame(data)
                     except Exception:
                         pass
 
@@ -229,9 +347,9 @@ class DataFrameGroupBy:
         out = DataFrame(result)
         if self._as_index and len(self._by) > 0:
             if len(self._by) == 1:
-                out._index = [k[0] if isinstance(k, tuple) else k for k in group_keys]
+                out._index = [_unstringify_key(k[0]) if isinstance(k, tuple) else _unstringify_key(k) for k in group_keys]
             else:
-                out._index = list(group_keys)
+                out._index = [_unstringify_key(k) for k in group_keys]
         return out
 
     def all(self) -> "DataFrame":
@@ -255,7 +373,9 @@ class DataFrameGroupBy:
                     col_vals[i]
                     for i in idxs
                     if col_vals[i] is not None
-                    and not (isinstance(col_vals[i], float) and col_vals[i] != col_vals[i])
+                    and not (
+                        isinstance(col_vals[i], float) and col_vals[i] != col_vals[i]
+                    )
                 ]
                 if not vals:
                     result[c].append(how == "all")
@@ -266,19 +386,21 @@ class DataFrameGroupBy:
         out = DataFrame(result)
         if self._as_index and len(self._by) > 0:
             if len(self._by) == 1:
-                out._index = [k[0] if isinstance(k, tuple) else k for k in group_keys]
+                out._index = [_unstringify_key(k[0]) if isinstance(k, tuple) else _unstringify_key(k) for k in group_keys]
             else:
-                out._index = list(group_keys)
+                out._index = [_unstringify_key(k) for k in group_keys]
         return out
 
     def boxplot(self, column=None, by=None, ax=None, subplots: bool = True, **kwargs):
-        """每组箱线图 (pandas 语义: subplots=True 时返回 {组键: axes})。"""
+        """每组箱线图 (主流库 语义: subplots=True 时返回 {组键: axes})。"""
         cols = [c for c in self._df._columns if c not in self._by]
         if subplots:
             result = {}
             for key, idxs in self._groups.items():
                 k = key[0] if isinstance(key, tuple) and len(key) == 1 else key
-                sub = DataFrame({c: [self._df[c].values[i] for i in idxs] for c in cols})
+                sub = DataFrame(
+                    {c: [self._df[c].values[i] for i in idxs] for c in cols}
+                )
                 result[k] = sub.boxplot(column=column, ax=ax, **kwargs)
             return result
         all_idxs = [i for idxs in self._groups.values() for i in idxs]
@@ -286,9 +408,9 @@ class DataFrameGroupBy:
         return sub.boxplot(column=column, ax=ax, **kwargs)
 
     def ohlc(self) -> "DataFrame":
-        """每组 OHLC (pandas 2.1 语义): 每个非分组列计算 open/high/low/close。
+        """每组 OHLC (主流库 2.1 语义): 每个非分组列计算 open/high/low/close。
 
-        列名扁平化为 ``{列名}_{open|high|low|close}`` (pandas MultiIndex 列形式的简化)。
+        列名扁平化为 ``{列名}_{open|high|low|close}`` (主流库 MultiIndex 列形式的简化)。
         """
         cols = [c for c in self._df._columns if c not in self._by]
         group_keys = list(self._groups.keys())
@@ -299,7 +421,9 @@ class DataFrameGroupBy:
                 data[f"{c}_{level}"] = []
                 for key in group_keys:
                     vals = [
-                        col_vals[i] for i in self._groups[key] if col_vals[i] is not None
+                        col_vals[i]
+                        for i in self._groups[key]
+                        if col_vals[i] is not None
                     ]
                     if not vals:
                         data[f"{c}_{level}"].append(None)
@@ -312,11 +436,15 @@ class DataFrameGroupBy:
                     else:
                         data[f"{c}_{level}"].append(vals[-1])
         out = DataFrame(data)
+        # 主流库 3.1.1: columns = MI (原列, open/high/low/close)，列外层
+        out._mi_columns = [
+            (c, level) for c in cols for level in ("open", "high", "low", "close")
+        ]
         if self._as_index and len(self._by) > 0:
             if len(self._by) == 1:
-                out._index = [k[0] if isinstance(k, tuple) else k for k in group_keys]
+                out._index = [_unstringify_key(k[0]) if isinstance(k, tuple) else _unstringify_key(k) for k in group_keys]
             else:
-                out._index = list(group_keys)
+                out._index = [_unstringify_key(k) for k in group_keys]
         return out
 
     def sum(self) -> "DataFrame":
@@ -340,44 +468,89 @@ class DataFrameGroupBy:
     def count(self) -> "DataFrame":
         return self._agg({c: "count" for c in self._df._columns if c not in self._by})
 
-    def agg(self, func) -> "DataFrame":
-        """通用聚合: 支持 str / dict[列名->str] / list[func]。"""
+    def agg(self, func=None, *args, **kwargs) -> "DataFrame":
+        """通用聚合: 支持 str / callable / dict[列名->str] / list[func] / named agg。
+
+        主流库 3.1.1: callable 接收分组 Series；named agg 形如
+        ``agg(new_name=(src_col, func), ...)``。
+        """
+        if func is None and kwargs:
+            # named agg: {新列名: (源列, 函数)}
+            keys = list(self._groups.keys())
+            result: Dict[str, list] = {}
+            for new_name, spec in kwargs.items():
+                src, f = spec
+                sr = self[src].agg(f, *args)
+                sr_index = list(sr._index or [])
+                sr_vals = list(sr.values)
+                pos = {k: i for i, k in enumerate(sr_index)}
+                result[str(new_name)] = [
+                    sr_vals[pos[_key_label(k)]] if _key_label(k) in pos else None
+                    for k in keys
+                ]
+            df = DataFrame(result)
+            df._index = [_key_label(k) for k in keys]
+            return df
+        if func is None:
+            raise TypeError("agg must be str, callable, dict or list")
+        if callable(func):
+            other_cols = [c for c in self._df._columns if c not in self._by]
+            col_data: Dict[str, list] = {c: [] for c in other_cols}
+            for _key, idxs in self._groups.items():
+                for c in other_cols:
+                    sub = self._df[c].iloc[idxs]
+                    col_data[c].append(func(sub, *args, **kwargs))
+            df = DataFrame(col_data)
+            df._index = [_key_label(k) for k in self._groups.keys()]
+            return df
         if isinstance(func, str):
+            if kwargs:
+                # 主流库 3.1.1: kwargs 转发到对应聚合方法
+                # (3.x 已移除 as_index 参数 → 签名不匹配抛 TypeError)
+                method = getattr(self, func, None)
+                if callable(method):
+                    return method(*args, **kwargs)
             return self._agg({c: func for c in self._df._columns if c not in self._by})
         if isinstance(func, dict):
-            # 允许 dict 值为 list: {col: [func1, func2]} -> 展开为 MultiIndex 风格列
-            flat_funcs: Dict[str, str] = {}
-            multi_mode = False
+            # 主流库 3.1.1: dict 值为元组 (新名, 函数) = 命名聚合已不支持
+            # （list 值 [f1, f2] 仍为有效多函数聚合）
+            for _col, _spec in func.items():
+                if isinstance(_spec, tuple):
+                    raise AttributeError(
+                        f"'SeriesGroupBy' object has no attribute '{_spec[0]}'"
+                    )
+            has_multi = any(isinstance(f, (list, tuple)) for f in func.values())
+            if not has_multi:
+                return self._agg(func)
+            # {col: [f1, f2]} / 混合 {col: f} -> MultiIndex 风格列 (主流库 3.1.1)
+            keys = list(self._groups.keys())
+            col_data: Dict[str, list] = {}
+            col_pairs: list = []
             for col, f in func.items():
-                if isinstance(f, (list, tuple)):
-                    multi_mode = True
-                    for single_f in f:
-                        flat_funcs[f"{col}_{single_f}"] = single_f
-                else:
-                    flat_funcs[col] = f
-            if multi_mode:
-                return self._agg(flat_funcs)
-            return self._agg(func)
+                funcs = list(f) if isinstance(f, (list, tuple)) else [f]
+                for single_f in funcs:
+                    sub = self._agg({col: single_f})
+                    col_data[f"{col}_{single_f}"] = list(sub[col].values)
+                    col_pairs.append((col, str(single_f)))
+            df = DataFrame(col_data)
+            df._index = [_key_label(k) for k in keys]
+            df._mi_columns = col_pairs
+            return df
         if isinstance(func, (list, tuple)):
-            # 所有列都应用这些函数
-            result_parts: Dict[str, "DataFrame"] = {}
+            # 所有列都应用这些函数 (主流库 3.1.1: MultiIndex 列，外层=列名、内层=函数)
             other_cols = [c for c in self._df._columns if c not in self._by]
-            for fname in func:
-                sub = self._agg({c: fname for c in other_cols})
-                # 重命名列以避免冲突
-                rename_map = {c: f"{c}_{fname}" for c in other_cols}
-                sub = sub.rename(columns=rename_map)
-                result_parts[str(fname)] = sub
-            # 横向拼接：取第一个 DataFrame 为基准，追加其他列
-            if not result_parts:
-                return DataFrame()
-            it = iter(result_parts.values())
-            merged = next(it)
-            for rest_df in it:
-                # 简单按列顺序横向合并
-                for col in rest_df._columns:
-                    merged[col] = rest_df[col].to_list()
-            return merged
+            keys = list(self._groups.keys())
+            col_data: Dict[str, list] = {}
+            col_pairs: list = []
+            for c in other_cols:
+                for fname in func:
+                    sub = self._agg({c: fname})
+                    col_data[f"{c}_{fname}"] = list(sub[c].values)
+                    col_pairs.append((c, str(fname)))
+            df = DataFrame(col_data)
+            df._index = [_key_label(k) for k in keys]
+            df._mi_columns = col_pairs
+            return df
         raise TypeError("agg must be str, dict or list")
 
     aggregate = agg
@@ -393,29 +566,30 @@ class DataFrameGroupBy:
         return self._agg({c: "last" for c in self._df._columns if c not in self._by})
 
     def nth(self, n: int) -> "DataFrame":
-        """返回每个分组的第 n 行。
+        """返回每个分组的第 n 行 (主流库 3.1.1: 保留含分组键列的完整行；
+        索引为原始索引；行数不足的组跳过)。
 
         :param n: 行索引 (0-based, 支持负数)
         """
-        result: Dict[str, list] = {}
-        other_cols = [c for c in self._df._columns if c not in self._by]
-        for c in other_cols:
-            result[c] = []
-
-        for key, idxs in self._groups.items():
-            for c in other_cols:
-                ser = self._df[c]
-                sub_vals = ser.iloc[idxs].values
-                if n < 0:
-                    actual_n = len(sub_vals) + n
-                else:
-                    actual_n = n
-                if 0 <= actual_n < len(sub_vals):
-                    result[c].append(sub_vals[actual_n])
-                else:
-                    result[c].append(None)
-
-        return DataFrame(result)
+        all_cols = self._df._columns
+        col_cache = self._df._cache_columns(all_cols)
+        result: Dict[str, list] = {c: [] for c in all_cols}
+        out_index = []
+        for _key, idxs in self._groups.items():
+            m = len(idxs)
+            pos = n if n >= 0 else m + n
+            if not (0 <= pos < m):
+                continue
+            row_i = idxs[pos]
+            for c in all_cols:
+                result[c].append(col_cache[c][row_i])
+            out_index.append(
+                self._df._index[row_i] if self._df._index is not None else row_i
+            )
+        df = DataFrame(result)
+        if out_index:
+            df._index = out_index
+        return df
 
     # ---------- v2.0.0: GroupBy 扩展 ----------
 
@@ -521,8 +695,40 @@ class DataFrameGroupBy:
     def quantile(self, q=0.5) -> "DataFrame":
         """返回每个分组内的分位数。
 
-        :param q: 分位数 (0-1)
+        :param q: 分位数 (0-1) 或其列表
         """
+        # 主流库 3.1.1: q 列表 → 长格式 (MI 索引 (组键, 分位数), 列=原列)
+        if isinstance(q, (list, tuple)):
+            from ..indexes import MultiIndex
+
+            other_cols = [c for c in self._df._columns if c not in self._by]
+            data: Dict[str, list] = {c: [] for c in other_cols}
+            mi_tuples: list = []
+            for key in sorted(self._groups.keys()):
+                idxs = self._groups[key]
+                k = key[0] if isinstance(key, tuple) and len(key) == 1 else key
+                for c in other_cols:
+                    vals = sorted(
+                        v for v in self._df[c].iloc[idxs].values if v is not None
+                    )
+                    for qv in q:
+                        if not vals:
+                            data[c].append(None)
+                        else:
+                            pos = qv * (len(vals) - 1)
+                            lo = int(pos)
+                            hi = min(lo + 1, len(vals) - 1)
+                            frac = pos - lo
+                            data[c].append(vals[lo] + (vals[hi] - vals[lo]) * frac)
+                        mi_tuples.append((k, qv))
+            if isinstance(self._by, (list, tuple)):
+                gname = self._by[0]
+            elif isinstance(self._by, str):
+                gname = self._by
+            else:
+                gname = None
+            mi = MultiIndex.from_tuples(mi_tuples, names=[gname, None])
+            return DataFrame(data, index=mi)
         result: Dict[str, list] = {}
         other_cols = [c for c in self._df._columns if c not in self._by]
         for c in other_cols:
@@ -541,120 +747,140 @@ class DataFrameGroupBy:
                 frac = pos - lo
                 result[c].append(vals[lo] + (vals[hi] - vals[lo]) * frac)
 
-        return DataFrame(result)
+        # 主流库 3.1.1: 结果索引为分组键（多键 → MultiIndex）
+        keys = list(self._groups.keys())
+        if len(self._by) == 1:
+            df_index = [k[0] for k in keys]
+        else:
+            df_index = list(keys)
+        return DataFrame(result, index=df_index)
 
-    def corr(self, other_col: str) -> "DataFrame":
-        """计算每个分组内两列的相关系数。
+    def corr(self, numeric_only: bool = False, min_periods: int = 1) -> "DataFrame":
+        """每个分组内数值列的两两相关系数 (主流库 3.1.1 无参签名)。
 
-        :param other_col: 目标列名
+        结果行索引为 (分组键, 列名)，列为各数值列。
         """
-        numeric_cols = [c for c in self._df._columns if c not in self._by]
-        result: Dict[str, list] = {}
-        for c in numeric_cols:
-            if c != other_col:
-                result[c] = []
-
+        cols = sorted(c for c in self._df._columns if c not in self._by)
+        result: Dict[str, list] = {c: [] for c in cols}
         for key, idxs in self._groups.items():
-            for k, c in zip(key, self._by):
-                result[c].append(k)
-            # 获取 other_col 的值
-            other_vals = [self._df._inner.get_column(other_col).values[i] for i in idxs]
-            for c in numeric_cols:
-                if c == other_col:
-                    continue
-                col_vals = [self._df._inner.get_column(c).values[i] for i in idxs]
-                pairs = [
-                    (a, b)
-                    for a, b in zip(col_vals, other_vals)
-                    if a is not None and b is not None
-                ]
-                if len(pairs) < 2:
-                    result[c].append(None)
-                    continue
-                ma = sum(a for a, b in pairs) / len(pairs)
-                mb = sum(b for a, b in pairs) / len(pairs)
-                num = sum((a - ma) * (b - mb) for a, b in pairs)
-                da = (sum((a - ma) ** 2 for a, b in pairs)) ** 0.5
-                db = (sum((b - mb) ** 2 for a, b in pairs)) ** 0.5
-                if da == 0 or db == 0:
-                    result[c].append(None)
-                else:
-                    result[c].append(num / (da * db))
+            col_vals = {
+                c: [self._df._inner.get_column(c).values[i] for i in idxs] for c in cols
+            }
+            for a in cols:
+                for b in cols:
+                    if a == b:
+                        result[b].append(1.0)
+                        continue
+                    pairs = [
+                        (x, y)
+                        for x, y in zip(col_vals[a], col_vals[b])
+                        if x is not None and y is not None
+                    ]
+                    if len(pairs) < 2:
+                        result[b].append(None)
+                        continue
+                    ma = sum(p[0] for p in pairs) / len(pairs)
+                    mb = sum(p[1] for p in pairs) / len(pairs)
+                    num = sum((x - ma) * (y - mb) for x, y in pairs)
+                    da = (sum((x - ma) ** 2 for x, _ in pairs)) ** 0.5
+                    db = (sum((y - mb) ** 2 for _, y in pairs)) ** 0.5
+                    result[b].append(num / (da * db) if da and db else None)
+        df_index = [
+            (key if len(self._by) > 1 else key[0], c) for key in self._groups for c in cols
+        ]
+        return DataFrame(result, index=df_index)
 
-        return DataFrame(result)
+    def cov(
+        self, ddof: int = 1, numeric_only: bool = False, min_periods: int = 1
+    ) -> "DataFrame":
+        """每个分组内数值列的两两协方差 (主流库 3.1.1 无参签名)。
 
-    def cov(self, other_col: str) -> "DataFrame":
-        """计算每个分组内两列的协方差。
-
-        :param other_col: 目标列名
+        结果行索引为 (分组键, 列名)，列为各数值列。
         """
-        numeric_cols = [c for c in self._df._columns if c not in self._by]
-        result: Dict[str, list] = {}
-        for c in numeric_cols:
-            if c != other_col:
-                result[c] = []
-
+        cols = sorted(c for c in self._df._columns if c not in self._by)
+        result: Dict[str, list] = {c: [] for c in cols}
         for key, idxs in self._groups.items():
-            for k, c in zip(key, self._by):
-                result[c].append(k)
-            other_vals = [self._df._inner.get_column(other_col).values[i] for i in idxs]
-            for c in numeric_cols:
-                if c == other_col:
-                    continue
-                col_vals = [self._df._inner.get_column(c).values[i] for i in idxs]
-                pairs = [
-                    (a, b)
-                    for a, b in zip(col_vals, other_vals)
-                    if a is not None and b is not None
-                ]
-                if len(pairs) < 2:
-                    result[c].append(None)
-                    continue
-                ma = sum(a for a, b in pairs) / len(pairs)
-                mb = sum(b for a, b in pairs) / len(pairs)
-                result[c].append(
-                    sum((a - ma) * (b - mb) for a, b in pairs) / len(pairs)
-                )
+            col_vals = {
+                c: [self._df._inner.get_column(c).values[i] for i in idxs] for c in cols
+            }
+            for a in cols:
+                for b in cols:
+                    pairs = [
+                        (x, y)
+                        for x, y in zip(col_vals[a], col_vals[b])
+                        if x is not None and y is not None
+                    ]
+                    n = len(pairs)
+                    if n < 2 or n - ddof < 1:
+                        result[b].append(None)
+                        continue
+                    ma = sum(p[0] for p in pairs) / n
+                    mb = sum(p[1] for p in pairs) / n
+                    result[b].append(
+                        sum((x - ma) * (y - mb) for x, y in pairs) / (n - ddof)
+                    )
+        df_index = [
+            (key if len(self._by) > 1 else key[0], c) for key in self._groups for c in cols
+        ]
+        return DataFrame(result, index=df_index)
 
-        return DataFrame(result)
+    def corrwith(self, other) -> "DataFrame":
+        """计算每个分组内各列与 other 的相关系数。
 
-    def corrwith(self, other: "DataFrame") -> "Series":
-        """计算每个分组内与另一个 DataFrame 的列相关系数。
-
-        :param other: 另一个 DataFrame
+        :param other: 另一个 Series（按位置对齐）或 DataFrame
         """
         from ..series import Series
 
-        result: Dict[str, float] = {}
-        for c in self._df._columns:
-            if c in self._by or c not in other._columns:
-                continue
-            all_pairs = []
-            for idxs in self._groups.values():
-                col_a = [self._df._inner.get_column(c).values[i] for i in idxs]
-                col_b = [other._inner.get_column(c).values[i] for i in idxs]
-                all_pairs.extend(
-                    [
-                        (a, b)
-                        for a, b in zip(col_a, col_b)
-                        if a is not None and b is not None
-                    ]
+        # 主流库 3.1.1: other 可为 Series（各列与该 Series 逐组相关）
+        if isinstance(other, Series):
+            other_get = {c: list(other.values) for c in self._df._columns}
+        else:
+            other_get = {
+                c: other._inner.get_column(c).values for c in other._columns
+            }
+
+        agg_cols = [
+            c for c in self._df._columns if c not in self._by and c in other_get
+        ]
+        group_keys = list(self._groups.keys())
+
+        def _corr(a, b):
+            pairs = [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
+            if len(pairs) < 2:
+                return None
+            ma = sum(x for x, _ in pairs) / len(pairs)
+            mb = sum(y for _, y in pairs) / len(pairs)
+            num = sum((x - ma) * (y - mb) for x, y in pairs)
+            da = sum((x - ma) ** 2 for x, _ in pairs) ** 0.5
+            db = sum((y - mb) ** 2 for _, y in pairs) ** 0.5
+            return num / (da * db) if da > 0 and db > 0 else None
+
+        result: Dict[str, list] = {}
+        for c in agg_cols:
+            col_a = self._df._inner.get_column(c).values
+            result[c] = [
+                _corr(
+                    [col_a[i] for i in self._groups[key]],
+                    [other_get[c][i] for i in self._groups[key]],
                 )
-            if len(all_pairs) < 2:
-                result[c] = None
-                continue
-            ma = sum(a for a, b in all_pairs) / len(all_pairs)
-            mb = sum(b for a, b in all_pairs) / len(all_pairs)
-            num = sum((a - ma) * (b - mb) for a, b in all_pairs)
-            da = (sum((a - ma) ** 2 for a, b in all_pairs)) ** 0.5
-            db = (sum((b - mb) ** 2 for a, b in all_pairs)) ** 0.5
-            result[c] = num / (da * db) if da > 0 and db > 0 else None
-        return Series(result)
+                for key in group_keys
+            ]
+        idx = [
+            _unstringify_key(k[0])
+            if isinstance(k, tuple) and len(k) == 1
+            else _unstringify_key(k)
+            for k in group_keys
+        ]
+        # 主流库 3.1.1: 结果恒为 DataFrame（单列亦然）
+        out = DataFrame(result)
+        out._index = idx
+        return out
 
     def pct_change(self, periods: int = 1) -> "DataFrame":
         """返回每个分组内的百分比变化。"""
+        other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {}
-        for c in self._df._columns:
+        for c in other_cols:
             result[c] = [None] * self._df._nrows
 
         for idxs in self._groups.values():
@@ -672,11 +898,12 @@ class DataFrameGroupBy:
                     ):
                         result[c][idx] = None
                     else:
-                        result[c][idx] = (vals[j] - vals[j - periods]) / vals[
-                            j - periods
-                        ]
+                        # 主流库 3.1.1 公式: cur / prev - 1
+                        result[c][idx] = vals[j] / vals[j - periods] - 1
 
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def rolling(self, window: int, min_periods=None) -> "DataFrame":
         """返回每个分组内的滚动窗口聚合结果 (按组应用 rolling)。"""
@@ -862,8 +1089,17 @@ class DataFrameGroupBy:
                 result[c].append(s4 / (s2**2) - 3)
         return DataFrame(result)
 
-    def nunique(self) -> "DataFrame":
-        """分组唯一值计数。"""
+    def nunique(self, dropna: bool = True) -> "DataFrame":
+        """分组唯一值计数。
+
+        :param dropna: 是否排除 None/NaN (主流库 3.1.1: False 时缺失计为一个唯一值)
+        """
+
+        def _missing(v) -> bool:
+            if v is None:
+                return True
+            return isinstance(v, float) and v != v
+
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {}
         for c in other_cols:
@@ -871,9 +1107,15 @@ class DataFrameGroupBy:
 
         for key, idxs in self._groups.items():
             for c in other_cols:
-                vals = [v for v in self._df[c].iloc[idxs].values if v is not None]
-                result[c].append(len(set(vals)))
-        return DataFrame(result)
+                raw = list(self._df[c].iloc[idxs].values)
+                if dropna:
+                    vals = {v for v in raw if not _missing(v)}
+                else:
+                    vals = {("__missing__",) if _missing(v) else v for v in raw}
+                result[c].append(len(vals))
+        df = DataFrame(result)
+        df._index = [_key_label(k) for k in self._groups.keys()]
+        return df
 
     def size(self) -> "Series":
         """返回每个分组的大小。"""
@@ -921,90 +1163,199 @@ class DataFrameGroupBy:
                             sizes = [p[1] for p in sorted_pairs]
                         break
 
+        # 单列分组：键为标量（主流库 语义）；多列分组保持元组键
+        if len(self._by) == 1:
+            keys = [k[0] if isinstance(k, tuple) else k for k in keys]
         return Series(sizes, index=keys)
 
     def describe(self) -> "DataFrame":
-        """分组描述统计。每行为一个统计量，每列为 '列名_组键'。"""
-        other_cols = [c for c in self._df._columns if c not in self._by]
+        """分组描述统计 (主流库 3.1.1: index=分组键, 列=MultiIndex(数值列外层/统计量内层))。"""
         stats = ["count", "mean", "std", "min", "25%", "50%", "75%", "max"]
-        group_keys = list(self._groups.keys())
-        result: Dict[str, list] = {"stat": stats}
+        other_cols = [c for c in self._df._columns if c not in self._by]
+        numeric_cols = [
+            c
+            for c in other_cols
+            if self._df._inner.get_column(c).dtype in ("int64", "float64", "bool")
+        ]
+        try:
+            group_keys = sorted(self._groups.keys())
+        except TypeError:
+            group_keys = list(self._groups.keys())
 
-        for c in other_cols:
-            for gk in group_keys:
-                col_name = f"{c}_{gk}" if len(group_keys) > 1 else c
-                result[col_name] = []
-                idxs = self._groups[gk]
-                sub_vals = [v for v in self._df[c].iloc[idxs].values if v is not None]
-                for stat_name in stats:
-                    if not sub_vals:
-                        result[col_name].append(None)
-                        continue
-                    if stat_name == "count":
-                        result[col_name].append(len(sub_vals))
-                    elif stat_name == "mean":
-                        result[col_name].append(sum(sub_vals) / len(sub_vals))
-                    elif stat_name == "std":
-                        n = len(sub_vals)
-                        if n > 1:
-                            m = sum(sub_vals) / n
-                            variance = sum((x - m) ** 2 for x in sub_vals) / (n - 1)
-                            result[col_name].append(variance**0.5)
-                        else:
-                            result[col_name].append(None)
-                    elif stat_name == "min":
-                        result[col_name].append(min(sub_vals))
-                    elif stat_name == "max":
-                        result[col_name].append(max(sub_vals))
-                    elif stat_name == "50%":
-                        sv = sorted(sub_vals)
-                        n = len(sv)
-                        result[col_name].append(
-                            sv[n // 2]
-                            if n % 2 == 1
-                            else (sv[n // 2 - 1] + sv[n // 2]) / 2
-                        )
-                    elif stat_name == "25%":
-                        sv = sorted(sub_vals)
-                        n = len(sv)
-                        pos = 0.25 * (n - 1)
-                        lo = int(pos)
-                        hi = min(lo + 1, n - 1)
-                        result[col_name].append(sv[lo] + (sv[hi] - sv[lo]) * (pos - lo))
-                    elif stat_name == "75%":
-                        sv = sorted(sub_vals)
-                        n = len(sv)
-                        pos = 0.75 * (n - 1)
-                        lo = int(pos)
-                        hi = min(lo + 1, n - 1)
-                        result[col_name].append(sv[lo] + (sv[hi] - sv[lo]) * (pos - lo))
+        def _stat(s, vals):
+            n = len(vals)
+            if n == 0:
+                return None
+            if s == "count":
+                return float(n)
+            if s == "mean":
+                return sum(vals) / n
+            if s == "std":
+                if n < 2:
+                    return None
+                m = sum(vals) / n
+                return (sum((x - m) ** 2 for x in vals) / (n - 1)) ** 0.5
+            if s == "min":
+                return min(vals)
+            if s == "max":
+                return max(vals)
+            # 25%/50%/75%: 线性插值分位数 (主流库 quantile 默认)
+            sv = sorted(vals)
+            pos = float(s.rstrip("%")) / 100.0 * (n - 1)
+            lo = int(pos)
+            hi = min(lo + 1, n - 1)
+            return sv[lo] + (sv[hi] - sv[lo]) * (pos - lo)
 
-        return DataFrame(result)
+        new_data = {}
+        for c in numeric_cols:
+            col_values = [
+                self._df._inner.get_column(c).values[i] for i in range(self._df._nrows)
+            ]
+            for s in stats:
+                col_data = []
+                for key in group_keys:
+                    sub_vals = [
+                        v for v in (col_values[i] for i in self._groups[key]) if v is not None
+                    ]
+                    col_data.append(_stat(s, sub_vals))
+                new_data[f"{c}\x1f{s}"] = col_data
+        result_df = DataFrame(new_data)
+        result_df._mi_columns = [(c, s) for c in numeric_cols for s in stats]
+        # 单分组键: 1 元 tuple → 标量索引 (主流库 3.1.1)；多键: 保留 tuple (MultiIndex)
+        result_df._index = [
+            k[0] if isinstance(k, tuple) and len(k) == 1 else k for k in group_keys
+        ]
+        return result_df
 
     def apply(self, func, *args, **kwargs) -> "DataFrame":
-        """对每个分组应用函数。
+        """对每个分组应用函数 (主流库 3.1.1: include_groups 默认 False)。
 
-        :param func: 接收 DataFrame 的函数
+        :param func: 接收 DataFrame 的函数（默认不含分组键列）
+        :return: 拼接结果，索引为 (分组键, 原始行索引) 的 MultiIndex
         """
+        kwargs.pop("include_groups", None)
+        drop_cols = [c for c in self._by if c in self._df._columns]
+        cols = [c for c in self._df._columns if c not in drop_cols]
         parts = []
+        part_index = []
         for key, idxs in self._groups.items():
-            sub_df = self._df.iloc[idxs]
+            sub_df = self._df[cols].iloc[idxs]
             result = func(sub_df, *args, **kwargs)
             if isinstance(result, DataFrame):
                 parts.append(result)
             elif isinstance(result, dict):
                 parts.append(DataFrame(result))
+            else:
+                continue
+            label = key[0] if len(key) == 1 else key
+            part_index.extend((label, i) for i in idxs)
         if not parts:
             return DataFrame()
-        return DataFrame.concat(parts)
+        out = DataFrame.concat(parts, axis=0)
+        out._index = part_index
+        return out
 
     def transform(self, func, *args, **kwargs) -> "DataFrame":
         """对每个分组应用变换函数，返回与原 DataFrame 等长的结果。
 
-        :param func: 接收 DataFrame 的函数
+        :param func: 函数名 (str)、{列: 函数} dict 或接收 DataFrame 的函数
         """
+        if isinstance(func, (list, tuple)):
+            # 主流库 3.1.1: list of 函数名 → 逐函数变换，列 MI (var, func)，var 外层
+            # str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            for f in func:
+                if isinstance(f, str) and f not in _TRANSFORM_KERNEL_ALLOWLIST:
+                    raise ValueError(
+                        f"'{f}' is not a valid function name for transform(name)"
+                    )
+            other_cols = [c for c in self._df._columns if c not in self._by]
+            mi_cols: list = []
+            merged: Dict[str, list] = {}
+            for c in other_cols:
+                for f in func:
+                    sr = self[c].agg(f, *args, **kwargs)
+                    sr_index = list(sr._index) if sr._index is not None else []
+                    key_map = dict(zip(sr_index, list(sr.values)))
+                    col_vals = [None] * self._df._nrows
+                    for key, idxs in self._groups.items():
+                        val = key_map.get(_key_label(key))
+                        for i in idxs:
+                            col_vals[i] = val
+                    mk = (c, f)
+                    mi_cols.append(mk)
+                    merged[str(mk)] = col_vals
+            out = DataFrame(merged)
+            out._index = list(self._df._index)
+            out._mi_columns = mi_cols
+            return out
+        if isinstance(func, dict):
+            # 主流库 3.1.1: {列: 函数} 逐列变换，结果仅含 dict 的列（原索引）
+            result: Dict[str, list] = {c: [None] * self._df._nrows for c in func}
+            for c, f in func.items():
+                sr = self[c].agg(f)
+                sr_index = list(sr._index) if sr._index is not None else []
+                key_map = dict(zip(sr_index, list(sr.values)))
+                for key, idxs in self._groups.items():
+                    val = key_map.get(_key_label(key))
+                    for i in idxs:
+                        result[c][i] = val
+            out = DataFrame(result)
+            out._index = list(self._df._index)
+            return out
+        if isinstance(func, str):
+            # 主流库 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            if func not in _TRANSFORM_KERNEL_ALLOWLIST:
+                raise ValueError(
+                    f"'{func}' is not a valid function name for transform(name)"
+                )
+            if func == "cumcount":
+                # 主流库 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行），非 DataFrame
+                vals = [None] * self._df._nrows
+                for key, idxs in self._groups.items():
+                    for j, idx in enumerate(idxs):
+                        vals[idx] = j
+                return Series(vals, index=list(self._df._index))
+            other_cols = [c for c in self._df._columns if c not in self._by]
+            result: Dict[str, list] = {
+                c: [None] * self._df._nrows for c in other_cols
+            }
+            if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
+                # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                for c in other_cols:
+                    for key, idxs in self._groups.items():
+                        sub_s = self._df.iloc[idxs][c]
+                        if func == "cumsum":
+                            rvals = sub_s.cumsum().values
+                        elif func == "cumprod":
+                            rvals = sub_s.cumprod().values
+                        elif func == "cummin":
+                            rvals = sub_s.cummin().values
+                        elif func == "cummax":
+                            rvals = sub_s.cummax().values
+                        elif func == "diff":
+                            rvals = sub_s.diff(*args, **kwargs).values
+                        elif func == "shift":
+                            rvals = sub_s.shift(*args, **kwargs).values
+                        else:  # pct_change
+                            rvals = sub_s.pct_change(*args, **kwargs).values
+                        for j, idx in enumerate(idxs):
+                            result[c][idx] = rvals[j] if j < len(rvals) else None
+            else:
+                # 函数名 → 逐列聚合结果广播到组内各行（排除键列）
+                for c in other_cols:
+                    sr = self[c].agg(func, *args, **kwargs)
+                    sr_index = list(sr._index) if sr._index is not None else []
+                    key_map = dict(zip(sr_index, list(sr.values)))
+                    for key, idxs in self._groups.items():
+                        val = key_map.get(_key_label(key))
+                        for i in idxs:
+                            result[c][i] = val
+            out = DataFrame(result)
+            out._index = list(self._df._index)
+            return out
+        all_cols = list(self._df._columns)
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in all_cols
         }
         for key, idxs in self._groups.items():
             sub_df = self._df.iloc[idxs]
@@ -1036,7 +1387,7 @@ class DataFrameGroupBy:
         """分组累加和。"""
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1046,13 +1397,15 @@ class DataFrameGroupBy:
                     if vals[j] is not None:
                         cum += vals[j]
                     result[c][idx] = cum
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def cumprod(self) -> "DataFrame":
         """分组累乘积。"""
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1062,13 +1415,15 @@ class DataFrameGroupBy:
                     if vals[j] is not None:
                         cum *= vals[j]
                     result[c][idx] = cum
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def cummax(self) -> "DataFrame":
         """分组累最大值。"""
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1078,13 +1433,15 @@ class DataFrameGroupBy:
                     if vals[j] is not None:
                         cur_max = vals[j] if cur_max is None else max(cur_max, vals[j])
                     result[c][idx] = cur_max
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def cummin(self) -> "DataFrame":
         """分组累最小值。"""
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1094,7 +1451,9 @@ class DataFrameGroupBy:
                     if vals[j] is not None:
                         cur_min = vals[j] if cur_min is None else min(cur_min, vals[j])
                     result[c][idx] = cur_min
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def diff(self, periods: int = 1) -> "DataFrame":
         """分组差分。
@@ -1103,7 +1462,7 @@ class DataFrameGroupBy:
         """
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1115,7 +1474,9 @@ class DataFrameGroupBy:
                         and vals[j - periods] is not None
                     ):
                         result[c][idx] = vals[j] - vals[j - periods]
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def shift(self, periods: int = 1, fill_value=None) -> "DataFrame":
         """分组位移。
@@ -1125,7 +1486,7 @@ class DataFrameGroupBy:
         """
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1135,10 +1496,12 @@ class DataFrameGroupBy:
                         result[c][idx] = vals[j - periods]
                     elif fill_value is not None:
                         result[c][idx] = fill_value
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
-    def fillna(self, value=None, method=None, limit=None) -> "DataFrame":
-        """分组填充缺失值。
+    def _fillna_impl(self, value=None, method=None, limit=None) -> "DataFrame":
+        """分组填充缺失值（主流库 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
 
         :param value: 填充值
         :param method: 填充方法 ('ffill'/'bfill')
@@ -1146,7 +1509,7 @@ class DataFrameGroupBy:
         """
         other_cols = [c for c in self._df._columns if c not in self._by]
         result: Dict[str, list] = {
-            c: [None] * self._df._nrows for c in self._df._columns
+            c: [None] * self._df._nrows for c in other_cols
         }
         for idxs in self._groups.values():
             for c in other_cols:
@@ -1184,15 +1547,17 @@ class DataFrameGroupBy:
                 else:
                     for j, idx in enumerate(idxs):
                         result[c][idx] = value if vals[j] is None else vals[j]
-        return DataFrame(result)
+        df = DataFrame(result)
+        df._index = list(self._df._index)
+        return df
 
     def ffill(self, limit=None) -> "DataFrame":
         """分组前向填充。"""
-        return self.fillna(method="ffill", limit=limit)
+        return self._fillna_impl(method="ffill", limit=limit)
 
     def bfill(self, limit=None) -> "DataFrame":
         """分组后向填充。"""
-        return self.fillna(method="bfill", limit=limit)
+        return self._fillna_impl(method="bfill", limit=limit)
 
     def head(self, n: int = 5) -> "DataFrame":
         """返回每个分组的前 n 行。
@@ -1213,6 +1578,54 @@ class DataFrameGroupBy:
         for idxs in self._groups.values():
             keep_indices.extend(idxs[-n:] if n <= len(idxs) else idxs)
         return self._df.iloc[keep_indices]
+
+    def pipe(self, func, *args, **kwargs):
+        """将分组对象传递给函数（对齐 主流库）。"""
+        return func(self, *args, **kwargs)
+
+    def sample(
+        self,
+        n=None,
+        frac=None,
+        replace: bool = False,
+        random_state=None,
+        axis: int = 0,
+    ) -> "DataFrame":
+        """每组随机抽样（对齐 主流库 语义；随机流内部实现与 主流库 不同）。"""
+        import random as _random
+
+        if n is None and frac is None:
+            n = 1
+        if n is not None and frac is not None:
+            raise ValueError("Please enter a value for `frac` OR `n`, not both")
+        if n is not None and n < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `n` >= 0."
+            )
+        if frac is not None and frac < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `frac` >= 0."
+            )
+        if frac is not None and frac > 1 and not replace:
+            raise ValueError(
+                "Replace has to be set to `True` when upsampling the population "
+                "`frac` > 1."
+            )
+        rng = _random.Random(random_state)
+        rows: list = []
+        for _key, idxs in self._groups.items():
+            size = len(idxs)
+            k = n if n is not None else int(round(frac * size))
+            if k > size and not replace:
+                raise ValueError(
+                    "Cannot take a larger sample than population when 'replace=False'"
+                )
+            if replace:
+                picks = rng.choices(range(size), k=k)
+            else:
+                picks = sorted(rng.sample(range(size), k))
+            rows.extend(idxs[p] for p in picks)
+        return self._df.iloc[rows]
 
     def idxmax(self) -> "DataFrame":
         """分组最大值索引。"""
@@ -1266,13 +1679,21 @@ class DataFrameGroupBy:
 
     @property
     def groups(self) -> dict:
-        """返回 {分组键: [索引]} 字典。"""
-        return dict(self._groups)
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
+
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): v for k, v in self._groups.items()}
 
     @property
     def indices(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典。"""
-        return dict(self._groups)
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
+
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): v for k, v in self._groups.items()}
 
     def _agg_with_ddof(self, func_name: str, ddof: int) -> "DataFrame":
         """支持 ddof 参数的聚合方法。
@@ -1307,13 +1728,7 @@ class DataFrameGroupBy:
                     result[c].append((variance / n) ** 0.5)
         return DataFrame(result)
 
-    def pad(self, limit=None) -> "DataFrame":
-        """前向填充别名 (主流库对齐)。"""
-        return self.ffill(limit=limit)
-
-    def backfill(self, limit=None) -> "DataFrame":
-        """后向填充别名 (主流库对齐)。"""
-        return self.bfill(limit=limit)
+    # 主流库 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
 
     @property
     def as_index(self) -> bool:
@@ -1348,11 +1763,13 @@ class DataFrameGroupBy:
         n = self._df._nrows
         vals_all = {c: list(self._df[c].values) for c in cols}
         if len(self._by) == 1:
-            by_vals = list(self._df[self._by[0]].values)
+            if isinstance(self._by[0], (list, tuple)):
+                by_vals = list(self._by[0])
+            else:
+                by_vals = list(self._df[self._by[0]].values)
 
             def key_fn(i):
                 return by_vals[i]
-
         else:
             by_cols = [list(self._df[c].values) for c in self._by]
 

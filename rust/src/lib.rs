@@ -33,6 +33,7 @@ fn veloxframe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     // factorize 编码
     m.add_function(wrap_pyfunction!(crate::core::series::factorize, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::core::series::detect_dt_types, m)?)?;
     // Excel 读写
     m.add_function(wrap_pyfunction!(crate::core::io::excel::read_xlsx, m)?)?;
     m.add_function(wrap_pyfunction!(crate::core::io::excel::write_xlsx, m)?)?;

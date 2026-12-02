@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Optional
+
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
+
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
-from typing import Any, Optional, Union
 
 
 class DatetimeAccessor:
@@ -95,14 +100,12 @@ class DatetimeAccessor:
         """返回时间部分。"""
         return self._apply_dt(lambda x: x.time())
 
-    @property
     def day_name(self) -> Series:
-        """返回星期名称。"""
+        """返回星期名称 (主流库 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%A"))
 
-    @property
     def month_name(self) -> Series:
-        """返回月份名称。"""
+        """返回月份名称 (主流库 3.1.1 为方法)。"""
         return self._apply_dt(lambda x: x.strftime("%B"))
 
     def strftime(self, fmt: str) -> Series:
@@ -119,6 +122,355 @@ class DatetimeAccessor:
             格式化后的字符串 Series。
         """
         return self._apply_dt(lambda x: x.strftime(fmt) if x is not None else None)
+
+    # ---------- 第三轮补全: 组件属性 / floor/ceil/round / isocalendar 等 ----------
+
+    # freq → timedelta 映射 (floor/ceil/round 用)
+    _FREQ_DELTA = None
+
+    @classmethod
+    def _freq_delta(cls, freq: str):
+        if cls._FREQ_DELTA is None:
+            from datetime import timedelta
+
+            cls._FREQ_DELTA = {
+                "W": timedelta(weeks=1),
+                "D": timedelta(days=1),
+                "d": timedelta(days=1),
+                "h": timedelta(hours=1),
+                "H": timedelta(hours=1),
+                "min": timedelta(minutes=1),
+                "T": timedelta(minutes=1),
+                "s": timedelta(seconds=1),
+                "S": timedelta(seconds=1),
+                "ms": timedelta(milliseconds=1),
+                "us": timedelta(microseconds=1),
+                "ns": timedelta(microseconds=1),
+            }
+        if freq not in cls._FREQ_DELTA:
+            raise ValueError(f"unsupported freq: {freq}")
+        return cls._FREQ_DELTA[freq]
+
+    @staticmethod
+    def _floor_one(x, freq: str):
+        """单个 datetime 向下取整到 freq 边界。"""
+        from datetime import timedelta
+
+        if freq == "W":
+            # 主流库 W 以周日为边界
+            days_since_sunday = (x.weekday() + 1) % 7
+            return (x - timedelta(days=days_since_sunday)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+        d = DatetimeAccessor._freq_delta(freq)
+        if d >= timedelta(days=1):
+            return x.replace(hour=0, minute=0, second=0, microsecond=0)
+        if d >= timedelta(hours=1):
+            return x.replace(minute=0, second=0, microsecond=0)
+        if d >= timedelta(minutes=1):
+            return x.replace(second=0, microsecond=0)
+        if d >= timedelta(seconds=1):
+            return x.replace(microsecond=0)
+        if d >= timedelta(milliseconds=1):
+            return x.replace(microsecond=(x.microsecond // 1000) * 1000)
+        return x
+
+    @staticmethod
+    def _ceil_one(x, freq: str):
+        f = DatetimeAccessor._floor_one(x, freq)
+        if f == x:
+            return x
+        return f + DatetimeAccessor._freq_delta(freq)
+
+    @staticmethod
+    def _infer_unit(dts: list) -> str:
+        """推断序列的最小精确单位 (naive: 取首个非空值的精度)。"""
+        valid = [x for x in dts if x is not None]
+        if not valid:
+            return "D"
+        if any(x.microsecond % 1000 != 0 for x in valid):
+            return "us"
+        if any(x.microsecond != 0 for x in valid):
+            return "ms"
+        if any(x.second != 0 for x in valid):
+            return "s"
+        if any(x.minute != 0 for x in valid):
+            return "min"
+        if any(x.hour != 0 for x in valid):
+            return "h"
+        return "D"
+
+    def floor(self, freq: Optional[str] = None) -> Series:
+        """向下取整到 freq 边界 (freq 缺省用序列单位)。"""
+        if freq is None:
+            freq = self._infer_unit(self._get_dt_values())
+        return self._apply_dt(lambda x: self._floor_one(x, freq))
+
+    def ceil(self, freq: Optional[str] = None) -> Series:
+        """向上取整到 freq 边界 (freq 缺省用序列单位)。"""
+        if freq is None:
+            freq = self._infer_unit(self._get_dt_values())
+        return self._apply_dt(lambda x: self._ceil_one(x, freq))
+
+    def round(self, freq: Optional[str] = None) -> Series:
+        """四舍五入到 freq 边界 (freq 缺省用序列单位；平局银行家舍入，对齐 主流库)。"""
+        if freq is None:
+            freq = self._infer_unit(self._get_dt_values())
+
+        from datetime import datetime as _dt
+
+        delta = self._freq_delta(freq)
+        epoch = _dt(1970, 1, 1)
+
+        def f(x):
+            fl = self._floor_one(x, freq)
+            cl = self._ceil_one(x, freq)
+            if cl == fl:
+                return fl
+            # 恰在中间点 → 银行家舍入：floor 周期序号偶 → floor，奇 → ceil
+            if (x - fl).total_seconds() * 2 == (cl - fl).total_seconds():
+                n = int((fl - epoch).total_seconds() // delta.total_seconds())
+                return fl if n % 2 == 0 else cl
+            return fl if (x - fl) < (cl - x) else cl
+
+        return self._apply_dt(f)
+
+    def normalize(self) -> Series:
+        """时间部分归零 (00:00:00)。"""
+        return self._apply_dt(
+            lambda x: x.replace(hour=0, minute=0, second=0, microsecond=0)
+        )
+
+    @property
+    def weekday(self) -> Series:
+        """星期 (0=周一 ... 6=周日)。"""
+        return self._apply_dt(lambda x: x.weekday())
+
+    @property
+    def day_of_week(self) -> Series:
+        """星期 (0=周一 ... 6=周日)。"""
+        return self._apply_dt(lambda x: x.weekday())
+
+    @property
+    def dayofweek(self) -> Series:
+        """星期 (0=周一 ... 6=周日)。"""
+        return self._apply_dt(lambda x: x.weekday())
+
+    @property
+    def weekday_name(self) -> Series:
+        """星期名称。"""
+        return self._apply_dt(lambda x: x.strftime("%A"))
+
+    @property
+    def day_of_year(self) -> Series:
+        """年内第几天 (1-366)。"""
+        return self._apply_dt(lambda x: x.timetuple().tm_yday)
+
+    @property
+    def dayofyear(self) -> Series:
+        """年内第几天 (1-366)。"""
+        return self._apply_dt(lambda x: x.timetuple().tm_yday)
+
+    @property
+    def is_leap_year(self) -> Series:
+        """是否闰年。"""
+        return self._apply_dt(
+            lambda x: x.year % 4 == 0 and (x.year % 100 != 0 or x.year % 400 == 0)
+        )
+
+    @property
+    def microsecond(self) -> Series:
+        return self._apply_dt(lambda x: x.microsecond)
+
+    @property
+    def millisecond(self) -> Series:
+        return self._apply_dt(lambda x: x.microsecond // 1000)
+
+    @property
+    def nanosecond(self) -> Series:
+        """Python datetime 无纳秒精度，恒为 0。"""
+        return self._apply_dt(lambda x: 0)
+
+    @property
+    def quarter(self) -> Series:
+        """季度 (1-4)。"""
+        return self._apply_dt(lambda x: (x.month - 1) // 3 + 1)
+
+    @property
+    def days_in_month(self) -> Series:
+        """所在月份的天数。"""
+        import calendar
+
+        return self._apply_dt(lambda x: calendar.monthrange(x.year, x.month)[1])
+
+    @property
+    def daysinmonth(self) -> Series:
+        """所在月份的天数 (主流库 别名)。"""
+        return self.days_in_month
+
+    @property
+    def is_month_start(self) -> Series:
+        """是否为当月第一天。"""
+        return self._apply_dt(lambda x: x.day == 1)
+
+    @property
+    def is_month_end(self) -> Series:
+        """是否为当月最后一天。"""
+        import calendar
+
+        return self._apply_dt(
+            lambda x: x.day == calendar.monthrange(x.year, x.month)[1]
+        )
+
+    @property
+    def is_quarter_start(self) -> Series:
+        """是否为当季第一天。"""
+        return self._apply_dt(lambda x: x.day == 1 and x.month in (1, 4, 7, 10))
+
+    @property
+    def is_quarter_end(self) -> Series:
+        """是否为当季最后一天。"""
+        import calendar
+
+        return self._apply_dt(
+            lambda x: x.day == calendar.monthrange(x.year, x.month)[1]
+            and x.month in (3, 6, 9, 12)
+        )
+
+    @property
+    def is_year_start(self) -> Series:
+        """是否为 1 月 1 日。"""
+        return self._apply_dt(lambda x: x.month == 1 and x.day == 1)
+
+    @property
+    def is_year_end(self) -> Series:
+        """是否为 12 月 31 日。"""
+        return self._apply_dt(lambda x: x.month == 12 and x.day == 31)
+
+    @property
+    def freq(self):
+        """Series 索引的频率 (未知时 None, 对齐 主流库)。"""
+        return getattr(self._s._index, "_freq", None)
+
+    @property
+    def unit(self) -> Series:
+        """序列的最小精确单位 (D/h/min/s/ms/us)。"""
+        u = self._infer_unit(self._get_dt_values())
+        return Series([u] * len(self._s.values), name=self._s.name, index=self._s._index)
+
+    def component(self, component: str) -> Series:
+        """返回指定组件的 Series。
+
+        支持: year/month/day/hour/minute/second/microsecond/millisecond/
+        nanosecond/weekday/dayofweek/dayofyear/quarter/days_in_month/weekofyear
+        """
+        import calendar
+
+        def f(x):
+            if component in ("dayofweek", "weekday", "day_of_week"):
+                return x.weekday()
+            if component in ("dayofyear", "day_of_year"):
+                return x.timetuple().tm_yday
+            if component == "quarter":
+                return (x.month - 1) // 3 + 1
+            if component == "days_in_month":
+                return calendar.monthrange(x.year, x.month)[1]
+            if component == "millisecond":
+                return x.microsecond // 1000
+            if component == "nanosecond":
+                return 0
+            if component == "weekofyear":
+                return x.isocalendar()[1]
+            try:
+                return getattr(x, component)
+            except AttributeError:
+                raise ValueError(f"unknown component: {component}")
+
+        return self._apply_dt(f)
+
+    def isocalendar(self) -> "DataFrame":
+        """ISO 日历: 返回 year/week/day 三列 DataFrame。"""
+        from ..dataframe import DataFrame
+
+        rows = [x.isocalendar() if x is not None else None for x in self._get_dt_values()]
+        return DataFrame(
+            {
+                "year": [r[0] if r else None for r in rows],
+                "week": [r[1] if r else None for r in rows],
+                "day": [r[2] if r else None for r in rows],
+            },
+            index=self._s._index,
+        )
+
+    @staticmethod
+    def _truncate_to_period(x, freq):
+        """截断到 freq 周期起点 (to_period / as_unit 共用)。"""
+        from datetime import timedelta
+
+        if freq in ("D", "d"):
+            return x.replace(hour=0, minute=0, second=0, microsecond=0)
+        if freq in ("H", "h"):
+            return x.replace(minute=0, second=0, microsecond=0)
+        if freq in ("T", "min", "Min", "m"):
+            return x.replace(second=0, microsecond=0)
+        if freq in ("S", "s"):
+            return x.replace(microsecond=0)
+        if freq in ("ms",):
+            return x.replace(microsecond=(x.microsecond // 1000) * 1000)
+        if freq[:1] in ("W", "w"):
+            days_since_sunday = (x.weekday() + 1) % 7
+            return (x - timedelta(days=days_since_sunday)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+        if freq in ("M", "ME"):
+            return x.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if freq in ("Y", "YE"):
+            return x.replace(
+                month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+        # us/ns 及以下精度无需截断
+        return x
+
+    def to_period(self, freq: str = "D") -> Series:
+        """转换为 Period 对象 Series (截断到周期起点, 对齐 主流库)。"""
+        from .._scalars import Period
+
+        return self._apply_dt(
+            lambda x: Period(self._truncate_to_period(x, freq), freq)
+        )
+
+    def as_unit(self, unit: str) -> Series:
+        """转换到指定精度的 datetime Series (主流库 3.x 语义, 截断到单位)。"""
+        unit_map = {"s": "s", "ms": "ms", "us": "us", "ns": "ns"}
+        if unit not in unit_map:
+            raise ValueError("Supported units are 's', 'ms', 'us', 'ns'")
+        return self._apply_dt(lambda x: self._truncate_to_period(x, unit_map[unit]))
+
+    @property
+    def timetz(self) -> Series:
+        """返回时间部分 (主流库 3.x: 带时区值附 tzinfo; 我方 naive 语义等价 time)。"""
+        return self.time
+
+    def to_pydatetime(self) -> list:
+        """转换为 Python datetime 对象列表 (对齐 主流库 返回对象数组)。"""
+        return self._get_dt_values()
+
+    def astype(self, dtype):
+        """转换底层 Series 的 dtype。"""
+        return self._s.astype(dtype)
+
+    def to_julian_date(self) -> Series:
+        """儒略日 (naive 按 UTC 处理)。"""
+        import calendar
+
+        def f(x):
+            return (
+                calendar.timegm(x.timetuple()) / 86400.0
+                + 2440587.5
+                + x.microsecond / 1e6
+            )
+
+        return self._apply_dt(f)
 
     # ---------- timedelta 相关 ----------
 
@@ -291,12 +643,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
-
-
 class _LazyProxy:
     """延迟导入代理，支持 __call__（构造）和 __getattr__（属性访问）。"""
 
@@ -323,6 +669,6 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811  # 类型注解使用
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811  # 类型注解使用

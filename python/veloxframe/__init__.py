@@ -2,6 +2,11 @@
 
 A drop-in DataFrame-like API where the heavy lifting is done in Rust.
 """
+# ============================================================================
+# 顶层缺失函数补全（续）：merge_ordered / merge_wide_to_long / interval_range
+# ============================================================================
+
+from collections import namedtuple as _namedtuple
 
 # ============================================================================
 # 类型常量
@@ -15,6 +20,27 @@ from ._scalars import (
     Period,
     Timestamp,
     Timedelta,
+)
+from .dtypes import (
+    ArrowDtype,
+    BooleanDtype,
+    CategoricalDtype,
+    DatetimeTZDtype,
+    Flags,
+    Float32Dtype,
+    Float64Dtype,
+    Int16Dtype,
+    Int32Dtype,
+    Int64Dtype,
+    Int8Dtype,
+    IntervalDtype,
+    PeriodDtype,
+    SparseDtype,
+    StringDtype,
+    UInt16Dtype,
+    UInt32Dtype,
+    UInt64Dtype,
+    UInt8Dtype,
 )
 from . import offsets
 from ._datetime import (
@@ -50,6 +76,7 @@ from .io import (
     read_clipboard,
     read_excel,
     read_feather,
+    read_fwf,
     read_gbq,
     read_hdf,
     read_html,
@@ -57,6 +84,7 @@ from .io import (
     read_orc,
     read_parquet,
     read_pickle,
+    read_sas,
     read_spss,
     read_sql,
     read_sql_query,
@@ -80,6 +108,7 @@ from .io import (
     to_xml,
 )
 from .lazyframe import LazyFrame, lazy, col, lit
+from .groupby import Grouper
 from .veloxframe import _DataFrame, _Series  # 重新导出 Rust 类型，供内部使用
 from .veloxframe import factorize as _factorize  # Rust 端 factorize
 from .series import Series
@@ -123,7 +152,7 @@ _defaults: Dict[str, Any] = dict(_options)
 
 
 def set_option(pat: str, value: Any) -> None:
-    """设置全局选项 (允许创建新选项, 与 pandas 一致)。
+    """设置全局选项 (允许创建新选项, 与 主流库 一致)。
 
     :param pat: 选项名 (如 'display.max_rows')
     :param value: 选项值
@@ -159,6 +188,103 @@ def reset_option(pat: str) -> None:
         raise ValueError(f"Unknown option: {pat!r}")
 
 
+# ---------------------------------------------------------------------------
+# 选项描述文本（供 describe_option 使用）
+# ---------------------------------------------------------------------------
+
+_OPTION_DESCRIPTIONS: Dict[str, str] = {
+    "display.max_rows": "Max rows to display before truncating; None means unlimited.",
+    "display.max_columns": "Max columns to display before truncating.",
+    "display.width": "Terminal width in characters; controls frame line wrapping.",
+    "display.precision": "Floating-point display precision (decimal digits).",
+    "display.max_colwidth": "Max column width in characters before truncating.",
+    "display.max_info_rows": "Max rows shown in DataFrame.info output.",
+    "display.max_info_columns": "Max columns shown in DataFrame.info output.",
+    "display.expand_frame_repr": "Whether to expand the frame repr to full width.",
+    "display.large_repr": "How to render large objects: 'truncate' or 'info'.",
+    "display.memory_usage": "Whether to show memory usage in repr.",
+    "display.float_format": "Callable used to format floating-point numbers.",
+    "display.colheader_justify": "Column header alignment: 'right' or 'left'.",
+    "display.date_dayfirst": "Day-first date parsing.",
+    "display.date_yearfirst": "Year-first date parsing.",
+    "display.unicode.east_asian_width": "Treat East-Asian wide chars as width 2.",
+    "display.unicode.ambiguous_as_wide": "Treat ambiguous-width chars as wide.",
+    "display.html.border": "HTML table border width.",
+    "display.html.table_schema": "Include table schema in HTML output.",
+    "display.html.use_mathjax": "Use MathJax for LaTeX in HTML output.",
+    "display.latex.escape": "Escape special characters in LaTeX output.",
+    "display.latex.longtable": "Use longtable environment in LaTeX output.",
+    "display.latex.repr": "Render DataFrames in LaTeX in the repr.",
+    "mode.chained_assignment": "Chained assignment behavior: 'warn' or 'raise'.",
+    "mode.use_inf_as_na": "Treat inf as missing (deprecated).",
+    "compute.use_bottleneck": "Use bottleneck for window aggregations.",
+    "compute.use_numexpr": "Use numexpr for large-array computations.",
+}
+
+
+def describe_option(pat: str = "", _print_desc: bool = True):
+    """打印或返回匹配 pat 的选项描述 (主流库 对齐)。
+
+    :param pat: 匹配的选项名子串（空串匹配全部）
+    :param _print_desc: True 打印到 stdout 并返回 None；False 直接返回文本
+    """
+    lines = []
+    for k, v in _options.items():
+        if pat and pat not in k:
+            continue
+        desc = _OPTION_DESCRIPTIONS.get(k, "")
+        lines.append(
+            f"{k} : {type(v).__name__}\n    {desc}\n"
+            f"    [default: {_defaults.get(k, v)!r}] [currently: {v!r}]"
+        )
+    text = "\n".join(lines)
+    if _print_desc:
+        print(text)
+        return None
+    return text
+
+
+def set_eng_float_format(accuracy: int = 3, use_eng_prefix: bool = False) -> None:
+    """设置浮点显示为科学计数法 (主流库 对齐)。
+
+    :param accuracy: 有效数字位数
+    :param use_eng_prefix: 是否使用工程前缀（k/M/G），当前简化为 E 计数法
+    """
+    set_option("display.float_format", lambda x: f"{x:.{accuracy}E}")
+
+
+class _IndexSlice:
+    """MultiIndex 切片便捷对象 (主流库 对齐)。
+
+    Examples::
+
+        >>> df.loc[IndexSlice[:, 1:3], :]
+    """
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            return key
+        return (key,)
+
+
+IndexSlice = _IndexSlice()
+
+
+class NamedFunc:
+    """命名聚合辅助 (主流库 对齐)：
+    ``groupby.agg(alias=NamedFunc('col', 'sum'))``。
+    """
+
+    def __init__(self, column, aggfunc, *args, **kwargs):
+        self.column = column
+        self.aggfunc = aggfunc
+        self.args = args
+        self.kwargs = kwargs
+
+    def __repr__(self) -> str:
+        return f"NamedFunc(column={self.column!r}, aggfunc={self.aggfunc!r})"
+
+
 def factorize(values):
     """对值进行编码，返回 (codes, categories)。
 
@@ -170,6 +296,10 @@ def factorize(values):
         >>> list(cats)
         ['a', 'b', 'c']
     """
+    from .series import Series as _Series
+
+    if isinstance(values, _Series):
+        values = list(values.values)
     return _factorize(values)
 
 
@@ -373,28 +503,92 @@ def concat(
         return _Series(all_values, index=all_index)
 
     if all(isinstance(o, DataFrame) for o in objs):
-        # 收集列名：join="inner" 仅保留所有表共有列（按首表顺序），
-        # 否则取并集（保留首次出现顺序），与主流库默认 join='outer' 一致
-        if join == "inner":
-            all_columns = [
-                c for c in objs[0]._columns if all(c in df._columns for df in objs)
-            ]
-        else:
-            all_columns = list(dict.fromkeys(c for df in objs for c in df._columns))
-        all_data = {
-            col: list(
+        if axis == 0:
+            # 收集列名：join="inner" 仅保留所有表共有列（按首表顺序），
+            # 否则取并集（保留首次出现顺序），与主流库默认 join='outer' 一致
+            if join == "inner":
+                all_columns = [
+                    c for c in objs[0]._columns if all(c in df._columns for df in objs)
+                ]
+            else:
+                all_columns = list(
+                    dict.fromkeys(c for df in objs for c in df._columns)
+                )
+            all_data = {
+                col: list(
+                    chain.from_iterable(
+                        (
+                            list(df._inner.get_column(col).values)
+                            if col in df._columns
+                            else [None] * df._nrows
+                        )
+                        for df in objs
+                    )
+                )
+                for col in all_columns
+            }
+            out = DataFrame(all_data)
+            # 主流库 3.1.1: 保留各表原索引（ignore_index 时重置）
+            if ignore_index:
+                return out
+            all_index = list(
                 chain.from_iterable(
                     (
-                        list(df._inner.get_column(col).values)
-                        if col in df._columns
-                        else [None] * df._nrows
+                        list(df._index)
+                        if df._index is not None
+                        else list(range(df._nrows))
+                        for df in objs
                     )
-                    for df in objs
                 )
             )
-            for col in all_columns
-        }
-        return DataFrame(all_data)
+            out._index = all_index
+            return out
+        else:
+            # axis=1: 按索引 outer 对齐横向拼接（列名并集，重复列加 _x/_y 后缀）
+            index_sets = [
+                set(
+                    list(df._index)
+                    if df._index is not None
+                    else list(range(df._nrows))
+                )
+                for df in objs
+            ]
+            if join == "inner":
+                union_idx = sorted(
+                    set.intersection(*index_sets) if index_sets else set()
+                )
+            else:
+                union_idx = sorted(set.union(*index_sets) if index_sets else set())
+            # 列名并集（主流库 3.1.1: axis=1 重复列名原样保留；
+            # 架构约束：构造器 dict 键唯一，重复列名取末次出现，记录不修）
+            col_sources = [
+                (di, c) for di, df in enumerate(objs) for c in df._columns
+            ]
+            last_idx: Dict[str, int] = {}
+            for i, (di, c) in enumerate(col_sources):
+                last_idx[c] = i
+            all_data: Dict[str, list] = {}
+            for i, (di, c) in enumerate(col_sources):
+                if i == last_idx[c] and c not in all_data:
+                    all_data[c] = []
+            for iv in union_idx:
+                for i, (di, c) in enumerate(col_sources):
+                    if i != last_idx[c]:
+                        continue
+                    df = objs[di]
+                    df_idx = (
+                        list(df._index)
+                        if df._index is not None
+                        else list(range(df._nrows))
+                    )
+                    if iv in df_idx:
+                        row_i = df_idx.index(iv)
+                        all_data[c].append(df._inner.get_column(c).values[row_i])
+                    else:
+                        all_data[c].append(None)
+            out = DataFrame(all_data)
+            out._index = list(union_idx)
+            return out
 
     raise TypeError("concat requires all objects of the same type")
 
@@ -464,7 +658,7 @@ def value_counts(
     raise TypeError("value_counts requires Series or list")
 
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 __all__ = [
     "Series",
     "DataFrame",
@@ -491,6 +685,7 @@ __all__ = [
     "to_xml",
     "read_orc",
     "to_orc",
+    "read_sas",
     "read_stata",
     "to_stata",
     "read_hdf",
@@ -504,6 +699,7 @@ __all__ = [
     "read_parquet",
     "to_parquet",
     "read_feather",
+    "read_fwf",
     "to_feather",
     "read_pickle",
     "to_pickle",
@@ -560,6 +756,26 @@ __all__ = [
     "Interval",
     "Categorical",
     "DateOffset",
+    "Int8Dtype",
+    "Int16Dtype",
+    "Int32Dtype",
+    "Int64Dtype",
+    "UInt8Dtype",
+    "UInt16Dtype",
+    "UInt32Dtype",
+    "UInt64Dtype",
+    "Float32Dtype",
+    "Float64Dtype",
+    "BooleanDtype",
+    "StringDtype",
+    "CategoricalDtype",
+    "IntervalDtype",
+    "PeriodDtype",
+    "SparseDtype",
+    "DatetimeTZDtype",
+    "ArrowDtype",
+    "Flags",
+    "Grouper",
     "NaT",
     "NA",
     "array",
@@ -624,6 +840,143 @@ def pivot(
     if not isinstance(table, DataFrame):
         raise TypeError("pivot requires a DataFrame")
     return table.pivot(index=index, columns=columns, values=values)
+
+
+def json_normalize(
+    data,
+    record_path=None,
+    meta=None,
+    meta_prefix=None,
+    record_prefix=None,
+    errors: str = "raise",
+    sep: str = ".",
+    max_level=None,
+):
+    """将嵌套 JSON 对象展平为 DataFrame (主流库 对齐)。
+
+    :param data: dict / list[dict] / Series
+    :param record_path: 提取记录的嵌套路径（str 按 sep 拆分，或索引列表）
+    :param meta: 从顶层记录提取的元数据列
+    :param meta_prefix: meta 列名前缀
+    :param record_prefix: 记录列名前缀
+    :param errors: 'raise' 或 'ignore'（路径不存在时的行为）
+    :param sep: 嵌套键的连接符
+    :param max_level: 展平嵌套字典的最大深度（None 不限）
+    """
+    from .series import Series as _Series
+
+    if isinstance(data, dict):
+        records_in = [data]
+    elif isinstance(data, (list, tuple)):
+        records_in = list(data)
+    elif isinstance(data, _Series):
+        records_in = [data.to_dict()]
+    else:
+        raise TypeError(
+            f"expected dict, list or Series, got {type(data).__name__}"
+        )
+
+    if record_path is None:
+        path = []
+    elif isinstance(record_path, str):
+        path = [record_path] if sep not in record_path else record_path.split(sep)
+    else:
+        path = list(record_path)
+
+    def _walk(node, depth):
+        if depth == len(path):
+            return node if isinstance(node, list) else [node]
+        key = path[depth]
+        if isinstance(node, list):
+            out = []
+            for el in node:
+                out.extend(_walk(el, depth + 1))
+            return out
+        if isinstance(node, dict) and key in node:
+            return _walk(node[key], depth + 1)
+        if errors == "raise":
+            raise KeyError(key)
+        return []
+
+    def _flatten(node, prefix, level, out):
+        for k, v in node.items():
+            key = f"{prefix}{sep}{k}" if prefix else str(k)
+            if isinstance(v, dict):
+                if max_level is not None and level >= max_level:
+                    out[key] = v
+                else:
+                    _flatten(v, key, level + 1, out)
+            else:
+                out[key] = v
+
+    meta_keys = []
+    if meta is not None:
+        meta_keys = [meta] if isinstance(meta, str) else list(meta)
+
+    rows = []
+    for rec in records_in:
+        for item in _walk(rec, 0):
+            flat = {}
+            _flatten(item, record_prefix or "", 0, flat)
+            for m in meta_keys:
+                key = f"{meta_prefix or ''}{m}"
+                flat[key] = rec.get(m) if isinstance(rec, dict) else None
+            rows.append(flat)
+    if not rows:
+        return DataFrame({})
+    all_keys = list(rows[0].keys())
+    for r in rows[1:]:
+        for k in r:
+            if k not in all_keys:
+                all_keys.append(k)
+    data_out = {k: [r.get(k) for r in rows] for k in all_keys}
+    return DataFrame(data_out)
+
+
+def from_dummies(data, sep=None, default_category=None):
+    """get_dummies 的逆操作：独热编码列还原为分类列 (主流库 对齐)。
+
+    :param data: 独热编码后的 DataFrame（所有列均为 0/1）
+    :param sep: 列名分组分隔符（必须为单字符）；None 时全部列归为一组
+    :param default_category: 无匹配列时的默认值（标量或按组名映射的 dict）
+    """
+    if sep is not None and (not isinstance(sep, str) or len(sep) != 1):
+        raise ValueError("sep must be a single character or None")
+    groups: Dict[str, list] = {}
+    for c in data.columns:
+        cs = str(c)
+        if sep is None:
+            name, suffix = "", cs
+        else:
+            name, found, suffix = cs.rpartition(sep)
+            if not found:
+                raise ValueError(f"Separator not specified for column: {c}")
+        groups.setdefault(name, []).append((c, suffix))
+
+    n = len(data)
+    result = {}
+    for name, members in groups.items():
+        vals = [None] * n
+        for i in range(n):
+            chosen = None
+            for c, suffix in members:
+                v = data[c].values[i]
+                if v is not None and (v == 1 or v is True):
+                    chosen = suffix
+                    break
+            if chosen is None:
+                if default_category is None:
+                    raise ValueError(
+                        "Dummy DataFrame contains unassigned value(s); "
+                        f"First instance in row: {i}"
+                    )
+                if isinstance(default_category, dict):
+                    chosen = default_category.get(name, default_category)
+                else:
+                    chosen = default_category
+            vals[i] = chosen
+        result[name] = vals
+    return DataFrame(result, index=list(data.index) if n else None)
 
 
 class option_context:
@@ -761,6 +1114,20 @@ def read_csv(
         storage_options=storage_options,
         dtype_backend=dtype_backend,
     )
+
+
+def read_table(filepath_or_buffer, sep=None, delimiter=None, **kwargs):
+    """读取分隔符文本文件 (主流库 对齐，默认制表符分隔)。
+
+    :param filepath_or_buffer: 文件路径或缓冲区
+    :param sep: 分隔符，默认 '\\t'
+    :param delimiter: sep 的别名（两者同时给出时以 sep 为准）
+    """
+    if sep is None:
+        sep = delimiter
+    if sep is None:
+        sep = "\t"
+    return read_csv(filepath_or_buffer, sep=sep, **kwargs)
 
 
 def merge_asof(
@@ -976,12 +1343,6 @@ def lreshape(
     return DataFrame(result_rows)
 
 
-# ============================================================================
-# 顶层缺失函数补全（续）：merge_ordered / merge_wide_to_long / interval_range
-# ============================================================================
-
-from collections import namedtuple as _namedtuple
-
 NamedAgg = _namedtuple("NamedAgg", ["column", "aggfunc"])
 
 
@@ -1132,12 +1493,12 @@ def merge_wide_to_long(
             prefix = f"{stub}{sep}"
             for c in cols:
                 if c.startswith(prefix):
-                    sfx.add(c[len(prefix) :])
+                    sfx.add(c[len(prefix):])
         if not sfx:
             raise ValueError(f"no columns matching stubs {stubs!r}")
         suffix = sorted(sfx)
 
-    # iaxis 列取原行值并按后缀重复 (pandas 语义)；非列时回退为行号
+    # iaxis 列取原行值并按后缀重复 (主流库 语义)；非列时回退为行号
     iaxis_data = data.get(str(iaxis))
     if iaxis_data is None:
         iaxis_data = list(range(n))
@@ -1160,13 +1521,13 @@ def merge_wide_to_long(
 
 
 def named_agg(*args, **kwargs) -> dict:
-    """pandas named_agg: 将关键字参数转换为 NamedAgg 对象字典。
+    """主流库 named_agg: 将关键字参数转换为 NamedAgg 对象字典。
 
     用法::
 
         df.agg(veloxframe.named_agg(total=("amount", "sum"), peak=("amount", "max")))
 
-    :param args: 兼容占位 (pandas 同样忽略位置参数)
+    :param args: 兼容占位 (主流库 同样忽略位置参数)
     :param kwargs: 名称 → (column, aggfunc) 元组或 NamedAgg
     """
     out = {}

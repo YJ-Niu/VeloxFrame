@@ -21,4 +21,7 @@ __all__ = [
     "_IatIndexer",
     "_LocIndexer",
     "_ILocIndexer",
+    "_SeriesIatIndexer",
+    "_SeriesILocIndexer",
+    "_SeriesLocIndexer",
 ]

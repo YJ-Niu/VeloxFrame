@@ -25,8 +25,11 @@ def read_pickle(path: str, **kwargs):
     -------
     DataFrame 或 Series
     """
-    with open(path, "rb") as f:
-        obj = _pickle.load(f)
+    if hasattr(path, "read"):
+        obj = _pickle.load(path)
+    else:
+        with open(path, "rb") as f:
+            obj = _pickle.load(f)
     if isinstance(obj, dict):
         if obj.get("kind") == "series":
             return Series(
@@ -72,8 +75,11 @@ def to_pickle(obj, path: str, **kwargs) -> None:
             "columns": list(obj.columns),
             "data": obj.values,
         }
-    with open(path, "wb") as f:
-        _pickle.dump(state, f, **kwargs)
+    if hasattr(path, "write"):
+        _pickle.dump(state, path, **kwargs)
+    else:
+        with open(path, "wb") as f:
+            _pickle.dump(state, f, **kwargs)
 
 
 # ============================================================================

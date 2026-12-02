@@ -5,12 +5,30 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict
+# ---------------------------------------------------------------------------
+# 懒加载代理：避免循环导入
+# ---------------------------------------------------------------------------
+import importlib as _importlib
+
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
     from ..series import Series
-from typing import Any, Optional, Union
+
+
+# 主流库 3.1.1: transform(name) 白名单（transform_kernel_allowlist
+# = reduction_kernels | transformation_kernels，34 名），mad 不在其中；
+# str name 不在白名单 → ValueError（与 DGB 共享基类 @final _transform）
+_TRANSFORM_KERNEL_ALLOWLIST = frozenset(
+    [
+        "all", "any", "corrwith", "count", "first", "idxmax", "idxmin",
+        "last", "max", "mean", "median", "min", "nunique", "prod",
+        "quantile", "sem", "size", "skew", "kurt", "std", "sum", "var",
+        "bfill", "cumcount", "cummax", "cummin", "cumprod", "cumsum",
+        "diff", "ffill", "ngroup", "pct_change", "rank", "shift",
+    ]
+)
 
 
 class SeriesGroupBy:
@@ -65,35 +83,44 @@ class SeriesGroupBy:
             return self._by(v)
         elif isinstance(self._by, Series):
             return self._by.values[i] if i < len(self._by.values) else None
+        elif isinstance(self._by, list) and all(
+            isinstance(x, Series) for x in self._by
+        ):
+            # by=[Series, ...]: 按各 Series 逐行取值分组
+            row_keys = tuple(x.values[i] if i < len(x.values) else None for x in self._by)
+            return row_keys[0] if len(row_keys) == 1 else row_keys
         elif isinstance(self._by, list):
             return self._by[i] if i < len(self._by) else None
         else:
             return self._by
 
-    def std(self, ddof: int = 1) -> Series:
+    def std(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组标准差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: False 时含缺失的组 → 缺失（主流库 3.1.1）
         """
-        return self.agg("std", ddof=ddof)
+        return self.agg("std", ddof=ddof, skipna=skipna)
 
-    def var(self, ddof: int = 1) -> Series:
+    def var(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组方差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: False 时含缺失的组 → 缺失（主流库 3.1.1）
         """
-        return self.agg("var", ddof=ddof)
+        return self.agg("var", ddof=ddof, skipna=skipna)
 
     def median(self) -> Series:
         """分组中位数。"""
         return self.agg("median")
 
-    def sem(self, ddof: int = 1) -> Series:
+    def sem(self, ddof: int = 1, *, skipna: bool = True) -> Series:
         """分组标准误差。
 
         :param ddof: 自由度修正（默认 1）
+        :param skipna: 是否跳过缺失值
         """
-        return self.agg("sem", ddof=ddof)
+        return self.agg("sem", ddof=ddof, skipna=skipna)
 
     def prod(self) -> Series:
         """分组乘积。"""
@@ -127,37 +154,88 @@ class SeriesGroupBy:
         """返回每个分组的第 n 个值。
 
         :param n: 位置索引（支持负数）
+
+        主流库 3.1.1: nth 是行选择语义——结果索引 = 选中行的原始行 label
+        （按组出现序），非组键聚合；n 越界的组不贡献行。
+        """
+        idx = self._s._index
+        out_idx = []
+        out_vals = []
+        for _key, items in self._groups.items():
+            actual_n = len(items) + n if n < 0 else n
+            if 0 <= actual_n < len(items):
+                i, v = items[actual_n]
+                out_idx.append(idx[i] if idx is not None else i)
+                out_vals.append(v)
+        return Series(out_vals, name=self._s.name, index=out_idx)
+
+    def idxmax(self, skipna: bool = True) -> Series:
+        """分组最大值的位置索引。
+
+        :param skipna: 是否跳过 None/NaN (主流库 3.1.1: 全缺失且 skipna=True 抛 ValueError)
         """
 
-        def _nth(key, items):
-            actual_n = len(items) + n if n < 0 else n
-            return items[actual_n][1] if 0 <= actual_n < len(items) else None
-
-        return self._build_grouped_series(_nth)
-
-    def idxmax(self) -> Series:
-        """分组最大值的位置索引。"""
-
         def _idxmax(key, items):
+            idx = self._s._index
+            if not skipna:
+                for i, v in items:
+                    if v is None or (isinstance(v, float) and v != v):
+                        raise ValueError(
+                            "idxmax with skipna=False encountered an NA value."
+                        )
             vals = [(v, i) for i, v in items if v is not None]
-            return max(vals, key=lambda x: x[0])[1] if vals else None
+            if not vals:
+                raise ValueError(
+                    "idxmax with skipna=True encountered all NA values in a group."
+                )
+            # 主流库 3.1.1: 返回最大元素的原始索引 label（非行位置）
+            v, i = max(vals, key=lambda x: x[0])
+            return idx[i] if idx is not None else i
 
         return self._build_grouped_series(_idxmax)
 
-    def idxmin(self) -> Series:
-        """分组最小值的位置索引。"""
+    def idxmin(self, skipna: bool = True) -> Series:
+        """分组最小值的位置索引。
+
+        :param skipna: 是否跳过 None/NaN (主流库 3.1.1: 全缺失且 skipna=True 抛 ValueError)
+        """
 
         def _idxmin(key, items):
+            idx = self._s._index
+            if not skipna:
+                for i, v in items:
+                    if v is None or (isinstance(v, float) and v != v):
+                        raise ValueError(
+                            "idxmin with skipna=False encountered an NA value."
+                        )
             vals = [(v, i) for i, v in items if v is not None]
-            return min(vals, key=lambda x: x[0])[1] if vals else None
+            if not vals:
+                raise ValueError(
+                    "idxmin with skipna=True encountered all NA values in a group."
+                )
+            # 主流库 3.1.1: 返回最小元素的原始索引 label（非行位置）
+            v, i = min(vals, key=lambda x: x[0])
+            return idx[i] if idx is not None else i
 
         return self._build_grouped_series(_idxmin)
 
-    def nunique(self) -> Series:
-        """分组唯一值计数。"""
+    def nunique(self, dropna: bool = True) -> Series:
+        """分组唯一值计数。
+
+        :param dropna: 是否排除 None/NaN (主流库 3.1.1: False 时缺失计为一个唯一值)
+        """
+
+        def _missing(v) -> bool:
+            if v is None:
+                return True
+            return isinstance(v, float) and v != v
 
         def _nunique(key, items):
-            return len({v for _, v in items if v is not None})
+            if dropna:
+                vals = {v for _, v in items if not _missing(v)}
+            else:
+                vals = {("__missing__",) if _missing(v) else v for _, v in items}
+            return len(vals)
 
         return self._build_grouped_series(_nunique)
 
@@ -209,8 +287,15 @@ class SeriesGroupBy:
         data: dict = {
             stat: [_compute_stat(vals, stat) for vals in group_vals] for stat in stats
         }
-        data["stat"] = stats
-        return DataFrame(data)
+        # 主流库 3.1.1: 宽格式（index=组键, columns=统计量）
+        keys = list(self._groups.keys())
+        out = DataFrame(
+            data,
+            index=[
+                k[0] if isinstance(k, tuple) and len(k) == 1 else k for k in keys
+            ],
+        )
+        return out
 
     def cumsum(self) -> Series:
         """分组累加和。"""
@@ -276,15 +361,17 @@ class SeriesGroupBy:
         """
         result = [None] * len(self._s)
         for items in self._groups.values():
+            m = len(items)
             for j, (i, v) in enumerate(items):
-                if j >= periods:
-                    result[i] = items[j - periods][1]
+                src = j - periods
+                if 0 <= src < m:
+                    result[i] = items[src][1]
                 elif fill_value is not None:
                     result[i] = fill_value
         return Series(result, name=self._s.name, index=self._s._index)
 
-    def fillna(self, value=None, method=None, limit=None) -> Series:
-        """分组填充缺失值。
+    def _fillna_impl(self, value=None, method=None, limit=None) -> Series:
+        """分组填充缺失值（主流库 3.1.1: 公开 fillna 已移除，此为 ffill/bfill 内部实现）。
 
         :param value: 填充值
         :param method: 填充方法 ('ffill'/'bfill')
@@ -325,19 +412,13 @@ class SeriesGroupBy:
 
     def ffill(self, limit=None) -> Series:
         """分组前向填充。"""
-        return self.fillna(method="ffill", limit=limit)
+        return self._fillna_impl(method="ffill", limit=limit)
 
     def bfill(self, limit=None) -> Series:
         """分组后向填充。"""
-        return self.fillna(method="bfill", limit=limit)
+        return self._fillna_impl(method="bfill", limit=limit)
 
-    def pad(self, limit=None) -> Series:
-        """前向填充别名 (主流库对齐)。"""
-        return self.ffill(limit=limit)
-
-    def backfill(self, limit=None) -> Series:
-        """后向填充别名 (主流库对齐)。"""
-        return self.bfill(limit=limit)
+    # 主流库 3.1.1: gb.pad/gb.backfill 已移除（AttributeError），不实现
 
     @property
     def as_index(self) -> bool:
@@ -403,35 +484,6 @@ class SeriesGroupBy:
                         frac = (j - j0) / gap
                         result[i] = v0 + (v1 - v0) * frac
         return Series(result, name=self._s.name, index=self._s._index)
-
-    def corrwith(self, other) -> Series:
-        """与另一 Series 的分组 Pearson 相关系数 (主流库对齐)。
-
-        :param other: 等长 Series
-        """
-        other_vals = list(other.values)
-
-        def _corr(key, items):
-            pairs = [
-                (v, other_vals[i])
-                for i, v in items
-                if v is not None and other_vals[i] is not None
-            ]
-            if len(pairs) < 2:
-                return None
-            xs = [p[0] for p in pairs]
-            ys = [p[1] for p in pairs]
-            n = len(pairs)
-            mx = sum(xs) / n
-            my = sum(ys) / n
-            cov = sum((x - mx) * (y - my) for x, y in pairs)
-            vx = sum((x - mx) ** 2 for x in xs)
-            vy = sum((y - my) ** 2 for y in ys)
-            if vx == 0 or vy == 0:
-                return None
-            return cov / (vx * vy) ** 0.5
-
-        return self._build_grouped_series(_corr)
 
     def value_counts(
         self, normalize: bool = False, sort: bool = True, ascending: bool = False
@@ -526,24 +578,210 @@ class SeriesGroupBy:
 
         :param name: 分组键
         """
-        items = self._groups.get(name, [])
-        return Series([v for _, v in items], name=self._s.name)
+        # 主流库 3.1.1: 不存在的分组抛 KeyError
+        if name not in self._groups:
+            raise KeyError(name)
+        items = self._groups[name]
+        # 主流库 3.1.1: 保留原索引
+        idx = self._s._index
+        index = [idx[i] for i, _ in items] if idx is not None else [i for i, _ in items]
+        return Series([v for _, v in items], name=self._s.name, index=index)
+
+    def pipe(self, func, *args, **kwargs):
+        """将分组对象传递给函数（对齐 主流库）。"""
+        return func(self, *args, **kwargs)
+
+    def nlargest(self, n: int = 5, keep: str = "first") -> Series:
+        """每组最大的 n 个值（降序），结果索引为 (组键, 原始索引)。"""
+        return self._top_bottom(n, keep, True, "nlargest")
+
+    def nsmallest(self, n: int = 5, keep: str = "first") -> Series:
+        """每组最小的 n 个值（升序），结果索引为 (组键, 原始索引)。"""
+        return self._top_bottom(n, keep, False, "nsmallest")
+
+    def _top_bottom(self, n, keep, descending: bool, op: str) -> Series:
+        if keep not in ("first", "last", "all"):
+            raise ValueError('keep must be either "first", "last" or "all"')
+        from ..indexes import MultiIndex
+
+        mi_tuples: list = []
+        out_vals: list = []
+        for key in self._sorted_keys(list(self._groups.keys())):
+            items = [(pos, v) for pos, v in self._groups[key] if v is not None]
+            if any(not isinstance(v, (int, float)) for _, v in items):
+                raise TypeError(
+                    f"Cannot use method '{op}' with dtype {self._s.dtype}"
+                )
+            if not items:
+                continue
+            if descending:
+                order = sorted(
+                    range(len(items)), key=lambda k: (-items[k][1], items[k][0])
+                )
+            else:
+                order = sorted(
+                    range(len(items)), key=lambda k: (items[k][1], items[k][0])
+                )
+            if n >= len(order):
+                sel = order
+            else:
+                bv = items[order[n - 1]][1]
+                if descending:
+                    above = [k for k in order if items[k][1] > bv]
+                else:
+                    above = [k for k in order if items[k][1] < bv]
+                block = [k for k in order if items[k][1] == bv]
+                need = n - len(above)
+                if keep == "first":
+                    sel = above + block[:need]
+                elif keep == "last":
+                    sel = above + block[-need:]
+                else:  # "all"
+                    sel = above + block
+            for k in sel:
+                pos, v = items[k]
+                mi_tuples.append((key, self._s._index[pos]))
+                out_vals.append(v)
+        return Series(
+            out_vals, name=self._s.name, index=MultiIndex.from_tuples(mi_tuples)
+        )
+
+    def unique(self) -> Series:
+        """每组唯一值（首次出现顺序，含 NaN），结果索引为组键（对齐 主流库）。"""
+        keys: list = []
+        out: list = []
+        for key in self._sorted_keys(list(self._groups.keys())):
+            seen: list = []
+            for _, v in self._groups[key]:
+                if v is None:
+                    if None not in seen:
+                        seen.append(None)
+                elif not any(x is not None and x == v for x in seen):
+                    seen.append(v)
+            keys.append(key)
+            out.append(seen)
+        return Series(out, name=self._s.name, index=keys, dtype="object")
+
+    def sample(
+        self,
+        n=None,
+        frac=None,
+        replace: bool = False,
+        random_state=None,
+        axis: int = 0,
+    ) -> Series:
+        """每组随机抽样（对齐 主流库 语义；随机流内部实现与 主流库 不同）。"""
+        import random as _random
+
+        if n is None and frac is None:
+            n = 1
+        if n is not None and frac is not None:
+            raise ValueError("Please enter a value for `frac` OR `n`, not both")
+        if n is not None and n < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `n` >= 0."
+            )
+        if frac is not None and frac < 0:
+            raise ValueError(
+                "A negative number of rows requested. Please provide `frac` >= 0."
+            )
+        if frac is not None and frac > 1 and not replace:
+            raise ValueError(
+                "Replace has to be set to `True` when upsampling the population "
+                "`frac` > 1."
+            )
+        rng = _random.Random(random_state)
+        out_idx: list = []
+        out_vals: list = []
+        for _key in self._sorted_keys(list(self._groups.keys())):
+            items = self._groups[_key]
+            size = len(items)
+            k = n if n is not None else int(round(frac * size))
+            if k > size and not replace:
+                raise ValueError(
+                    "Cannot take a larger sample than population when 'replace=False'"
+                )
+            if replace:
+                picks = rng.choices(range(size), k=k)
+            else:
+                picks = sorted(rng.sample(range(size), k))
+            for p in picks:
+                pos, v = items[p]
+                out_idx.append(self._s._index[pos])
+                out_vals.append(v)
+        return Series(out_vals, name=self._s.name, index=out_idx)
 
     @property
     def groups(self) -> dict:
-        """返回 {分组键: [(索引, 值)]} 字典。"""
-        return dict(self._groups)
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
+
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): v for k, v in self._groups.items()}
 
     @property
     def indices(self) -> dict:
-        """返回 {分组键: [位置索引]} 字典。"""
-        return {k: [i for i, _ in v] for k, v in self._groups.items()}
+        """返回 {分组键: [位置索引]} 字典 (主流库 3.1.1: 单键 groupby 键为标量)。"""
 
-    def rank(self, method: str = "average", ascending: bool = True) -> Series:
+        def _k(k):
+            return k[0] if isinstance(k, tuple) and len(k) == 1 else k
+
+        return {_k(k): [i for i, _ in v] for k, v in self._groups.items()}
+
+    @property
+    def ngroups(self) -> int:
+        """组数 (主流库 3.x)。"""
+        return len(self._groups)
+
+    @property
+    def ndim(self) -> int:
+        """主流库 3.x: SeriesGroupBy 恒为 1。"""
+        return 1
+
+    @property
+    def dtype(self) -> Series:
+        """每组 dtype (主流库 3.x 返回按组 Series)。"""
+        d = self._s.dtype
+        return Series({k: d for k in self._sorted_keys(list(self._groups))})
+
+    @staticmethod
+    def _monotonic(vals, increasing: bool) -> bool:
+        nums = []
+        for v in vals:
+            if v is None:
+                return False
+            nums.append(v)
+        if increasing:
+            return all(a <= b for a, b in zip(nums, nums[1:]))
+        return all(a >= b for a, b in zip(nums, nums[1:]))
+
+    @property
+    def is_monotonic_increasing(self) -> Series:
+        """每组单调递增 (主流库 3.x 返回按组 bool Series)。"""
+        return Series(
+            {
+                k: self._monotonic([v for _, v in self._groups[k]], True)
+                for k in self._sorted_keys(list(self._groups))
+            }
+        )
+
+    @property
+    def is_monotonic_decreasing(self) -> Series:
+        """每组单调递减 (主流库 3.x 返回按组 bool Series)。"""
+        return Series(
+            {
+                k: self._monotonic([v for _, v in self._groups[k]], False)
+                for k in self._sorted_keys(list(self._groups))
+            }
+        )
+
+    def rank(self, method: str = "average", ascending: bool = True, pct: bool = False) -> Series:
         """分组内排名。
 
         :param method: 'average'/'min'/'max'/'first'/'dense'
         :param ascending: 是否升序
+        :param pct: 是否返回百分比 (rank / 组内非 None 数)
         """
         result = [None] * len(self._s)
         for items in self._groups.values():
@@ -583,6 +821,12 @@ class SeriesGroupBy:
                         for i in idxs:
                             result[i] = avg
                         pos += len(idxs)
+            # 主流库 3.1.1: pct=True → rank / 组内非 None 数
+            if pct:
+                cnt = len(vals)
+                if cnt:
+                    for v, i in vals:
+                        result[i] = result[i] / cnt
         return Series(result, name=self._s.name, index=self._s._index)
 
     def corr(self, other: Series) -> Series:
@@ -661,25 +905,124 @@ class SeriesGroupBy:
         import math
 
         # 优先调用 Rust 层 groupby_agg_series（仅支持内置聚合名，不支持 callable）
-        if isinstance(func, str) and not args and not kwargs:
+        # 限制：Rust 路径按排序键返回且不过滤 None 键，仅在 sort=True 且键全非 None 时使用
+        if isinstance(func, str) and func not in ("quantile", "all", "any") and not args and not kwargs and self._sort:
             try:
                 # 构造分组键字符串列表（按原 Series 顺序）
                 values = self._s.values
                 keys_list = [self._by_key(i, v) for i, v in enumerate(values)]
-                by_str = [k if k is not None else "" for k in keys_list]
-                rust_keys, rust_vals = self._s._inner.groupby_agg_series(by_str, func)
-                rust_keys_list = list(rust_keys)
-                rust_vals_list = [(v if v is not None else None) for v in rust_vals]
-                return Series(rust_vals_list, index=rust_keys_list, name=self._s.name)
+                if all(k is not None for k in keys_list):
+                    by_str = list(keys_list)
+                    rust_keys, rust_vals = self._s._inner.groupby_agg_series(
+                        by_str, func
+                    )
+                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 主流库 dtype）
+                    all_int = all(
+                        isinstance(v, int) and not isinstance(v, bool)
+                        for v in values
+                        if v is not None
+                    )
+                    keep_int = func in (
+                        "sum", "min", "max", "first", "last", "count", "prod", "size",
+                    )
+                    rust_keys_list = list(rust_keys)
+                    rust_vals_list = []
+                    for v in rust_vals:
+                        if v is None:
+                            rust_vals_list.append(None)
+                        elif (
+                            all_int
+                            and keep_int
+                            and isinstance(v, float)
+                            and v == int(v)
+                        ):
+                            rust_vals_list.append(int(v))
+                        else:
+                            rust_vals_list.append(v)
+                    return Series(
+                        rust_vals_list, index=rust_keys_list, name=self._s.name
+                    )
             except Exception:
                 pass
 
         result = {}
+        # 主流库 3.1.1: ddof/skipna 在组循环前统一读取（循环内 pop 会导致第二组起丢失）
+        ddof_kw = kwargs.pop("ddof", 1)
+        # 主流库 3.1.1: quantile 默认 q=0.5（组循环前统一读取）
+        q_kw = kwargs.pop("q", 0.5)
+        # 主流库 3.1.1: skipna=False → 含缺失的组 → 缺失（所有内置 str 聚合）
+        skipna_kw = kwargs.pop("skipna", True)
+        # 主流库 3.1.1: count 无 skipna 参数面（调用级 TypeError）
+        if not skipna_kw and isinstance(func, str) and func == "count":
+            raise TypeError(
+                "GroupBy.count() got an unexpected keyword argument 'skipna'"
+            )
         for key, items in self._groups.items():
+            # 主流库 3.1.1: size = 组行数（含缺失），不受 skipna/vals 影响
+            if isinstance(func, str) and func == "size":
+                result[key] = len(items)
+                continue
+            # 主流库 3.1.1: nunique = 组内唯一非缺失值数（全缺失组返回 0），不受 skipna 影响
+            if isinstance(func, str) and func == "nunique":
+                result[key] = len(set(v for _, v in items if v is not None))
+                continue
+            # 主流库 3.1.1: idxmin/idxmax = 组内最小/最大非缺失值的索引标签（并列取首个、全缺失组返回 None），不受 skipna 影响
+            if isinstance(func, str) and func in ("idxmin", "idxmax"):
+                cand = [(pos, v) for pos, v in items if v is not None]
+                if not cand:
+                    result[key] = None
+                else:
+                    target = min(cand, key=lambda pv: pv[1]) if func == "idxmin" else max(cand, key=lambda pv: pv[1])
+                    result[key] = target[0]
+                continue
+            # 主流库 3.1.1: quantile = 组内 q 分位数（默认 q=0.5、线性插值、非缺失值、无 skipna 参数）
+            if isinstance(func, str) and func == "quantile":
+                sv = sorted(v for _, v in items if v is not None)
+                if not sv:
+                    result[key] = None
+                else:
+                    n = len(sv)
+                    if n == 1:
+                        result[key] = sv[0]
+                    else:
+                        q = q_kw
+                        pos = q * (n - 1)
+                        lo = int(math.floor(pos))
+                        hi = min(lo + 1, n - 1)
+                        frac = pos - lo
+                        result[key] = sv[lo] + (sv[hi] - sv[lo]) * frac
+                continue
+            # 主流库 3.1.1: all/any = 组内非缺失值是否全/任一非零（bool 广播、全缺失组 all→True any→False）
+            if isinstance(func, str) and func in ("all", "any"):
+                bvals = [v for _, v in items if v is not None]
+                if func == "all":
+                    result[key] = all(v != 0 for v in bvals)
+                else:
+                    result[key] = any(v != 0 for v in bvals)
+                continue
+            # 主流库 3.1.1: first/last(skipna=False) = 首/末原始值（含缺失）
+            if not skipna_kw and isinstance(func, str):
+                if func == "first":
+                    result[key] = items[0][1] if items else None
+                    continue
+                if func == "last":
+                    result[key] = items[-1][1] if items else None
+                    continue
+                if any(v is None for _, v in items):
+                    result[key] = None
+                    continue
             vals = [v for _, v in items if v is not None]
             if vals:
                 if callable(func):
-                    result[key] = func(vals, *args, **kwargs)
+                    # 主流库 3.1.1: callable 接收分组 Series（保留组内 None 与原行索引）
+                    from ..series import Series as _Ser
+
+                    sub = _Ser(
+                        [v for _, v in items],
+                        name=self._s.name,
+                        index=[i for i, _ in items],
+                    )
+                    result[key] = func(sub, *args, **kwargs)
                 elif func == "sum":
                     result[key] = sum(vals)
                 elif func == "mean":
@@ -691,7 +1034,7 @@ class SeriesGroupBy:
                 elif func == "count":
                     result[key] = len(vals)
                 elif func == "std":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -700,7 +1043,7 @@ class SeriesGroupBy:
                     else:
                         result[key] = None
                 elif func == "var":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -709,7 +1052,7 @@ class SeriesGroupBy:
                     else:
                         result[key] = None
                 elif func == "sem":
-                    ddof = kwargs.pop("ddof", 1)
+                    ddof = ddof_kw
                     n = len(vals)
                     if n > ddof:
                         m = sum(vals) / n
@@ -791,9 +1134,16 @@ class SeriesGroupBy:
         return Series(values_list, index=keys, name=self._s.name)
 
     def ohlc(self) -> "DataFrame":
-        """每组 OHLC (pandas 2.1 语义): 返回 open/high/low/close 四列 DataFrame (index=组键)。"""
-        from ..dataframe import DataFrame
+        """每组 OHLC: 返回 open/high/low/close 四列 DataFrame (index=组键)。
 
+        主流库 3.1.1: 仅数值列；非数值 (datetime/str) 抛 DataError。
+        """
+        from ..dataframe import DataFrame
+        from ..errors import DataError
+
+        sdt = str(self._s.dtype)
+        if sdt not in ("int64", "float64", "bool"):
+            raise DataError("No numeric types to aggregate")
         group_keys = list(self._groups.keys())
         open_v, high_v, low_v, close_v = [], [], [], []
         for key in group_keys:
@@ -833,16 +1183,57 @@ class SeriesGroupBy:
         """分组计数。"""
         return self._agg_single("count")
 
-    def transform(self, func, axis: int = 0, *args, **kwargs) -> Series:
-        """对每个分组应用函数并返回原始长度的 Series。
+    def transform(self, func, *args, **kwargs) -> Series:
+        """对每个分组应用函数并返回原始长度的 Series (主流库 3.1.1 签名，无 axis)。
 
         :param func: 可调用函数，或聚合函数名字符串 ('sum'/'mean' 等)
-        :param axis: 轴 (未使用，保持兼容性)
-        :param args: 传递给 func 的额外位置参数
-        :param kwargs: 传递给 func 的关键字参数
+        :param args: 传递给 func 的额外位置参数 (如 transform('diff', 2))
+        :param kwargs: 传递给 func 的额外关键字参数
         """
+        if isinstance(func, (list, tuple)):
+            # 主流库 3.1.1: SeriesGroupBy.transform 尚不支持 list
+            raise NotImplementedError(
+                "Passing a list to SeriesGroupBy.transform is not yet supported "
+                "and is intended to be implemented in a future release."
+            )
         # 字符串形式：映射到 _agg_single 的内置聚合名，取聚合结果做广播
         if isinstance(func, str):
+            # 主流库 3.1.1: str name 不在 transform 白名单 → ValueError（mad 不在白名单）
+            if func not in _TRANSFORM_KERNEL_ALLOWLIST:
+                raise ValueError(
+                    f"'{func}' is not a valid function name for transform(name)"
+                )
+            if func == "cumcount":
+                # 主流库 3.1.1: transform('cumcount') 返回 Series（组内 0 起始计数、含缺失行）
+                result = [None] * len(self._s)
+                for key, items in self._groups.items():
+                    for j, (pos, v) in enumerate(items):
+                        result[pos] = j
+                return Series(result, name=self._s.name, index=self._s._index)
+            if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
+                # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                result = [None] * len(self._s)
+                for key, items in self._groups.items():
+                    sub_vals = [v for _, v in items]
+                    sub_idx = [pos for pos, _ in items]
+                    sub_s = Series(sub_vals, index=sub_idx, name=self._s.name)
+                    if func == "cumsum":
+                        rvals = sub_s.cumsum().values
+                    elif func == "cumprod":
+                        rvals = sub_s.cumprod().values
+                    elif func == "cummin":
+                        rvals = sub_s.cummin().values
+                    elif func == "cummax":
+                        rvals = sub_s.cummax().values
+                    elif func == "diff":
+                        rvals = sub_s.diff(*args, **kwargs).values
+                    elif func == "shift":
+                        rvals = sub_s.shift(*args, **kwargs).values
+                    else:  # pct_change
+                        rvals = sub_s.pct_change(*args, **kwargs).values
+                    for j, pos in enumerate(sub_idx):
+                        result[pos] = rvals[j] if j < len(rvals) else None
+                return Series(result, name=self._s.name, index=self._s._index)
             agg_result = self._agg_single(func, *args, **kwargs)
             agg_map = dict(zip(agg_result._index or [], agg_result.values))
             result = [None] * len(self._s)
@@ -859,6 +1250,16 @@ class SeriesGroupBy:
             if isinstance(transformed, Series):
                 for (i, _), tv in zip(items, transformed.values):
                     result[i] = tv
+            elif isinstance(transformed, (list, tuple)):
+                # 主流库 3.1.1: list/tuple 返回（长度 == 组大小）→ 逐元素放置；
+                # 长度 ≠ 组大小 → ValueError
+                if len(transformed) != len(items):
+                    raise ValueError(
+                        f"Length of values ({len(transformed)}) does not "
+                        f"match length of index ({len(items)})"
+                    )
+                for (i, _), tv in zip(items, transformed):
+                    result[i] = tv
             else:
                 for i, _ in items:
                     result[i] = transformed
@@ -872,19 +1273,12 @@ class SeriesGroupBy:
         from ..dataframe import DataFrame
 
         if isinstance(q, (list, tuple)):
-            # 多分位数 -> 返回 DataFrame
-            result_rows = {}
-            for q_val in q:
-                result_rows[q_val] = [
-                    self._quantile_for_group(items, q_val)
-                    for items in self._groups.values()
-                ]
+            # 多分位数 -> 返回 Series（主流库 3.1.1: MultiIndex 索引 (组键, 分位值)，
+            # 组键外层、分位值内层，组键排序序）
             keys = self._sorted_keys(self._groups.keys())
-            df = DataFrame(result_rows)
-            df = df.T
-            df._columns = list(keys)
-            df._index = list(q)
-            return df
+            idx = [(k, qv) for k in keys for qv in q]
+            vals = [self._quantile_for_group(self._groups[k], qv) for k in keys for qv in q]
+            return Series(vals, name=self._s.name, index=idx)
         return self._build_grouped_series(
             lambda _, items: self._quantile_for_group(items, q)
         )
@@ -989,6 +1383,7 @@ class SeriesGroupBy:
         :param axis: 轴 (未使用，保持兼容性)
         """
         from ..dataframe import DataFrame
+        from ..errors import SpecificationError
 
         # 单函数/名单函数调用 -> 保持原始行为，返回 Series
         if (
@@ -998,32 +1393,47 @@ class SeriesGroupBy:
         ):
             return self._agg_single(func, *args, **kwargs)
         if isinstance(func, dict):
-            # dict: {新列名: 聚合函数名} -> 返回 DataFrame
-            result: Dict[str, list] = {}
-            keys = self._sorted_keys(self._groups.keys())
-            for col_name, f in func.items():
-                series_result = self._agg_single(f, *args, **kwargs)
-                result[col_name] = [
-                    series_result[k] if k in (series_result._index or []) else None
-                    for k in keys
-                ]
-            df = DataFrame(result)
-            df._index = list(keys)
-            return df
+            # 主流库 3.1.1: SeriesGroupBy 不支持 dict 聚合 (nested renamer)
+            raise SpecificationError("nested renamer is not supported")
         if isinstance(func, (list, tuple)):
+            # 主流库 3.1.1: list 中嵌套 dict → nested renamer 不支持
+            if any(isinstance(f, dict) for f in func):
+                raise SpecificationError("nested renamer is not supported")
             # list: [函数名1, 函数名2] -> 返回 MultiIndex 风格 DataFrame
+            # 主流库 3.1.1: 列标签 = 函数名；lambda → <lambda_N>（出现次序）
+            lambda_count = 0
             result: Dict[str, list] = {}
             keys = self._sorted_keys(self._groups.keys())
             for fname in func:
-                series_result = self._agg_single(fname, *args, **kwargs)
-                result[str(fname)] = [
-                    series_result[k] if k in (series_result._index or []) else None
-                    for k in keys
-                ]
+                if isinstance(fname, str):
+                    col_name = fname
+                elif callable(fname):
+                    if getattr(fname, "__name__", "") == "<lambda>":
+                        col_name = f"<lambda_{lambda_count}>"
+                        lambda_count += 1
+                    else:
+                        col_name = getattr(fname, "__name__", str(fname))
+                else:
+                    col_name = str(fname)
+                result[col_name] = self._agg_values(fname, keys, *args, **kwargs)
             df = DataFrame(result)
             df._index = list(keys)
             return df
         raise TypeError(f"agg: unsupported func type {type(func).__name__}")
+
+    def _agg_values(self, f, keys, *args, **kwargs) -> list:
+        """取聚合结果与 keys 对齐的原始值。
+
+        避免经 ``Series.__getitem__`` 返回的标量包装（存入 DataFrame 时
+        会被转成字符串）。
+        """
+        sr = self._agg_single(f, *args, **kwargs)
+        vals = list(sr.values)
+        sr_index = list(sr._index or [])
+        if sr_index == list(keys):
+            return vals
+        pos = {k: i for i, k in enumerate(sr_index)}
+        return [vals[pos[k]] if k in pos else None for k in keys]
 
     aggregate = agg
 
@@ -1039,6 +1449,8 @@ class _SeriesGroupbyWindow:
         self._window_factory = window_factory
 
     def _collect(self, op: str, *args) -> Series:
+        from ..indexes import MultiIndex
+
         result = [None] * len(self._gb._s)
         for items in self._gb._groups.values():
             sub = Series([v for _, v in items], name=self._gb._s.name)
@@ -1046,7 +1458,30 @@ class _SeriesGroupbyWindow:
             res = list(getattr(w, op)(*args).values)
             for (i, _), r in zip(items, res):
                 result[i] = r
-        return Series(result, name=self._gb._s.name, index=self._gb._s._index)
+        # 主流库 3.1.1: 结果索引 = (组键各级, 原索引标签)，组按排序序
+        s_idx = self._gb._s._index
+        mi_tuples: list = []
+        out_vals: list = []
+        for key in self._gb._sorted_keys(list(self._gb._groups.keys())):
+            k = key[0] if isinstance(key, tuple) and len(key) == 1 else key
+            k_parts = list(k) if isinstance(k, tuple) else [k]
+            for i, _ in self._gb._groups[key]:
+                lab = s_idx[i] if s_idx is not None else i
+                mi_tuples.append(tuple(k_parts + [lab]))
+                out_vals.append(result[i])
+        if not mi_tuples:
+            return Series(out_vals, name=self._gb._s.name, index=self._gb._s._index)
+        if isinstance(self._gb._by, str):
+            names = [self._gb._by]
+        elif isinstance(self._gb._by, (list, tuple)):
+            names = list(self._gb._by)
+        else:
+            names = [None]
+        if len(names) < len(k_parts):
+            names = names + [None] * (len(k_parts) - len(names))
+        names = names[: len(k_parts)] + [self._gb._s.name]
+        mi = MultiIndex.from_tuples(mi_tuples, names=names)
+        return Series(out_vals, name=self._gb._s.name, index=mi)
 
     def sum(self) -> Series:
         return self._collect("sum")
@@ -1086,12 +1521,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-# ---------------------------------------------------------------------------
-# 懒加载代理：避免循环导入
-# ---------------------------------------------------------------------------
-import importlib as _importlib
-
-
 class _LazyProxy:
     """延迟导入代理，支持 __call__（构造）和 __getattr__（属性访问）。"""
 
@@ -1118,6 +1547,11 @@ class _LazyProxy:
 
 # 安装懒加载代理
 if "Series" not in globals() or not callable(globals().get("Series", None)):
-    Series = _LazyProxy("veloxframe.series", "Series")
+    Series = _LazyProxy("veloxframe.series", "Series")  # noqa: F811
 if "DataFrame" not in globals() or not callable(globals().get("DataFrame", None)):
-    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")
+    DataFrame = _LazyProxy("veloxframe.dataframe", "DataFrame")  # noqa: F811
+
+
+# 主流库 3.1.1: unexpected kwarg 消息前缀对齐 GroupBy 基类名（51 轮 __qualname__ 技巧）
+SeriesGroupBy.first.__qualname__ = "GroupBy.first"
+SeriesGroupBy.last.__qualname__ = "GroupBy.last"

@@ -187,6 +187,16 @@ impl Series {
         }
     }
 
+    /// 以 Bool Series 为掩码过滤（零穿越版）：mask 的 None 视为 false。
+    /// mask 非 Bool 列时返回 self 的克隆（调用方应保证 Bool）。
+    pub fn filter_by_series(&self, mask: &Series) -> Series {
+        let mb: Vec<bool> = match &mask.data {
+            ColumnData::Bool(b) => b.iter().map(|x| x.unwrap_or(false)).collect(),
+            _ => return self.clone(),
+        };
+        self.filter(&mb)
+    }
+
     // ---------- 唯一值 ----------
 
     pub fn unique(&self) -> Series {

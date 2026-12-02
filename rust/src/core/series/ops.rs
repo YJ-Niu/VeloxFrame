@@ -147,6 +147,118 @@ impl Series {
         })
     }
 
+    // ---------- 逐元素算术运算 (Series vs 标量) ----------
+
+    /// 逐元素算术运算：self op scalar（标量广播）。
+    ///
+    /// - `scalar`: 标量值（f64）
+    /// - `scalar_is_int`: 标量是否为 int 类型（bool 视为 int；决定结果能否保留 Int）
+    /// - `op` / `reverse` / `fill_value`: 同 elementwise_arith_series
+    ///
+    /// 仅支持 self 为 Int64/Float64；不满足时返回 None（Python 层回退）。
+    /// 结果 dtype：add/sub/mul/mod/floordiv 在两侧皆整且结果全为整数值时保留 Int64，
+    /// 否则 Float64；truediv 恒为 Float64（对齐 Python 真除法 x/2→float）。
+    pub fn elementwise_arith_scalar(
+        &self,
+        scalar: f64,
+        scalar_is_int: bool,
+        op: &str,
+        reverse: bool,
+        fill_value: Option<f64>,
+    ) -> Option<Series> {
+        if !matches!(op, "add" | "sub" | "mul" | "truediv" | "floordiv" | "mod") {
+            return None;
+        }
+        let n = self.len();
+
+        // 提取 self 数据，仅接受 Int/Float
+        let sf = match &self.data {
+            ColumnData::Int(v) => Some(v.par_iter().map(|x| x.map(|i| i as f64)).collect()),
+            ColumnData::Float(v) => Some(v.clone()),
+            _ => return None,
+        };
+        let sf = sf?;
+        let self_is_int = matches!(self.data, ColumnData::Int(_));
+        // truediv 恒产生 float（对齐 Python: x / 2 为 float）
+        let is_truediv = matches!(op, "truediv");
+
+        let float_result: Vec<Option<f64>> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let a = sf[i];
+                // 标量恒存在，仅 self 侧可能缺失
+                let a_val = match a {
+                    Some(v) => v,
+                    None => match fill_value {
+                        Some(fv) => fv,
+                        None => return None,
+                    },
+                };
+                let (x, y) = if reverse {
+                    (scalar, a_val)
+                } else {
+                    (a_val, scalar)
+                };
+                match op {
+                    "add" => Some(x + y),
+                    "sub" => Some(x - y),
+                    "mul" => Some(x * y),
+                    "truediv" => {
+                        if y == 0.0 {
+                            None
+                        } else {
+                            Some(x / y)
+                        }
+                    }
+                    "floordiv" => {
+                        if y == 0.0 {
+                            None
+                        } else {
+                            Some((x / y).floor())
+                        }
+                    }
+                    "mod" => {
+                        if y == 0.0 {
+                            None
+                        } else {
+                            // 对齐 Python 取模（结果符号与除数一致，Euclidean）
+                            let r = x % y;
+                            if r != 0.0 && (r < 0.0) != (y < 0.0) {
+                                Some(r + y)
+                            } else {
+                                Some(r)
+                            }
+                        }
+                    }
+                    _ => None, // 前面已校验，理论不会到这里
+                }
+            })
+            .collect();
+
+        // 结果能否保留为 Int64：两侧皆整 且 非 truediv 且 结果全为整数值（非 inf/nan）
+        let both_int = self_is_int && scalar_is_int;
+        let can_be_int = both_int
+            && !is_truediv
+            && float_result.par_iter().all(|opt| {
+                matches!(opt, Some(v) if v.fract() == 0.0 && *v != f64::INFINITY && *v != f64::NEG_INFINITY && !v.is_nan())
+            });
+
+        let data = if can_be_int {
+            let int_vec: Vec<Option<i64>> = float_result
+                .par_iter()
+                .map(|opt| opt.map(|v| v as i64))
+                .collect();
+            ColumnData::Int(int_vec)
+        } else {
+            ColumnData::Float(float_result)
+        };
+
+        Some(Series {
+            name: self.name.clone(),
+            data,
+        })
+    }
+
     // ---------- 逐元素比较运算 (Series vs Series) ----------
 
     /// 逐元素比较运算：self op_name other

@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 import rsarray as rnp
 
-from ..veloxframe import _Series as _PySeries  # type: ignore
+from ..veloxframe import _Series as _PySeries
 
 
 def _is_ndarray(data: Any) -> bool:
@@ -22,6 +22,9 @@ def _convert_to_basic(v: Any) -> Any:
     """将值转换为 Rust 端可接受的基础类型。"""
     if v is None:
         return None
+    t = type(v)
+    if t is int or t is float or t is str or t is bool:
+        return v
     if isinstance(v, (int, float, str, bool)):
         return v
     # Timestamp -> ISO 字符串（去除时间部分如果为 00:00:00）

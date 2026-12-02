@@ -66,9 +66,27 @@ class _Expr:
     表达式在 collect 阶段被求值。运算符返回新的 _Expr，结果始终为 bool 列表（用于 filter）。
     """
 
-    def __init__(self, fn: Callable[["DataFrame"], Any], desc: str = ""):
+    def __init__(
+        self,
+        fn: Callable[["DataFrame"], Any],
+        desc: str = "",
+        _col: Optional[str] = None,
+    ):
         self._fn = fn
         self._desc = desc
+        self._col = _col  # 源列名（select 等按位置表达式保留命名用）
+
+    def _col_for(self, other) -> Optional[str]:
+        """继承表达式的源列名（二元运算取左操作数，无则取右）。"""
+        if self._col is not None:
+            return self._col
+        if isinstance(other, _Expr) and other._col is not None:
+            return other._col
+        return None
+
+    def rename(self, name) -> "_Expr":
+        """重命名表达式结果 (主流库 3.x 对齐，用于 select 中为无名表达式命名)。"""
+        return _Expr(self._fn, self._desc, name)
 
     def evaluate(self, df: "DataFrame"):
         """对 DataFrame 求值，返回结果（标量/列表）。"""
@@ -84,7 +102,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a > b)
 
-        return _Expr(_gt, f"({self._desc} > {_short(other)})")
+        return _Expr(_gt, f"({self._desc} > {_short(other)})", self._col_for(other))
 
     def __ge__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -94,7 +112,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a >= b)
 
-        return _Expr(_ge, f"({self._desc} >= {_short(other)})")
+        return _Expr(_ge, f"({self._desc} >= {_short(other)})", self._col_for(other))
 
     def __lt__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -104,7 +122,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a < b)
 
-        return _Expr(_lt, f"({self._desc} < {_short(other)})")
+        return _Expr(_lt, f"({self._desc} < {_short(other)})", self._col_for(other))
 
     def __le__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -114,7 +132,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a <= b)
 
-        return _Expr(_le, f"({self._desc} <= {_short(other)})")
+        return _Expr(_le, f"({self._desc} <= {_short(other)})", self._col_for(other))
 
     def __eq__(self, other) -> "_Expr":  # type: ignore[override]
         other_fn = _to_value(other)
@@ -124,7 +142,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a == b)
 
-        return _Expr(_eq, f"({self._desc} == {_short(other)})")
+        return _Expr(_eq, f"({self._desc} == {_short(other)})", self._col_for(other))
 
     def __ne__(self, other) -> "_Expr":  # type: ignore[override]
         other_fn = _to_value(other)
@@ -134,7 +152,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a != b)
 
-        return _Expr(_ne, f"({self._desc} != {_short(other)})")
+        return _Expr(_ne, f"({self._desc} != {_short(other)})", self._col_for(other))
 
     # ---------- 逻辑运算符 ----------
 
@@ -146,6 +164,7 @@ class _Expr:
                 lambda a, b: bool(a) and bool(b),
             ),
             f"({self._desc} & {other._desc})",
+            self._col_for(other),
         )
 
     def __or__(self, other: "_Expr") -> "_Expr":
@@ -156,12 +175,14 @@ class _Expr:
                 lambda a, b: bool(a) or bool(b),
             ),
             f"({self._desc} | {other._desc})",
+            self._col_for(other),
         )
 
     def __invert__(self) -> "_Expr":
         return _Expr(
             lambda df: [not bool(v) for v in _as_list(self.evaluate(df))],
             f"(~{self._desc})",
+            self._col_for(None),
         )
 
     # ---------- 算术运算符 ----------
@@ -174,7 +195,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a + b)
 
-        return _Expr(_add, f"({self._desc} + {_short(other)})")
+        return _Expr(_add, f"({self._desc} + {_short(other)})", self._col_for(other))
 
     def __sub__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -184,7 +205,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a - b)
 
-        return _Expr(_sub, f"({self._desc} - {_short(other)})")
+        return _Expr(_sub, f"({self._desc} - {_short(other)})", self._col_for(other))
 
     def __mul__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -194,7 +215,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a * b)
 
-        return _Expr(_mul, f"({self._desc} * {_short(other)})")
+        return _Expr(_mul, f"({self._desc} * {_short(other)})", self._col_for(other))
 
     def __truediv__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -204,7 +225,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a / b)
 
-        return _Expr(_truediv, f"({self._desc} / {_short(other)})")
+        return _Expr(_truediv, f"({self._desc} / {_short(other)})", self._col_for(other))
 
     def __floordiv__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -214,7 +235,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a // b)
 
-        return _Expr(_floordiv, f"({self._desc} // {_short(other)})")
+        return _Expr(_floordiv, f"({self._desc} // {_short(other)})", self._col_for(other))
 
     def __mod__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -224,7 +245,7 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a % b)
 
-        return _Expr(_mod, f"({self._desc} % {_short(other)})")
+        return _Expr(_mod, f"({self._desc} % {_short(other)})", self._col_for(other))
 
     def __pow__(self, other) -> "_Expr":
         other_fn = _to_value(other)
@@ -234,18 +255,20 @@ class _Expr:
             right = other_fn(df)
             return _binop(left, right, lambda a, b: a**b)
 
-        return _Expr(_pow, f"({self._desc} ** {_short(other)})")
+        return _Expr(_pow, f"({self._desc} ** {_short(other)})", self._col_for(other))
 
     def __neg__(self) -> "_Expr":
         return _Expr(
             lambda df: [-v for v in _as_list(self.evaluate(df))],
             f"(-{self._desc})",
+            self._col_for(None),
         )
 
     def __abs__(self) -> "_Expr":
         return _Expr(
             lambda df: [abs(v) for v in _as_list(self.evaluate(df))],
             f"(abs({self._desc}))",
+            self._col_for(None),
         )
 
 
@@ -255,7 +278,9 @@ def col(name: str) -> _Expr:
     :param name: 列名
     :return: _Expr，evaluate 时返回该列的值列表
     """
-    return _Expr(lambda df: list(df[name].values), desc=f"col({name!r})")
+    return _Expr(
+        lambda df: list(df[name].values), desc=f"col({name!r})", _col=name
+    )
 
 
 def lit(value) -> _Expr:

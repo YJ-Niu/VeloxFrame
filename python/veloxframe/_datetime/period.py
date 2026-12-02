@@ -5,11 +5,8 @@
 
 from __future__ import annotations
 
-import calendar
-from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Optional, Union
+from datetime import date, datetime
 
-from ..series import Series
 from ._common import _parse_iso, _freq_to_timedelta
 
 

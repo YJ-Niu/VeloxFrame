@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from ..veloxframe import _DataFrame as veloxframe_DataFrame  # type: ignore
 from ..series import Series
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Union
 
 # ============================================================================
 # 工具函数: get_dummies / cut / qcut / crosstab
@@ -42,8 +41,8 @@ def get_dummies(
 
     if isinstance(data, Series):
         values = data.values
-        name = data.name or "col"
-        return _get_dummies_series(values, prefix or name, prefix_sep)
+        # 主流库 3.x 语义：Series 无默认前缀（列名=类别本身），仅显式传 prefix 时使用
+        return _get_dummies_series(values, prefix or "", prefix_sep)
 
     if isinstance(data, _DataFrame):
         if columns is None:
@@ -51,7 +50,7 @@ def get_dummies(
             columns = [
                 c
                 for c in data.columns
-                if data[c].dtype in ("object", "category", "bool")
+                if data[c].dtype in ("object", "category", "bool", "str")
             ]
 
         # 为每列构建哑变量 DataFrame，再用 _concat_frames 一次性拼接
@@ -67,7 +66,14 @@ def get_dummies(
             )
 
         all_dummies = [_build_dummies_for_col(i, c) for i, c in enumerate(columns)]
-        return _concat_frames([data] + all_dummies) if all_dummies else data
+        if not all_dummies:
+            return data
+        # 主流库 语义：被独热化的原列被移除，其余列保留
+        keep_cols = [c for c in data.columns if c not in set(columns)]
+        frames = ([data[list(keep_cols)]] if keep_cols else []) + all_dummies
+        if len(frames) == 1:
+            return frames[0]
+        return _concat_frames(frames)
 
     raise TypeError(
         f"get_dummies expected Series or DataFrame, got {type(data).__name__}"
@@ -82,8 +88,9 @@ def _get_dummies_series(values: list, prefix: str, sep: str) -> veloxframe_DataF
     unique_vals = list(dict.fromkeys(v for v in values if v is not None))
 
     # 使用字典推导式一次性生成所有列（每列为该值的 one-hot 编码）
+    # 主流库 语义：无前缀 -> 列名为类别本身；值类型为 bool
     result_data = {
-        f"{prefix}{sep}{uv}": [1 if v == uv else 0 for v in values]
+        (f"{prefix}{sep}{uv}" if prefix else str(uv)): [v == uv for v in values]
         for uv in unique_vals
     }
 
@@ -357,9 +364,9 @@ def crosstab(
     else:
         val_vals = [1] * len(idx_vals)
 
-    # 收集所有 index 和 column 值（使用 dict.fromkeys 保序去重）
-    unique_idx = list(dict.fromkeys(idx_vals))
-    unique_col = list(dict.fromkeys(col_vals))
+    # 主流库 3.1.1: index/columns 排序顺序
+    unique_idx = sorted(set(idx_vals))
+    unique_col = sorted(set(col_vals))
 
     # 构建交叉表 - 使用 dict.setdefault 简化分组
     groups: Dict[tuple, list] = {}
@@ -385,90 +392,83 @@ def crosstab(
             return max(nums)
         return 0
 
-    # 构建结果（使用字典推导式 + 嵌套列表推导式替代显式 for 循环）
+    # 构建结果 (主流库 语义：行值作为 index（无名），列值作为列名)
     result_data: Dict[str, list] = {
-        "": unique_idx,  # 行索引列
+        str(cv): [_agg(groups.get((iv, cv), [])) for iv in unique_idx]
+        for cv in unique_col
     }
-    result_data.update(
-        {
-            str(cv): [_agg(groups.get((iv, cv), [])) for iv in unique_idx]
-            for cv in unique_col
-        }
-    )
-
-    df = _DataFrame(result_data)
+    df = _DataFrame(result_data, index=list(unique_idx))
 
     # 边际汇总
     if margins:
-        # 行汇总：每行所有列的聚合值之和
         row_sums = [
             sum(_agg(groups.get((iv, cv), [])) for cv in unique_col)
             for iv in unique_idx
         ]
-        df["All"] = row_sums
-
-        # 列汇总：每列所有行的聚合值之和
-        col_sums = (
-            [""]
-            + [
-                sum(_agg(groups.get((iv, cv), [])) for iv in unique_idx)
-                for cv in unique_col
-            ]
-            + [sum(row_sums)]
-        )
-
-        # 添加汇总行
+        col_sums = [
+            sum(_agg(groups.get((iv, cv), [])) for iv in unique_idx)
+            for cv in unique_col
+        ]
         df_data = {
-            c: list(df[c].values) + [col_sums[i]] for i, c in enumerate(df.columns)
+            c: list(df[c].values) + [col_sums[i]]
+            for i, c in enumerate(df._raw_columns)
         }
-        df = _DataFrame(df_data)
+        df_data["All"] = list(row_sums) + [sum(row_sums)]
+        df = _DataFrame(df_data, index=list(unique_idx) + ["All"])
 
     # 归一化
     if normalize is True or normalize == "all":
         total = sum(
-            sum(v for v in df[c].values if v is not None) for c in df.columns if c != ""
+            sum(v for v in df[c].values if v is not None)
+            for c in df._raw_columns
         )
         if total > 0:
-            # 使用字典推导式批量归一化所有列
-            df_data = {
-                c: (
-                    [v / total for v in df[c].values] if c != "" else list(df[c].values)
-                )
-                for c in df.columns
-            }
-            df = _DataFrame(df_data)
+            df = _DataFrame(
+                {
+                    c: [v / total if v is not None else v for v in df[c].values]
+                    for c in df._raw_columns
+                },
+                index=list(df._index),
+            )
     elif normalize == "index":
         # 按行归一化：每行总和为 1
         row_totals = [
-            sum(df[c].values[i] for c in df.columns if c != "") for i in range(len(df))
-        ]
-        df_data = {
-            c: (
-                [
-                    df[c].values[i] / row_totals[i] if row_totals[i] > 0 else 0
-                    for i in range(len(df))
-                ]
-                if c != ""
-                else list(df[c].values)
+            sum(
+                v
+                for v in (df[c].values[i] for c in df._raw_columns)
+                if v is not None
             )
-            for c in df.columns
-        }
-        df = _DataFrame(df_data)
+            for i in range(len(df))
+        ]
+        df = _DataFrame(
+            {
+                c: [
+                    v / row_totals[i]
+                    if v is not None and row_totals[i] > 0
+                    else v
+                    for i, v in enumerate(df[c].values)
+                ]
+                for c in df._raw_columns
+            },
+            index=list(df._index),
+        )
     elif normalize == "columns":
         # 按列归一化：每列总和为 1
         col_totals = {
             c: sum(v for v in df[c].values if v is not None)
-            for c in df.columns
-            if c != ""
+            for c in df._raw_columns
         }
-        df_data = {
-            c: (
-                [v / col_totals[c] if col_totals[c] > 0 else 0 for v in df[c].values]
-                if c != ""
-                else list(df[c].values)
-            )
-            for c in df.columns
-        }
-        df = _DataFrame(df_data)
+        df = _DataFrame(
+            {
+                c: [
+                    v / col_totals[c] if v is not None and col_totals[c] > 0 else v
+                    for v in df[c].values
+                ]
+                for c in df._raw_columns
+            },
+            index=list(df._index),
+        )
 
+    # 主流库 3.1.1: 列标签保留原始类型（内部以 str 存储，_col_labels_raw 持原标签）
+    df._col_labels_raw = list(unique_col) + (["All"] if margins else [])
     return df
