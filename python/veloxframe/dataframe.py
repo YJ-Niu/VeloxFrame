@@ -10104,19 +10104,23 @@ class DataFrame:
                 for c in self._columns
             )
         ):
-            from .veloxframe import _DataFrame as _PyDataFrame
-
-            series_list = []
-            ok = True
-            for c in self._columns:
-                r = self._inner.get_column(c).where_scalar(cond._inner, other_val)
-                if r is None:
-                    ok = False
-                    break
-                series_list.append(r)
-            if ok:
+            # 整帧零穿越：单次 PyO3 穿越 + rayon 逐列并行（免逐列 get_column 深拷贝 + N 次穿越）
+            r = self._inner.where_scalar(cond._inner, other_val)
+            if r is None:
+                # 混合 dtype 且部分列与标量不匹配 → 逐列内核（匹配的列仍走内核）
+                series_list = []
+                ok = True
+                for c in self._columns:
+                    r2 = self._inner.get_column(c).where_scalar(cond._inner, other_val)
+                    if r2 is None:
+                        ok = False
+                        break
+                    series_list.append(r2)
+                if ok:
+                    r = _PyDataFrame(list(self._columns), series_list)
+            if r is not None:
                 result = DataFrame._from_inner(
-                    _PyDataFrame(list(self._columns), series_list),
+                    r,
                     index=list(self._index),
                     src=self,
                 )
@@ -10233,19 +10237,23 @@ class DataFrame:
                 for c in self._columns
             )
         ):
-            from .veloxframe import _DataFrame as _PyDataFrame
-
-            series_list = []
-            ok = True
-            for c in self._columns:
-                r = self._inner.get_column(c).mask_scalar(cond._inner, other)
-                if r is None:
-                    ok = False
-                    break
-                series_list.append(r)
-            if ok:
+            # 整帧零穿越：单次 PyO3 穿越 + rayon 逐列并行（免 _invert 取反循环 + 逐列深拷贝）
+            r = self._inner.mask_scalar(cond._inner, other)
+            if r is None:
+                # 混合 dtype 且部分列与标量不匹配 → 逐列内核（匹配的列仍走内核）
+                series_list = []
+                ok = True
+                for c in self._columns:
+                    r2 = self._inner.get_column(c).mask_scalar(cond._inner, other)
+                    if r2 is None:
+                        ok = False
+                        break
+                    series_list.append(r2)
+                if ok:
+                    r = _PyDataFrame(list(self._columns), series_list)
+            if r is not None:
                 result = DataFrame._from_inner(
-                    _PyDataFrame(list(self._columns), series_list),
+                    r,
                     index=list(self._index),
                     src=self,
                 )

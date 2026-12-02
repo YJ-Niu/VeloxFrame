@@ -13,8 +13,46 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 
 use crate::core::dataframe::{DataFrame, FillValue, PyDataFrame};
-use crate::core::dtype::ColumnData;
-use crate::core::series::PySeries;
+use crate::core::dtype::{ColumnData, DType};
+use crate::core::series::{PySeries, Series};
+
+/// 整帧 where/mask（标量 other）：持 GIL 按列 dtype 提取标量（纳秒级），
+/// 再释放 GIL 逐列 rayon 并行 where_scalar；任一列不匹配返回 None（Python 层回退）。
+fn frame_where(
+    df: &DataFrame,
+    cond: &Series,
+    other: &Bound<'_, PyAny>,
+    py: Python<'_>,
+    negate: bool,
+) -> Option<DataFrame> {
+    use crate::core::series::numeric_ops::WhereScalar;
+
+    if cond.dtype() != DType::Bool || cond.len() != df.nrows() {
+        return None;
+    }
+    let scalars: Option<Vec<WhereScalar>> = df
+        .data
+        .iter()
+        .map(|s| match s.dtype() {
+            DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
+            DType::Float64 => other.extract::<f64>().ok().map(WhereScalar::F64),
+            DType::Bool => other.extract::<bool>().ok().map(WhereScalar::B),
+            _ => other.extract::<String>().ok().map(WhereScalar::S),
+        })
+        .collect();
+    let scalars = scalars?;
+    let data = py.detach(|| {
+        df.data
+            .par_iter()
+            .zip(scalars)
+            .map(|(s, sc)| s.where_scalar(cond, sc, negate))
+            .collect::<Option<Vec<_>>>()
+    });
+    data.map(|data| DataFrame {
+        columns: df.columns.clone(),
+        data,
+    })
+}
 
 #[pymethods]
 impl PyDataFrame {
@@ -190,6 +228,30 @@ impl PyDataFrame {
     fn notnull_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let mask = py.detach(|| self.inner.notnull_rows());
         PyList::new(py, mask.iter().copied())
+    }
+
+    // ---------- 零穿越 where/mask（整帧） ----------
+
+    /// 零穿越整帧 where（标量 other）：单次 PyO3 穿越 + rayon 逐列并行
+    /// （免逐列 get_column 深拷贝 + N 次边界穿越）。
+    /// cond 须为等长 Bool Series；任一列 dtype 与标量不匹配返回 None（Python 层回退）。
+    fn where_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        frame_where(&self.inner, &cond.inner, other, py, false).map(|inner| PyDataFrame { inner })
+    }
+
+    /// 零穿越整帧 mask（标量 other）：where 的取反（negate=true）。
+    fn mask_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        frame_where(&self.inner, &cond.inner, other, py, true).map(|inner| PyDataFrame { inner })
     }
 
     // ---------- 全列填充 ----------

@@ -4507,6 +4507,40 @@ round153 0 FAIL；round161 4DIFF+1KNOWN / round162 41-0-7 / round163 29-0-5
 where/mask pandas 对照电池全匹配（object 列以 .values 原始对象比对；str 混合列
 `['Q', 2, 3]` 与 pandas 一致；inplace/axis=1/dict-other 逐项核对）
 
+### 8.79 where/mask 整帧向量化内核：单次 PyO3 穿越 + rayon 逐列并行（2026-12-02）
+
+**背景**：8.78 逐列内核接线解决了 52x 差距，但逐列路径仍有：① `get_column`
+每列深拷贝整列数据（Series 是 owned ColumnData，无 Arc，1M 列 = 8MB/次）；
+② N 次 PyO3 穿越 + N 次 Python 循环迭代 + 结果逐列包装；③ 1M×8 实测
+14.2ms（where）vs pandas 4.6ms。
+
+**实施**：
+1. **Rust 整帧内核**（`PyDataFrame.where_scalar`/`mask_scalar`，
+   dataframe/pymethods.rs + 模块级 `frame_where` 辅助）：持 GIL 按列 dtype
+   提取标量（纳秒级，8 列 ~1µs）→ 释放 GIL 后 rayon 逐列并行
+   `where_scalar`（复用 3996 轮内核，mask = negate=true）→ Rust 侧直接构造
+   结果 `DataFrame { columns, data }`（零拷贝构造，免 from_series 校验）。
+   任一列 dtype 与标量不匹配返回 None（Python 层回退）。
+2. **Python 接线**（D.where/mask 快路径三级）：整帧内核（单次穿越）优先 →
+   None 时 8.78 逐列内核（覆盖混合 dtype 部分列匹配）→ 再 None 时 Python 循环。
+3. **重建**：build_wheel.sh 全流程（fmt / clippy -D warnings / release /
+   安装 / 内置测试）一次通过。
+
+**性能**（同机同刻）：
+- D.where 1M×8：14.2ms → **8.3ms**（1.7x）；D.mask 1M×8：11.3ms →
+  **5.0ms**（2.3x）
+- vs pandas 4.6ms：差距从 52x/60x 缩至 **1.8x（where）/ 1.1x（mask）**
+- 余量：`index=list(self._index)` 1M 拷贝 + _from_inner Python 包装
+  （库内防御性索引拷贝惯例，本轮不改）
+- baseline workload：vf **0.338s** vs pandas **0.729s** = **2.16x**（无回归）
+
+**回归（全绿）**：build 内置（smoke + verify×6 + pytest **993 passed +
+10 skipped**）；run_all_probes 13 已知 / **0 NEW**；round153 0 FAIL；
+round161 4DIFF+1KNOWN / round162 41-0-7 / round163 29-0-5（均与基线一致）；
+smoke_round21 0 FAILS；perf_verify_write 一致 True；where/mask 语义电池 15 项
+（12 直接匹配 + 3 to_dict 显示面预存差异，`.values` 权威比对——object 原始值 /
+str 混合列——全匹配）
+
 ## 优先级排序
 
 ### P0 — 立即执行
