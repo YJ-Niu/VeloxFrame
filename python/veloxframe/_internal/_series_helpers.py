@@ -372,9 +372,9 @@ def _to_python_list(data: Any) -> list:
         return v
 
     if isinstance(data, DatetimeSeries):
-        return list(data._inner.values)  # ISO 字符串
+        return data._inner.values  # ISO 字符串
     if isinstance(data, _PySeries):
-        return list(data.values)
+        return data.values
     if isinstance(data, (list, tuple)):
         return [_convert_value(v) for v in data]
     if isinstance(data, dict):
@@ -418,9 +418,9 @@ def _to_python_list_with_dt(data: Any):
         return v
 
     if isinstance(data, DatetimeSeries):
-        return list(data._inner.values), False, [], set(), None
+        return data._inner.values, False, [], set(), None
     if isinstance(data, _PySeries):
-        return list(data.values), False, [], set(), None
+        return data.values, False, [], set(), None
     if isinstance(data, dict):
         return list(data.values()), False, [], set(), None
     if hasattr(data, "tolist"):
@@ -491,11 +491,11 @@ def _to_python_list_and_index(data: Any, index=None):
         ]
 
     if isinstance(data, DatetimeSeries):
-        values = list(data._inner.values)
+        values = data._inner.values
         idx = list(data._index) if data._index is not None else None
         return values, idx
     if isinstance(data, _PySeries):
-        return list(data.values), None
+        return data.values, None
     if isinstance(data, (list, tuple)):
         return _conv(list(data)), None
     if isinstance(data, dict):

@@ -482,7 +482,7 @@ class DataFrameGroupBy:
                 src, f = spec
                 sr = self[src].agg(f, *args)
                 sr_index = list(sr._index or [])
-                sr_vals = list(sr.values)
+                sr_vals = sr.values
                 pos = {k: i for i, k in enumerate(sr_index)}
                 result[str(new_name)] = [
                     sr_vals[pos[_key_label(k)]] if _key_label(k) in pos else None
@@ -1275,7 +1275,7 @@ class DataFrameGroupBy:
                 for f in func:
                     sr = self[c].agg(f, *args, **kwargs)
                     sr_index = list(sr._index) if sr._index is not None else []
-                    key_map = dict(zip(sr_index, list(sr.values)))
+                    key_map = dict(zip(sr_index, sr.values))
                     col_vals = [None] * self._df._nrows
                     for key, idxs in self._groups.items():
                         val = key_map.get(_key_label(key))
@@ -1294,7 +1294,7 @@ class DataFrameGroupBy:
             for c, f in func.items():
                 sr = self[c].agg(f)
                 sr_index = list(sr._index) if sr._index is not None else []
-                key_map = dict(zip(sr_index, list(sr.values)))
+                key_map = dict(zip(sr_index, sr.values))
                 for key, idxs in self._groups.items():
                     val = key_map.get(_key_label(key))
                     for i in idxs:
@@ -1345,7 +1345,7 @@ class DataFrameGroupBy:
                 for c in other_cols:
                     sr = self[c].agg(func, *args, **kwargs)
                     sr_index = list(sr._index) if sr._index is not None else []
-                    key_map = dict(zip(sr_index, list(sr.values)))
+                    key_map = dict(zip(sr_index, sr.values))
                     for key, idxs in self._groups.items():
                         val = key_map.get(_key_label(key))
                         for i in idxs:

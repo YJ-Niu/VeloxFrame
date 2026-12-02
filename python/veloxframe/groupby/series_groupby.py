@@ -1428,7 +1428,7 @@ class SeriesGroupBy:
         会被转成字符串）。
         """
         sr = self._agg_single(f, *args, **kwargs)
-        vals = list(sr.values)
+        vals = sr.values
         sr_index = list(sr._index or [])
         if sr_index == list(keys):
             return vals

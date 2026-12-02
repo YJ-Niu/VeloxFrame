@@ -4069,7 +4069,7 @@ veloxframe/
 **行为验证**：`testing/verify_round161_check.py` 30 项对照 **26 PASS**（filter 无 NA/list mask/零穿越 gt mask、arith 7 项、列访问 4 dtype、构造 15 项——B 快路径未破坏 datetime/timedelta/tz/混合/全 None/int 子类/空/tuple 任何检测，dt_values/td_values 正确生成）+ 1 KNOWN（NA mask：vf None→False vs pd ValueError，预存宽松）。重构语义保持：14 项重构前基线（含 `== None` TypeError、bool 被 PyInt 捕获等怪癖）重构后逐项一致。
 
 **新增记录（预存差异，非本轮引入，记录不改）**：
-- **比较算子语义 23 项**（vs pandas）：① int 列 + float 标量：`_cmp_scalar` `int(1.5)→1` 截断（pandas 提升 float 比较）；② float 列 `==/!=` int/bool 标量：`__eq__/__ne__` 不做列 dtype 转换 → `eq_i64` 对 Float 列全 false（pandas 1.0==1→True）；③ bool 列 `== True/1`：PyInt 捕获 bool → `eq_i64` 对 Bool 列全 false（pandas [T,F,F]）；④ str 列 + 数值标量：内核全 false（pandas TypeError）；⑤ bool 列 `</<=/>=` 数值：内核全 false（pandas 有有效结果）。根因均为内核 dtype 分派（不匹配列 → 全 false）+ 标量转换逻辑，属**按列 dtype 分派 + 跨类型比较内核**专项（后续轮次）。
+- **比较算子语义 23 项**（vs pandas）：① int 列 + float 标量：`_cmp_scalar` `int(1.5)→1` 截断（pandas 提升 float 比较）；② float 列 `==/!=` int/bool 标量：`__eq__/__ne__` 不做列 dtype 转换 → `eq_i64` 对 Float 列全 false（pandas 1.0==1→True）；③ bool 列 `== True/1`：PyInt 捕获 bool → `eq_i64` 对 Bool 列全 false（pandas [T,F,F]）；④ str 列 + 数值标量：内核全 false（pandas TypeError）；⑤ bool 列 `</<=/>=` 数值：内核全 false（pandas 有有效结果）。根因均为内核 dtype 分派（不匹配列 → 全 false）+ 标量转换逻辑，属**按列 dtype 分派 + 跨类型比较内核**专项（后续轮次）。**【8.77 已解决】**（5 类根因全部修复，32/32 验证通过，见 8.77 节）。
 - **isin None/NaN 语义**：vf 走 Python set 语义（None 命中、NaN 不命中）；pandas 相反（None 永不命中、NaN 命中 NaN）。float 列 values 含 NaN 时快路径故意回退（锁定旧行为）；内核 `to_bits` 位匹配实际是 NaN 命中（更接近 pandas）——语义专项时启用。
 
 **实施教训**：
@@ -4395,6 +4395,117 @@ to_dict+genexpr 0.089s（19%）、_filter_mask 0.050s（11%）、_is_range_index
   同刻对比为准，绝对值仅作趋势参考
 - dot(list) 0.02x（vs dot(Series) 自对比项）= Python 对象边界固有
   （6.8ns/op 读 Python list 元素），非优化项
+
+### 8.77 比较算子跨 dtype 分派专项：23 项对齐（2026-12-01）
+
+**背景**：8.72 记录的比较算子 23 项语义差异（5 类根因：① int 列+float 标量
+`int(1.5)→1` 截断；② float 列 `==/!=` int/bool 标量全 false；③ bool 列
+`== True/1` 全 false（PyInt 捕获 bool 标量）；④ str 列+数值标量应 TypeError
+（现全 false）；⑤ bool 列排序+数值全 false）。根因 = 内核 dtype 不匹配 →
+全 false + Python 标量转换逻辑。
+
+**1. compare.rs 全量重写（12 比较函数跨 dtype 提升）**
+
+- Int 列接受 i64/f64 标量（f64 按 `x as f64` 提升，免 Python 截断）
+- Float 列接受 i64/f64 标量（i64 按 `v as f64` 提升）
+- Bool 列接受 i64/f64/bool 标量（bool 元素按 0/1 提升）
+- 缺失位：所有比较一律 False（`!=` 由内核取反得 True，主流库语义）
+- String 列仅 str 标量 eq 命中，其他全 false（排序 TypeError 由 Python 层抛）
+- isin 4 函数不变
+
+**2. pymethods 分派 6 函数（eq/ne/gt/lt/ge/le_scalar）**
+
+- **PyBool 必须先于 PyInt**（bool 是 int 子类，PyInt 分支会先捕获）
+- gt/lt/ge/le：bool 标量 → 1/0 走 i64 分支（值在 `py.detach` 闭包**外**提取，
+  闭包捕获 `Bound` 触发 E0277 `!Sync`）
+
+**3. Python 3 处（series.py）**
+
+- `_cmp_scalar`：删 int 列 `int(other)` 截断（float 标量直接透传由内核提升）；
+  str 列+数值排序 → TypeError（`'<'' not supported between instances of
+  'str' and 'int'`）；数值/bool 列+str 排序 → TypeError（`Invalid comparison
+  between dtype=… and str`）；str 列+str 标量 → 逐元素字符串排序比较（缺位 False）
+- `__eq__/__ne__`：数值/bool 列+str 标量 **不抛异常**（== 全 False / != 全 True，
+  内核 `eq_scalar_str` 兜底）——主流库语义：**只有排序算子抛 TypeError，
+  `==`/`!=` 安全**（初版误加 TypeError 被 verify 抓到 1 FAIL 后修正）
+
+**4. 编译教训（12 错误两批修复）**
+
+- `matches!` guard 内 `Some(x)` 绑定 **`&i64`**：cast 须 `*x as f64`
+- **`as` + `<` 在宏内解析歧义**：`as f64 < v` 的 `<` 被当泛型起点 →
+  须 `(*x as f64) < v` 加括号（`>`/`==` 无此问题）
+- `bool as f64` 非法 cast → `if v { 1.0 } else { 0.0 }`
+- `py.detach` 闭包捕获 `Bound<PyBool>`（含 `PhantomData<*mut Python>`，`!Sync`）
+  → 值提闭包外
+
+**5. 验证（全绿）**
+
+- `verify_compare_cross_dtype.py`（新增，build verify 通配自动纳入）：
+  32 例 **32/32 PASS**（5 类根因全覆盖 + 边界：bool 标量排序、str 列 str 排序）
+- 993 passed + 10 skipped；`run_all_probes` 13 已知 / **0 NEW**；round153 0 FAIL
+- perf 同机同刻：vf **0.360s** vs pandas **0.732s** = **2.03x**
+- 23 项从"已知差异"移除（已解决）
+
+### 8.78 Python 层冗余物化清理 + where/mask 零穿越接线（2026-12-02）
+
+**背景**：全库扫描发现 ~220 处 Python 层对 Rust `values` getter 结果做冗余 `list()`
+包裹（getter 本身每次新建 PyList，pymethods.rs:260 → dtype.rs to_py_list），每处
+1M 元素拷贝 ~2ms；另有 3 个真实热点：① `where()` 广播路径每列物化一遍 cond
+（N 列 = N 次全量物化，1M×8 白耗 96ms）；② corr Series 分支 `len(other.values)` +
+`other.values` 双重物化；③ datetime.py values 属性 `len(self._inner.values)` 为取
+len 物化全量。微基准同时暴露更大差距：**D.where 1M×8 = 295ms vs pandas 5.6ms
+（52x 慢）**——根因 = D.where/mask 走 Python 逐元素循环（8M 元素），而 Series.where
+已接 Rust `where_scalar`/`mask_scalar` 内核（3996 轮内核，已在 .so），DataFrame 侧
+从未接线。
+
+**实施（纯 Python 层接线，免重建）**：
+1. **冗余 `list()` 物化去除 219 处**：series.py 83（含 values 属性自身）、
+   dataframe.py 121、_series_helpers 6、_dataframe_helpers 2、_datetime/datetime.py 2、
+   groupby 5。安全前提：Rust getter 每次返回新 list；Series.values 非 object 路径
+   返回新 list、object 路径返回共享缓存（项目契约=下游只读，逐站点核实）；
+   DatetimeSeries/Index/RangeIndex/MultiIndex 的 .values 均返回新 list。
+   防御保留：key-transform `transformed.values`（series.py:2167）与 `_to_datetime`
+   的 `parsed.values`（7845，duck-typed）。
+2. **len() 物化去除 3 处**：series.py `len(self.values)→len(self)` ×2；
+   datetime.py `len(self._raw_values)==len(self._inner.values)` → `self._inner.size`
+   （O(1)）。
+3. **where 广播 N 次物化修复**：cond 物化一次、各列共享只读 list；axis=1 分支
+   `len(get_column(c).values)` → `self._nrows`（O(1)）。
+4. **corr 双重物化修复**：`other.values` 物化一次，len 与 map 复用。
+5. **D.where/mask 零穿越快路径接线**：cond 为等长 bool Series + 标量 other →
+   逐列 Rust `where_scalar`/`mask_scalar`（rayon、零穿越）→
+   `_PyDataFrame(cols, series_list)` + `_from_inner(src=self)` 继承 dtype 记账；
+   任一列内核返回 None → 回退 Python 路径。**列型守卫**：object/dt/td/category
+   列是"存储-str + Python 缓存"双结构（内核替换会使缓存与存储不一致，且
+   _from_inner 会清空缓存）→ 排除出快路径（与 Series.where 守卫同语义）。
+6. **2 个预存 bug 顺手修复**：① `mask(inplace=)` 参数丢失（where 调用未传 inplace，
+   mask(inplace=True) 不落位）；② where Python 回退路径 `self_vals =
+   get_column(c).values` 直读 Rust str 存储、绕过 `_col_object_values` → object 列
+   未替换位的原始非 str 对象降级为 str（旧代码 `list(...values)` 同行为，预存）；
+   改优先读原始对象缓存。
+
+**性能**（同机同刻）：
+- baseline workload：vf 0.336s → **0.329~0.353s**（热态波动），vs pandas
+  0.708~0.741s = **2.07~2.15x**（原 2.11x；to_dict 总耗时 0.092→0.076s，apply
+  余量 = 1M Python 回调下界）
+- **D.where 1M×8：295ms → 14.2ms（20.8x）**；D.mask 1M×8 → **11.3ms**；vs pandas
+  4.9/4.3ms，差距从 52x/60x 缩至 **2.9x/2.6x**（余量 = 逐列 PyO3 边界 +
+  Rust 侧重建，多列向量化内核可再压——后续项）
+
+**记录（预存差异，非本轮引入，记录不改）**：
+- `D.where` 结果 to_dict 对 object 列返回 str（库级表示面：to_dict 直读 Rust
+  存储、绕过对象缓存；`.values` 返回原始对象；基线即如此，与 where 无关）
+- `D.where(dict other)` 列映射语义（dict 未含列 → None）vs pandas 3.1.1 实际把
+  dict 按单元格值展开（pandas 行为自身异常，与其文档不符）
+- `D.where(list cond, 标量 other)` vf 静默不替换（all-True mask）vs pandas 抛
+  ValueError（pandas 不接受 DataFrame 的 list cond；vf 超集输入语义待后续对齐）
+
+**回归（全绿）**：pytest×6 **993 passed + 10 skipped**；verify×6 全 exit=0（含
+duplicated_mode_where_mask 提速 ≥1）；run_all_probes 13 已知 / **0 NEW**；
+round153 0 FAIL；round161 4DIFF+1KNOWN / round162 41-0-7 / round163 29-0-5
+（均与基线一致）；smoke_round21 0 FAILS；perf_verify_write 一致 True；
+where/mask pandas 对照电池全匹配（object 列以 .values 原始对象比对；str 混合列
+`['Q', 2, 3]` 与 pandas 一致；inplace/axis=1/dict-other 逐项核对）
 
 ## 优先级排序
 

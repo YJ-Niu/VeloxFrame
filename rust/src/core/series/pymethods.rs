@@ -405,16 +405,18 @@ impl PySeries {
     // ---------- 比较 (零穿越：返回 Bool Series；类型不支持返回 None，Python 回退/报错) ----------
 
     fn eq_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
-        // 在 GIL 内提取 Rust 值，然后释放 GIL 计算掩码
-        let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
+        // 在 GIL 内提取 Rust 值，然后释放 GIL 计算掩码。
+        // PyBool 必须在 PyInt 之前（bool 是 int 子类，PyInt 会先捕获）；
+        // 内核已支持跨 dtype 提升比较（bool/int/float 列互认，缺失位 False）
+        let mask: Vec<bool> = if let Ok(b) = value.cast::<PyBool>() {
+            let v = b.is_true();
+            py.detach(|| self.inner.eq_scalar_bool(v))
+        } else if let Ok(i) = value.cast::<PyInt>() {
             let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.eq_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
             let v = f.extract::<f64>().ok()?;
             py.detach(|| self.inner.eq_scalar_f64(v))
-        } else if let Ok(b) = value.cast::<PyBool>() {
-            let v = b.is_true();
-            py.detach(|| self.inner.eq_scalar_bool(v))
         } else if let Ok(s) = value.cast::<PyString>() {
             let v = s.extract::<String>().ok()?;
             py.detach(|| self.inner.eq_scalar_str(&v))
@@ -435,7 +437,12 @@ impl PySeries {
     }
 
     fn gt_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
-        let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
+        // PyBool 先于 PyInt（bool 是 int 子类）；bool 标量 → 1/0 走 i64 分支
+        // （内核 Bool 列已支持 0/1 提升比较）
+        let mask: Vec<bool> = if let Ok(b) = value.cast::<PyBool>() {
+            let v = if b.is_true() { 1 } else { 0 };
+            py.detach(|| self.inner.gt_scalar_i64(v))
+        } else if let Ok(i) = value.cast::<PyInt>() {
             let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.gt_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
@@ -448,7 +455,11 @@ impl PySeries {
     }
 
     fn lt_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
-        let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
+        // PyBool 先于 PyInt（bool 是 int 子类）；bool 标量 → 1/0 走 i64 分支
+        let mask: Vec<bool> = if let Ok(b) = value.cast::<PyBool>() {
+            let v = if b.is_true() { 1 } else { 0 };
+            py.detach(|| self.inner.lt_scalar_i64(v))
+        } else if let Ok(i) = value.cast::<PyInt>() {
             let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.lt_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
@@ -461,7 +472,11 @@ impl PySeries {
     }
 
     fn ge_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
-        let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
+        // PyBool 先于 PyInt（bool 是 int 子类）；bool 标量 → 1/0 走 i64 分支
+        let mask: Vec<bool> = if let Ok(b) = value.cast::<PyBool>() {
+            let v = if b.is_true() { 1 } else { 0 };
+            py.detach(|| self.inner.ge_scalar_i64(v))
+        } else if let Ok(i) = value.cast::<PyInt>() {
             let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.ge_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {
@@ -474,7 +489,11 @@ impl PySeries {
     }
 
     fn le_scalar(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> Option<Self> {
-        let mask: Vec<bool> = if let Ok(i) = value.cast::<PyInt>() {
+        // PyBool 先于 PyInt（bool 是 int 子类）；bool 标量 → 1/0 走 i64 分支
+        let mask: Vec<bool> = if let Ok(b) = value.cast::<PyBool>() {
+            let v = if b.is_true() { 1 } else { 0 };
+            py.detach(|| self.inner.le_scalar_i64(v))
+        } else if let Ok(i) = value.cast::<PyInt>() {
             let v = i.extract::<i64>().ok()?;
             py.detach(|| self.inner.le_scalar_i64(v))
         } else if let Ok(f) = value.cast::<PyFloat>() {

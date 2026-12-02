@@ -119,12 +119,12 @@ class Series:
         # 如果输入是 Series，直接复制
         if isinstance(data, Series):
             if copy:
-                values = list(data.values)
+                values = data.values
                 index = list(data._index) if data._index is not None else None
                 name = data.name if name is None else name
                 dtype = data._dtype_str if dtype is None else dtype
             else:
-                values = list(data.values)
+                values = data.values
                 index = list(data._index) if data._index is not None else None
                 name = data.name if name is None else name
                 dtype = data._dtype_str if dtype is None else dtype
@@ -140,12 +140,12 @@ class Series:
                 self._period_freq = data._period_freq
         elif isinstance(data, DatetimeSeries):
             # 直接取内部 ISO 字符串 values，同时保留 datetime 列表缓存
-            values = list(data._inner.values)
+            values = data._inner.values
             if name is None:
                 name = data.name
             if index is None and data._index is not None:
                 index = list(data._index)
-            self._dt_values = list(data.values)  # datetime 对象列表
+            self._dt_values = data.values  # datetime 对象列表
             self._dt_tz = data._tz
             if dtype is None:
                 dtype = "datetime64[ns]"  # 语义 dtype（底层仍用 object 存 ISO）
@@ -414,7 +414,7 @@ class Series:
     def values(self) -> list:
         if getattr(self, "_object_values", None) is not None:
             return self._object_values
-        return list(self._inner.values)
+        return self._inner.values
 
     @property
     def _array(self):
@@ -426,7 +426,7 @@ class Series:
         """
         import rsarray.num_core as _core
 
-        vals = list(self._inner.values)
+        vals = self._inner.values
         # 将 None 替换为 NaN，避免 _core.ndarray 因 None 值报错
         if any(v is None for v in vals):
             vals = [float("nan") if v is None else v for v in vals]
@@ -487,7 +487,7 @@ class Series:
                 def __call__(self, **kwargs):
                     fig, ax = plt.subplots()
                     ax.plot(
-                        list(self._series._index), list(self._series.values), **kwargs
+                        list(self._series._index), self._series.values, **kwargs
                     )
                     return ax
 
@@ -496,7 +496,7 @@ class Series:
 
                 def hist(self, **kwargs):
                     fig, ax = plt.subplots()
-                    ax.hist(list(self._series.values), **kwargs)
+                    ax.hist(self._series.values, **kwargs)
                     return ax
 
             return _PlotAccessor(self)
@@ -652,7 +652,7 @@ class Series:
         if isinstance(mask, Series):
             if mask._dtype_str != "bool":
                 # 非 bool mask: 保留既有语义（物化 list 走真值过滤）
-                return self._filter_mask(list(mask.values))
+                return self._filter_mask(mask.values)
             if self._index is not None:
                 # True 位置由 Rust 内核一趟扫描给出，免 1M bool 物化 + zip 过滤
                 positions = mask._inner.true_positions()
@@ -680,6 +680,8 @@ class Series:
         # 标量走 Rust 快速路径（零穿越：内核直接返回 Bool Series）；
         # list-like 走 _compare 逐元素比较
         if isinstance(other, (int, float, bool, str, type(None))):
+            # 数值/bool 列 + str 标量 == → 全 False（内核 eq_scalar_str 兜底，
+            # 主流库语义：== 安全不抛错，只有排序算子抛 TypeError）
             r = self._inner.eq_scalar(other)
             if r is not None:
                 return Series._from_inner(r, self._index, "bool")
@@ -688,6 +690,7 @@ class Series:
 
     def __ne__(self, other) -> _PySeries:
         if isinstance(other, (int, float, bool, str, type(None))):
+            # 数值/bool 列 + str 标量 != → 全 True（ne = eq 取反，主流库语义）
             r = self._inner.ne_scalar(other)
             if r is not None:
                 return Series._from_inner(r, self._index, "bool")
@@ -696,12 +699,37 @@ class Series:
 
     def _cmp_scalar(self, other, op_name: str) -> _PySeries:
         """对标量进行比较，自动处理类型转换。"""
-        # 转换 other 为与 Series 相同的类型
         dt = self._dtype_str
+        op_sym = {"lt": "<", "gt": ">", "le": "<=", "ge": ">="}[op_name]
+        # str 列 + 数值排序比较 → TypeError（主流库语义，缺位/不命中一律 False）
+        if dt == "str" and isinstance(other, (int, float)) and not isinstance(other, bool):
+            raise TypeError(
+                f"'{op_sym}' not supported between instances of 'str' "
+                f"and '{type(other).__name__}'"
+            )
+        # 数值/bool 列 + str 排序比较 → TypeError（主流库语义）
+        if dt in ("int64", "float64", "bool") and isinstance(other, str):
+            raise TypeError(f"Invalid comparison between dtype={dt} and str")
+        # str 列 + str 标量：逐元素字符串排序比较（缺失位 False）
+        if dt == "str" and isinstance(other, str):
+            res = []
+            for x in self.values:
+                if isinstance(x, str):
+                    if op_name == "lt":
+                        res.append(x < other)
+                    elif op_name == "gt":
+                        res.append(x > other)
+                    elif op_name == "le":
+                        res.append(x <= other)
+                    else:
+                        res.append(x >= other)
+                else:
+                    res.append(False)
+            return Series(res, name=self.name, dtype="bool", index=self._index)
+        # float 列 int/bool 标量提升为 float；int 列 float 标量直接透传
+        # （内核跨 dtype 提升比较，避免 int(1.5)→1 截断）
         if dt == "float64" and not isinstance(other, float):
             other = float(other)
-        elif dt == "int64" and not isinstance(other, int):
-            other = int(other)
 
         # 调用 Rust 层对应方法（零穿越：内核直接返回 Bool Series）
         if op_name == "lt":
@@ -839,7 +867,7 @@ class Series:
             other_vals = [other_map.get(idx) for idx in union_index]
         elif isinstance(other, (list, tuple)):
             # Series vs list/tuple: 按位置对齐
-            self_vals = list(self.values)
+            self_vals = self.values
             other_vals = list(other)
             if len(other_vals) != len(self_vals):
                 raise ValueError(
@@ -850,8 +878,8 @@ class Series:
             )
         elif hasattr(other, "_data") and hasattr(other, "values"):
             # Index 等有 _data/values 属性的对象
-            self_vals = list(self.values)
-            other_vals = list(other.values)
+            self_vals = self.values
+            other_vals = other.values
             if len(other_vals) != len(self_vals):
                 raise ValueError(
                     f"Length mismatch: {len(self_vals)} vs {len(other_vals)}"
@@ -861,7 +889,7 @@ class Series:
             )
         elif hasattr(other, "tolist"):
             # ndarray 等有 tolist 方法的对象
-            self_vals = list(self.values)
+            self_vals = self.values
             other_vals = list(other.tolist())
             if len(other_vals) != len(self_vals):
                 raise ValueError(
@@ -872,7 +900,7 @@ class Series:
             )
         else:
             # 标量广播
-            self_vals = list(self.values)
+            self_vals = self.values
             other_vals = [other] * len(self)
             union_index = (
                 list(self._index) if self._index is not None else list(range(len(self)))
@@ -997,7 +1025,7 @@ class Series:
                 except Exception:
                     # Rust 路径失败，回退到 Python 实现
                     pass
-            self_vals = list(self.values)
+            self_vals = self.values
             other_vals = [other] * len(self)
             union_index = (
                 list(self._index) if self._index is not None else list(range(len(self)))
@@ -1110,10 +1138,10 @@ class Series:
 
         支持 other 为标量、list、Series 或 rsarray.ndarray，按位置对齐做元素级 divmod。
         """
-        self_vals = list(self.values)
+        self_vals = self.values
         # 解析 other 为值列表或标量
         if isinstance(other, Series):
-            other_vals = list(other.values)
+            other_vals = other.values
             scalar_other = None
         elif isinstance(other, (list, tuple)):
             other_vals = list(other)
@@ -1159,9 +1187,9 @@ class Series:
 
         支持 other 为标量、list、Series 或 rsarray.ndarray，按位置对齐做元素级 divmod。
         """
-        self_vals = list(self.values)
+        self_vals = self.values
         if isinstance(other, Series):
-            other_vals = list(other.values)
+            other_vals = other.values
             scalar_other = None
         elif isinstance(other, (list, tuple)):
             other_vals = list(other)
@@ -1423,7 +1451,7 @@ class Series:
         series_inputs = []  # 记录哪些输入是 Series
         for inp in inputs:
             if isinstance(inp, Series):
-                processed_inputs.append(list(inp.values))
+                processed_inputs.append(inp.values)
                 series_inputs.append(inp)
             else:
                 processed_inputs.append(inp)
@@ -1733,7 +1761,7 @@ class Series:
 
     def to_list(self) -> list:
         """转换为 Python list。"""
-        return list(self.values)
+        return self.values
 
     def tolist(self) -> list:
         """to_list 的别名。"""
@@ -1751,7 +1779,7 @@ class Series:
         col_name = name if name is not None else self.name
         if col_name is None:
             col_name = 0
-        return DataFrame({col_name: list(self.values)}, index=self._index)
+        return DataFrame({col_name: self.values}, index=self._index)
 
     def to_numpy(self, dtype=None, copy: bool = False, na_value=no_default, **kwargs):
         """转换为 rsarray array（对齐 主流库 Series.to_numpy）。
@@ -1834,7 +1862,7 @@ class Series:
 
         # 普通路径
         # rsarray 不支持 None 与数值混合，将 None 转为 nan (float 数组)
-        vals = list(self.values)
+        vals = self.values
         if any(v is None for v in vals):
             non_none = [v for v in vals if v is not None]
             # 仅当其余值为数值时，将 None 转为 nan
@@ -2042,7 +2070,7 @@ class Series:
                 r = self._inner.repeat(reps)
                 if r is not None:
                     return Series(
-                        list(r.values),
+                        r.values,
                         name=self.name,
                         dtype=self._dtype_str,
                         index=new_idx,
@@ -2124,11 +2152,11 @@ class Series:
         if axis != 0:
             raise ValueError(f"axis must be 0 for Series, got {axis}")
 
-        n = len(self.values)
+        n = len(self)
 
         # 使用 Python 实现（保留原始索引标签，对齐 主流库 行为；
         # Rust 层 sort_values 会重排索引，无法保留原始索引标签，故不使用）
-        values = list(self.values)
+        values = self.values
 
         # 应用 key 函数（若有）
         sort_vals = values
@@ -2710,7 +2738,7 @@ class Series:
         """
         if deep:
             out = Series(
-                list(self.values),
+                self.values,
                 name=self.name,
                 dtype=self._dtype_str,
                 index=list(self._index) if self._index is not None else None,
@@ -3286,7 +3314,7 @@ class Series:
         if self._check_range_index() and key is None:
             try:
                 new_inner = self._inner.sort_index(ascending=ascending)
-                new_values = list(new_inner.values)
+                new_values = new_inner.values
                 n = len(new_values)
                 new_index = list(range(n)) if ascending else list(range(n - 1, -1, -1))
                 if inplace:
@@ -3457,7 +3485,7 @@ class Series:
                     result = f(self, *args, **kwargs)
 
                 if isinstance(result, Series):
-                    new_data[fname] = list(result.values)
+                    new_data[fname] = result.values
                 else:
                     new_data[fname] = [result] * len(self)
 
@@ -3607,7 +3635,7 @@ class Series:
                     return self.resample(g.freq)
                 # 主流库 对 level 分组保持首次出现顺序（不排序）
                 idx = self._index
-                keys = list(idx) if idx is not None else list(range(len(self.values)))
+                keys = list(idx) if idx is not None else list(range(len(self)))
                 return SeriesGroupBy(
                     self,
                     keys,
@@ -3758,7 +3786,7 @@ class Series:
                 self.name = index
                 return self
             return Series(
-                list(self.values), name=index, dtype=self._dtype_str, index=self._index
+                self.values, name=index, dtype=self._dtype_str, index=self._index
             )
 
         if index is not None:
@@ -3793,7 +3821,7 @@ class Series:
             else:
                 new_index = list(index) if not isinstance(index, list) else index
             return Series(
-                list(self.values),
+                self.values,
                 name=self.name,
                 dtype=self._dtype_str,
                 index=new_index,
@@ -3807,7 +3835,7 @@ class Series:
                 return self
             if self._index is not None:
                 return Series(
-                    list(self.values),
+                    self.values,
                     name=self.name,
                     dtype=self._dtype_str,
                     index=[mapper(idx) for idx in self._index],
@@ -3951,7 +3979,7 @@ class Series:
         :param numeric_only: 是否仅计算数值 (占位)
         :param min_count: 最少非空值数 (默认 0)
         """
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -3979,7 +4007,7 @@ class Series:
         # 数值列 + skipna → Rust 直连（避免 Python 侧往返与全扫描）
         if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
             return self._inner.mean()
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4005,7 +4033,7 @@ class Series:
         # 数值列 + skipna → Rust 直连
         if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
             return self._inner.min()
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4030,7 +4058,7 @@ class Series:
         # 数值列 + skipna → Rust 直连
         if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
             return self._inner.max()
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4058,7 +4086,7 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4084,7 +4112,7 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4110,7 +4138,7 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4143,7 +4171,7 @@ class Series:
         # 数值列 + skipna → Rust 直连
         if skipna and self._dtype_str in _NUMERIC_DTYPE_STRS:
             return self._inner.median()
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4381,7 +4409,7 @@ class Series:
             idx = (
                 list(self._index) if self._index is not None else list(range(len(self)))
             )
-            vals = list(self.values)
+            vals = self.values
             filled = [
                 value[i] if (_is_missing(v) and i in value) else v
                 for i, v in zip(idx, vals)
@@ -4407,7 +4435,7 @@ class Series:
 
         # 回退：Python 层实现（能兼容 value=0.0 等标量，并自动处理 upcasting）
         # 主流库 3.1.1: limit = 最大连续填充数（连续缺失段仅填前 limit 个）
-        vals = list(self.values)
+        vals = self.values
         filled = []
         run = 0
         for v in vals:
@@ -4443,7 +4471,7 @@ class Series:
 
         :param dropna: 是否排除 None/NaN (默认 True)
         """
-        values = list(self.values)
+        values = self.values
         if dropna:
             values = [v for v in values if not _is_missing(v)]
         try:
@@ -4705,7 +4733,7 @@ class Series:
             r = self._inner.skew(False)
             if r is not None:
                 return r
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4741,7 +4769,7 @@ class Series:
             raise TypeError(
                 f"kurt() got an unexpected keyword argument {next(iter(kwargs))!r}"
             )
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -4779,7 +4807,7 @@ class Series:
             所有条件均未命中的位置为缺失 (None)。条件可为布尔 Series/列表，
             值可为标量或等长序列。
         """
-        values = list(self.values)
+        values = self.values
         n = len(values)
         result = [None] * n
         for pair in caselist:
@@ -4787,14 +4815,14 @@ class Series:
             if callable(cond):
                 cond = cond(self)
             if isinstance(cond, Series):
-                cond = list(cond.values)
+                cond = cond.values
             elif not isinstance(cond, (list, tuple)):
                 cond = [cond] * n
             cond = list(cond)
             if callable(value):
                 value = value(self)
             if isinstance(value, Series):
-                value = list(value.values)
+                value = value.values
             elif not isinstance(value, (list, tuple)):
                 value = [value] * n
             else:
@@ -4928,7 +4956,7 @@ class Series:
                 f"order must contain each level exactly once; got {list(order)}"
             )
         new_index = [tuple(v[o] for o in resolved) for v in self._index]
-        return Series(list(self.values), name=self.name, index=new_index)
+        return Series(self.values, name=self.name, index=new_index)
 
     def to_xarray(self):
         """转换为 xarray.DataArray (需安装 xarray)。"""
@@ -4940,7 +4968,7 @@ class Series:
             list(self._index) if self._index is not None else list(range(len(self)))
         )
         dim = self.name or "index"
-        return xr.DataArray(list(self.values), dims=[dim], coords={dim: index})
+        return xr.DataArray(self.values, dims=[dim], coords={dim: index})
 
     def transpose(self, *args, **kwargs) -> "Series":
         """T 的别名 (主流库 对齐)。"""
@@ -5043,7 +5071,7 @@ class Series:
                         "of the boolean Series and of the indexed object do "
                         "not match)."
                     )
-                raw = list(mask_src.values)
+                raw = mask_src.values
             else:
                 raw = list(mask_src)
                 if raw and isinstance(raw[0], (list, tuple)):
@@ -5135,7 +5163,7 @@ class Series:
             if not (idx and all(isinstance(v, _dt) for v in idx)):
                 raise TypeError("cannot shift with freq on non-datetime index")
             new_idx = [v + step for v in idx]
-            return Series(list(self.values), name=self.name, index=new_idx)
+            return Series(self.values, name=self.name, index=new_idx)
         # 快路径: fill_value 缺省 → Rust 内核（零穿越；fill 固定 None 与缺省一致）
         if fill_value is None:
             r = self._inner.shift(periods)
@@ -5930,7 +5958,7 @@ class Series:
 
     def _apply_inplace(self, result):
         """辅助方法：原地应用结果。"""
-        self._inner = _PySeries(list(result.values), self.name)
+        self._inner = _PySeries(result.values, self.name)
         self._index = list(result._index) if result._index is not None else None
         self._cached_index_ref = None
         return self
@@ -5960,7 +5988,7 @@ class Series:
                 return r
         import math
 
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
             return None
@@ -6112,7 +6140,7 @@ class Series:
         if name is no_default:
             name = None
         if drop:
-            new_s = Series(list(self.values), name=self.name, dtype=self._dtype_str)
+            new_s = Series(self.values, name=self.name, dtype=self._dtype_str)
         else:
             # 将索引作为新列返回（对于 Series，转为 DataFrame 更合适）
             # 主流库 行为：返回 DataFrame，包含 index 列和原 Series 列
@@ -6130,7 +6158,7 @@ class Series:
                     if self._index is not None
                     else list(range(len(self)))
                 ),
-                col_name: list(self.values),
+                col_name: self.values,
             }
             df = DataFrame(new_data)
             if inplace:
@@ -6140,7 +6168,7 @@ class Series:
             return df
 
         if inplace:
-            self._inner = _PySeries(list(new_s.values), self.name)
+            self._inner = _PySeries(new_s.values, self.name)
             self._index = None
             self._cached_index_ref = None
             return self
@@ -6228,7 +6256,7 @@ class Series:
         index = self._index if self._index is not None else list(range(len(self)))
         new_index = [f"{prefix}{i}" for i in index]
         return Series(
-            list(self.values), name=self.name, dtype=self._dtype_str, index=new_index
+            self.values, name=self.name, dtype=self._dtype_str, index=new_index
         )
 
     def add_suffix(self, suffix: str, axis=None) -> _PySeries:
@@ -6239,7 +6267,7 @@ class Series:
         index = self._index if self._index is not None else list(range(len(self)))
         new_index = [f"{i}{suffix}" for i in index]
         return Series(
-            list(self.values), name=self.name, dtype=self._dtype_str, index=new_index
+            self.values, name=self.name, dtype=self._dtype_str, index=new_index
         )
 
     def squeeze(self, axis=None):
@@ -6493,7 +6521,7 @@ class Series:
 
         # 将 Series 转为单列 DataFrame 后复用 to_excel
         col_name = self.name if self.name is not None else 0
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_excel(
             excel_writer,
             sheet_name=sheet_name,
@@ -6595,7 +6623,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_parquet(
             path,
             engine=engine,
@@ -6636,7 +6664,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_sql(name, con, if_exists=if_exists, index=index)
 
     def to_orc(self, path, **kwargs) -> None:
@@ -6644,7 +6672,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_orc(path, **kwargs)
 
     def to_stata(self, path, **kwargs) -> None:
@@ -6652,7 +6680,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_stata(path, **kwargs)
 
     def to_hdf(
@@ -6679,7 +6707,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_hdf(path_or_buf, key=key)
 
     def to_clipboard(self, *, excel: bool = True, sep=None, **kwargs) -> None:
@@ -6687,7 +6715,7 @@ class Series:
         from .dataframe import DataFrame
 
         col_name = self.name if self.name is not None else "0"
-        df = DataFrame({col_name: list(self.values)}, index=self._index)
+        df = DataFrame({col_name: self.values}, index=self._index)
         return df.to_clipboard(excel=excel, **kwargs)
 
     def to_string(
@@ -6939,7 +6967,7 @@ class Series:
         idx = (
             list(self._index)
             if self._index is not None
-            else list(range(len(self.values)))
+            else list(range(len(self)))
         )
         if not idx or not all(isinstance(v, datetime) for v in idx):
             raise ValueError("Only valid with DatetimeIndex")
@@ -6981,7 +7009,7 @@ class Series:
         grid = [start]
         while grid[-1] + delta <= end:
             grid.append(grid[-1] + delta)
-        vals = list(self.values)
+        vals = self.values
         pos = {v: i for i, v in enumerate(idx)}
         new_vals = [vals[pos[g]] if g in pos else None for g in grid]
         out = Series(new_vals, name=self.name, index=grid)
@@ -7196,7 +7224,7 @@ class Series:
         # 字符串化每个值，float64 类型显示合适精度（对齐 主流库 行为）
         dtype_str = self._dtype_str
         if dtype_str in ("float64", "float32", "float16", "float"):
-            strs = _format_floats_precise(list(self.values))
+            strs = _format_floats_precise(self.values)
             # 处理极大/极小值使用科学计数法
             for i, v in enumerate(self.values):
                 if v is None:
@@ -7213,7 +7241,7 @@ class Series:
             strs = [str(int(v)) if v is not None else "NaN" for v in self.values]
         elif dtype_str == "object":
             # object dtype: 混合类型，检测是否有数值类型
-            raw_values = list(self.values)
+            raw_values = self.values
             # 检查是否有数值（int/float）值
             has_numeric = any(
                 isinstance(v, (int, float))
@@ -7341,7 +7369,7 @@ class Series:
             >>> Series(['a', 'b']).infer_type()
             'string'
         """
-        values = list(self.values)
+        values = self.values
         non_null = [v for v in values if v is not None]
         if not non_null:
             return "object"
@@ -7444,7 +7472,7 @@ class Series:
         """
         if window < 1:
             raise ValueError("window 必须 >= 1")
-        values = list(self.values)
+        values = self.values
         n = len(values)
 
         # 使用列表推导式计算每个位置的窗口均值
@@ -7535,7 +7563,7 @@ class Series:
         :param min_periods: 最少有效观测对数 (默认 1)
         :return: float (无效时返回 NaN)
         """
-        other_vals = list(other.values) if isinstance(other, Series) else list(other)
+        other_vals = other.values if isinstance(other, Series) else list(other)
         if len(self) != len(other_vals):
             raise ValueError("lengths must match")
         if method not in ("pearson", "spearman", "kendall"):
@@ -7596,11 +7624,11 @@ class Series:
         :param min_periods: 最少有效观测对数 (默认 1)
         :return: float (无效时返回 NaN)
         """
-        other_vals = list(other.values) if isinstance(other, Series) else list(other)
+        other_vals = other.values if isinstance(other, Series) else list(other)
         if len(self) != len(other_vals):
             raise ValueError("lengths must match")
         # 主流库 3.1.1: 字符串（非数值）列 → ValueError（与 D.cov 同款守卫）
-        for v in list(self.values) + other_vals:
+        for v in self.values + other_vals:
             if v is not None and not isinstance(v, (int, float)):
                 raise ValueError(
                     f"could not convert string to float: {v!r}"
@@ -7693,14 +7721,14 @@ class Series:
         )
         if index is None:
             index = list(self._index) if self._index is not None else None
-        return DataFrame({col: list(self.values)}, index=index)
+        return DataFrame({col: self.values}, index=index)
 
     def ravel(self, order: str = "C") -> list:
         """展平为一维列表 (Series 本身是一维，等价于 to_list)。
 
         :param order: 内存顺序 (签名兼容)
         """
-        return list(self.values)
+        return self.values
 
     def factorize(self, sort: bool = False, use_na_sentinel: bool = True):
         """因子化，返回 (codes, uniques) 元组 (主流库 对齐)。
@@ -7709,7 +7737,7 @@ class Series:
         :param use_na_sentinel: NA 是否映射为 -1 (False 时映射为新类别)
         :return: (codes: list[int], uniques: list)
         """
-        vals = list(self.values)
+        vals = self.values
         has_na = any(_is_missing(v) for v in vals)
         uniques = list(dict.fromkeys(v for v in vals if not _is_missing(v)))
         if sort:
@@ -7784,7 +7812,7 @@ class Series:
         :return: 标量 (单标签) 或 Series (列表, 索引为 where)
         """
         idx = list(self._index) if self._index is not None else list(range(len(self)))
-        vals = list(self.values)
+        vals = self.values
         if not all(a <= b for a, b in zip(idx, idx[1:])):
             raise ValueError("index must be monotonic for asof")
         single = not isinstance(where, (list, tuple))
@@ -7857,7 +7885,7 @@ class Series:
         :param time: 'HH:MM[:SS]' 字符串 (按小时:分钟匹配) 或 (start, end) 区间
         """
         idx = self._as_datetime_index()
-        vals = list(self.values)
+        vals = self.values
         if isinstance(time, (list, tuple)):
             t0 = self._parse_time_of_day(time[0])
             t1 = self._parse_time_of_day(time[1])
@@ -7884,7 +7912,7 @@ class Series:
         :param inclusive: 'both'/'left'/'right'/'neither'
         """
         idx = self._as_datetime_index()
-        vals = list(self.values)
+        vals = self.values
         s = self._parse_time_of_day(start_time)
         e = self._parse_time_of_day(end_time)
 
@@ -7916,7 +7944,7 @@ class Series:
         - 非 MultiIndex: 扁平索引匹配（标量键单匹配 → 标量）
         """
         idx = list(self._index) if self._index is not None else list(range(len(self)))
-        vals = list(self.values)
+        vals = self.values
         is_mi = bool(idx) and isinstance(idx[0], tuple)
         if not is_mi:
             if isinstance(key, (list, set)):
@@ -8023,7 +8051,7 @@ class Series:
         ):
             raise TypeError(f"only valid with datetime dtype, got {self.dtype}")
         new_idx = [Period(v, freq) if v is not None else None for v in idx]
-        return Series(list(self.values), name=self.name, index=new_idx)
+        return Series(self.values, name=self.name, index=new_idx)
 
     def to_timestamp(self, freq=None, how: str = "start", copy=no_default_true) -> _PySeries:
         """将 Period 索引转回 datetime (主流库 3.1.1: 作用于 index，values 不变)。
@@ -8049,7 +8077,7 @@ class Series:
                 _Period(v, _iref.freq).to_timestamp(how) if isinstance(v, _dt) else v
                 for v in idx
             ]
-            return Series(list(self.values), name=self.name, index=new_idx)
+            return Series(self.values, name=self.name, index=new_idx)
         if not idx or not any(
             isinstance(v, _Period) for v in idx if v is not None
         ):
@@ -8059,7 +8087,7 @@ class Series:
             v.to_timestamp(how) if v is not None and hasattr(v, "to_timestamp") else v
             for v in idx
         ]
-        return Series(list(self.values), name=self.name, index=new_idx)
+        return Series(self.values, name=self.name, index=new_idx)
 
 
 # 主流库 3.1.1: 自动生成 TypeError 消息前缀用基类名 NDFrame（不改签名）

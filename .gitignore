@@ -47,3 +47,5 @@ plots*.py
 .venv
 .env
 .env.local
+file/
+.gitignore

@@ -62,7 +62,7 @@ class DatetimeSeries:
     def values(self) -> list:
         """返回 datetime 对象列表。"""
         # 优先使用缓存；如果 inner 被修改，重新解析
-        if len(self._raw_values) == len(self._inner.values):
+        if len(self._raw_values) == self._inner.size:
             return list(self._raw_values)
         return [_parse_iso(s) if s is not None else None for s in self._inner.values]
 
@@ -243,7 +243,7 @@ class DatetimeSeries:
     def copy(self) -> "DatetimeSeries":
         """返回自身副本。"""
         return DatetimeSeries(
-            list(self.values),
+            self.values,
             name=self.name,
             index=list(self._index) if self._index else None,
             freq=self._freq,
@@ -449,7 +449,7 @@ class DatetimeAccessor:
 
     def to_pydatetime(self) -> list:
         """返回 Python datetime 对象列表。"""
-        return list(self._s.values)
+        return self._s.values
 
     # ---------- v2.0.0: 扩展 dt 访问器 ----------
 

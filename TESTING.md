@@ -189,7 +189,7 @@ NEW FAIL 即真实回归，退出码 1**。
 ## 6. 已知差异（预存，记录不改，不计回归）
 
 清单见 `OPTIMIZATION_LIST.md`（「记录不改 / Blocked / 已知差异」节），代表项：
-比较算子 23 项（跨 dtype 分派专项）、isin float 列 NaN 快路径回退、
+isin float 列 NaN 快路径回退、
 EWM span=3 NaN gap（cython 源码不可得）、GroupBy take（pandas 3.1.1 自身 bug）、
 缺库面（matplotlib/scipy/lxml/pyarrow 等）。`verify_round*_check.py` 的
 KNOWN 项与 `run_all_probes.py` 的 13 项已知 FAIL 基线均在此范围——
