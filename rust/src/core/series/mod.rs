@@ -199,12 +199,30 @@ impl PySeries {
 /// 返回 (codes, categories)
 /// 检测 list 是否含 datetime/date 或 timedelta 元素（R2，C 速度）。
 /// 返回 (has_dt_or_date, has_td)；isinstance 语义（datetime 是 date 子类，一并命中）。
+///
+/// 常见类型快路径：int/float/bool/str 元素先做 type 指针比较直接跳过，
+/// 免掉两次 is_instance_of 子类链遍历（纯数值列 ~2ns/元素 vs ~10ns）。
+static DT_FAST_TYPE_PTRS: std::sync::OnceLock<[usize; 4]> = std::sync::OnceLock::new();
+
 #[pyfunction]
 pub fn detect_dt_types(values: &Bound<'_, PyList>) -> (bool, bool) {
+    let py = values.py();
+    let fast = *DT_FAST_TYPE_PTRS.get_or_init(|| {
+        [
+            py.get_type::<PyInt>().as_ptr() as usize,
+            py.get_type::<PyFloat>().as_ptr() as usize,
+            py.get_type::<PyBool>().as_ptr() as usize,
+            py.get_type::<PyString>().as_ptr() as usize,
+        ]
+    });
     let mut has_dt = false;
     let mut has_td = false;
     for item in values.iter() {
         if item.is_none() {
+            continue;
+        }
+        let tp = item.get_type_ptr() as usize;
+        if tp == fast[0] || tp == fast[1] || tp == fast[2] || tp == fast[3] {
             continue;
         }
         if !has_dt && item.is_instance_of::<PyDate>() {

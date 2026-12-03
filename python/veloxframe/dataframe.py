@@ -24,6 +24,7 @@ from ._internal._sentinels import (  # noqa: F401
     no_default_false,
     no_default_true,
 )
+from ._internal._series_helpers import shared_default_index
 from ._internal._dataframe_helpers import (
     _convert_list_to_basic,
     _is_ndarray,
@@ -393,7 +394,8 @@ class DataFrame:
         elif index is not None:
             self._index = list(index)
         else:
-            self._index = list(range(n))
+            # 默认 0..n-1 索引：同长度共享列表（免重复物化 1M PyLong）
+            self._index = shared_default_index(n)
         self._index_explicit = index is not None
         # MultiIndex 元数据缓存（供 sub(level=...) 等使用）
         self._index_names: Optional[list] = (
@@ -2592,7 +2594,7 @@ class DataFrame:
             )
 
         # 主流库 3.1.1: merge 结果索引恒重置为 RangeIndex
-        result_df._index = list(range(result_df._nrows))
+        result_df._index = shared_default_index(result_df._nrows)
         result_df._cached_index_ref = None
 
         return result_df
@@ -2688,7 +2690,7 @@ class DataFrame:
             # 列重建走 Rust filter_rows（免 Python 逐列过滤 + DataFrame 重解析）
             new_inner = self._inner.filter_rows(keep_mask)
             if ignore_index or self._index is None:
-                new_index = list(range(new_inner.nrows))
+                new_index = shared_default_index(new_inner.nrows)
             else:
                 new_index = list(compress(self._index, keep_mask))
 
@@ -2727,10 +2729,10 @@ class DataFrame:
                 self._reload(new_data)
                 self._columns = keep_cols
                 if ignore_index:
-                    self._index = list(range(self._nrows))
+                    self._index = shared_default_index(self._nrows)
                 return None
             if ignore_index:
-                return DataFrame(new_data, index=list(range(self._nrows)))
+                return DataFrame(new_data, index=shared_default_index(self._nrows))
             return DataFrame(new_data, index=self._index)
 
         else:
@@ -3794,7 +3796,7 @@ class DataFrame:
                         self._inner = new_inner
                         self._nrows = new_nrows
                         self._index = (
-                            list(range(new_nrows))
+                            shared_default_index(new_nrows)
                             if ascending
                             else list(range(new_nrows - 1, -1, -1))
                         )
@@ -5539,8 +5541,15 @@ class DataFrame:
             )
         # 预取所有列的值和索引，避免循环内重复访问
         cols_values = {c: self._inner.get_column(c).values for c in self._columns}
+        # 索引已是 list 时免拷贝（list() 复制 1M 元素 ~1.6ms）
         idx_list = (
-            list(self._index) if self._index is not None else list(range(self._nrows))
+            self._index
+            if isinstance(self._index, list)
+            else (
+                list(self._index)
+                if self._index is not None
+                else shared_default_index(self._nrows)
+            )
         )
 
         if orient == "dict":
@@ -5550,8 +5559,8 @@ class DataFrame:
                 for c, col_vals in cols_values.items()
             )
         elif orient == "list":
-            # 使用字典推导式替代显式 for 循环
-            return into((c, list(col_vals)) for c, col_vals in cols_values.items())
+            # 使用字典推导式替代显式 for 循环；col_vals 已是 list，免拷贝
+            return into((c, col_vals) for c, col_vals in cols_values.items())
         elif orient == "records":
             # 使用列表推导式替代显式 for 循环
             return [

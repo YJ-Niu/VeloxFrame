@@ -72,7 +72,7 @@ rolling win_type 与 spearman corr（scipy）等。
 **构建判读注意**：判成败看输出文本（`all post-build tests passed.` /
 `Error: post-build test failed`），不要依赖 `| tail` 管道的退出码（=tail 的 0）。
 
-### 2.2 手动回归（构建后必跑，快速段 ~1 分钟 + 深度探针 ~35 秒）
+### 2.2 手动回归（构建后必跑，快速段 ~1 分钟 + 深度探针 ~10 秒）
 
 ```bash
 .venv/bin/python testing/verify/behavior_probe_round153.py  # 最新行为探针
@@ -115,10 +115,10 @@ NEW FAIL 即真实回归，退出码 1**。
 
 | 实现 | 总耗时（当前基线） | 函数调用数 |
 |---|---|---|
-| veloxframe | **0.354s** | 1,000,386 |
-| pandas 3.1.1 | **0.727s** | 4,003,211 |
+| veloxframe | **0.321s** | 1,000,393 |
+| pandas 3.1.1 | **0.728s** | 4,003,211 |
 
-**通过判据**：`veloxframe 总耗时 < pandas 总耗时`（当前 2.05x 更快）。
+**通过判据**：`veloxframe 总耗时 < pandas 总耗时`（当前 2.27x 更快）。
 注意：机器热状态波动 ±20%，比值以同机同刻对比为准，绝对值仅作趋势参考。
 回归线：vf 单测 > 0.6s（较基线劣化 >20%）须用
 `.venv/bin/python testing/perf/perf_hotspots.py` 定位热点后处理。
@@ -150,6 +150,7 @@ NEW FAIL 即真实回归，退出码 1**。
 ```
 10.535s（初版）→ 2.195s（159 轮）→ 1.045s（161 轮）→ 0.705s（162 轮）
 → 0.539s（163 轮，首跑）/ 0.505s（163 轮，预热+计时 = 现行基线）
+→ 0.321s（8.89 轮，默认索引共享 + dt 检测快路径 + to_dict 去冗余）
 ```
 
 累计 **-95.2%**（0.505s vs 10.535s）。后续轮次只做「持平或更快」的变更；
@@ -165,7 +166,7 @@ NEW FAIL 即真实回归，退出码 1**。
 | `testing/test_api_gaps{,2,3,4}.py` | API 缺口覆盖（48/19/17/20） | pytest 新进程 | 全过 |
 | `testing/verify/verify_*.py`（6） | Rust 内核正确性 + 提速打印 | 脚本（build 内置） | `全部测试通过 ✓` |
 | `testing/verify/behavior_probe_round153.py` | 最新行为探针（round153 起为现行探针） | 脚本 | `TOTAL FAILS: 0` |
-| `testing/verify/run_all_probes.py` | **深度回归**：批量运行全部历史探针（131 文件 / 2611 项，独立进程，~35s）+ 已知 FAIL 基线比对 | 脚本 | `TOTAL FAILS: 13`（已知基线全命中）+ `NEW FAILS: 0` |
+| `testing/verify/run_all_probes.py` | **深度回归**：批量运行全部历史探针（131 文件 / 2611 项，独立进程 4 路并行，~10s）+ 已知 FAIL 基线比对 | 脚本 | `TOTAL FAILS: 13`（已知基线全命中）+ `NEW FAILS: 0` |
 | `testing/verify/behavior_probe_round{23..152}.py`、`_gen_round*.py` | 历史探针 = 深度回归库（vf vs pandas 实时对照，非静态归档）/ 生成器 | 经 `run_all_probes.py` 批量 | 见上行 |
 | `testing/verify_round{161,162,163}_check.py` | 轮级对照（零穿越/isin 语义/filter dtype） | 脚本 | 见 2.2 基线 |
 | `testing/smoke_round21.py` | 历史功能冒烟（277 行，有断言） | 脚本 | `TOTAL FAILS: 0` |

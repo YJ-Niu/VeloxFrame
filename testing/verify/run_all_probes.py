@@ -1,7 +1,7 @@
 """批量运行全部行为探针（round 23-153，132 文件 / 2611 项），每个独立新进程。
 
 用法: .venv/bin/python testing/verify/run_all_probes.py
-耗时: 约 1-2 分钟（本机实测）。
+耗时: 约 10-15 秒（4 路并行子进程，本机实测；串行约 33 秒）。
 输出: 有 FAIL 的文件逐行打印；末尾汇总 + 与已知 FAIL 基线比对。
 判读: "NEW FAILS: 0" = 通过；NEW = 潜在回归，必须定位（真实缺陷修复后
       该项从 NEW 消失）。退出码 0/1 对应。
@@ -47,6 +47,35 @@ KNOWN_PREEXIST = {
 KNOWN = KNOWN_REFACTOR | KNOWN_PREEXIST
 
 
+def _run_probe(f: str) -> dict:
+    """独立新进程运行单个探针文件，返回结果 dict（线程安全，无共享状态）。
+
+    kind: 'ok'（有 TOTAL FAILS）/ 'timeout' / 'no_total'。
+    """
+    res: dict = {"file": f}
+    try:
+        r = subprocess.run(
+            [PY, os.path.join(HERE, f)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        res["kind"] = "timeout"
+        return res
+    out = r.stdout
+    m = re.search(r"TOTAL FAILS: (\d+)", out)
+    if m is None:
+        res["kind"] = "no_total"
+        res["exit"] = r.returncode
+        return res
+    res["kind"] = "ok"
+    res["fails"] = int(m.group(1))
+    fm = re.search(r"FAIL 清单: (\[.*\])", out)
+    res["items"] = (
+        [s.strip().strip("'\"") for s in fm.group(1)[1:-1].split(",")] if fm else []
+    )
+    return res
+
+
 def main() -> int:
     files = sorted(
         f for f in os.listdir(HERE)
@@ -56,28 +85,31 @@ def main() -> int:
     new_fails = []
     known_hits = 0
     t0 = time.time()
-    for f in files:
-        try:
-            r = subprocess.run(
-                [PY, os.path.join(HERE, f)],
-                capture_output=True, text=True, timeout=120,
-            )
-        except subprocess.TimeoutExpired:
+    # 4 路并行子进程：每个探针文件仍是独立新进程（语义不变），仅等待段并行
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(_run_probe, f): f for f in files}
+        for fut in as_completed(futs):
+            r = fut.result()
+            results[r["file"]] = r
+
+    for f in files:  # 按文件名顺序汇总输出，与串行版一致
+        r = results[f]
+        if r["kind"] == "timeout":
             print(f"{f}: TIMEOUT(120s)")
             new_fails.append((f, "<timeout>"))
             continue
-        out = r.stdout
-        m = re.search(r"TOTAL FAILS: (\d+)", out)
-        if m is None:
-            print(f"{f}: NO_TOTAL (exit {r.returncode})")
-            new_fails.append((f, f"<exit {r.returncode}>"))
+        if r["kind"] == "no_total":
+            print(f"{f}: NO_TOTAL (exit {r['exit']})")
+            new_fails.append((f, f"<exit {r['exit']}>"))
             continue
-        n = int(m.group(1))
+        n = r["fails"]
         total_fails += n
         if n == 0:
             continue
-        fm = re.search(r"FAIL 清单: (\[.*\])", out)
-        items = [s.strip().strip("'\"") for s in fm.group(1)[1:-1].split(",")] if fm else []
+        items = r["items"]
         print(f"{f}: FAILS={n} {items}")
         for it in items:
             if (f, it) in KNOWN:

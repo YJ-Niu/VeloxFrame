@@ -5169,6 +5169,61 @@ perf_verify_write True / **run_all_probes 13 已知 / 0 NEW**（exit 0）/
 - 8.87 记录的其余后续项（to_numpy str fallback、D.insert 按位插列、
   transform 带 args）不变
 
+### 8.89 默认索引共享缓存 + dt 检测快路径 + to_dict 去冗余 + 探针并行化（2026-12-03）
+
+**背景**：8.88 后 workload 头部项已近下界，转向**构造路径固定开销**（所有大
+Series/DF 操作的公共成本）+ **测试时间**：
+- 默认索引 `list(range(n))` 每次构造物化 n 个 PyLong（~9.5ms/1M），workload
+  内 3×1M 构造 = ~28ms；
+- `detect_dt_types`（Rust）5.5ms/1M = 每元素两次 `is_instance_of` 子类链
+  遍历（~10ns/元素）；
+- to_dict 对索引/列值各做一次冗余 `list()` 拷贝（1.6ms/1M），orient='list'
+  再整列拷贝一遍；
+- 深度回归 run_all_probes 131 个独立进程串行 = 33s（进程启动+import 开销
+  ~0.25s/文件）。
+
+**实施**：
+1. **默认索引共享缓存**（`_internal/_series_helpers.py shared_default_index`，
+   纯 Python）：按长度 LRU（8 条、仅 ≥10k 行缓存）共享同一 0..n-1 列表；
+   接线 8 处默认索引点（Series/DataFrame 构造器、S._from_inner、
+   S._from_typed_objects、D.merge 结果重置、D.dropna ignore_index、
+   D.drop ignore_index×2、D.sort_index 原地升序）。**安全前提 = 全代码库无
+   `_index` 原地修改点**（审计确认：所有"修改"均为重新赋值新列表；crosstab
+   的 2 处原地 append 紧跟新列表赋值）。附带内存去重：同长度多帧共享一份
+   36MB（1M 行）索引。
+2. **`detect_dt_types` 常见类型快路径**（Rust，重建轮）：`get_type_ptr()`
+   裸指针比对跳过 int/float/bool/str（4 个单例类型指针 OnceLock 缓存），
+   免掉两次 is_instance_of 子类链遍历；5.5 → ~1.5ms/1M。
+3. **to_dict 去冗余**：索引已是 list 免 `list()` 拷贝；orient='list' 直接
+   返回 col_vals（`.values` 已是新 list）。
+4. **run_all_probes 4 路并行**（ThreadPoolExecutor + subprocess：每个探针
+   文件仍是独立新进程、语义不变，仅等待段并行；汇总输出仍按文件名序）：
+   33s → **10s（3.3x）**。
+
+**性能**（同机同刻）：
+- pd.Series(1M int) 重复构造：18.3ms → **4.0ms**（best-of-7；首调含一次性
+  物化 ~13ms）
+- to_dict 1M×2：64.1 → **59.1ms**；orient='list'：**25.9ms**
+- baseline workload：vf **0.321s** vs pandas 0.728s = **2.27x**（近期最佳；
+  回归线 vf < 0.6s ✓）
+- 深度回归 run_all_probes：33s → **10s（3.3x）**，13 已知 / 0 NEW
+
+**回归（全绿）**：build 内置（smoke + verify×6 + pytest×6 **993 passed +
+10 skipped**）；round153 0 FAIL / 161 4DIFF+1KNOWN / 162 41-0-7 / 163
+29-0-5；smoke_round21 0 FAILS；perf_verify_write True；run_all_probes
+13 已知 / **0 NEW**（exit 0）。
+
+**编译教训**：PyO3 0.30.1 取对象类型的 Bound API 是 `get_type_ptr()`
+（返回裸 `*mut PyTypeObject`，热循环最廉价）；`type0()` 与 `py_type()`
+在本版本均不存在（E0599，两轮试错后在 pyo3 源码 types/any.rs 确认）。
+
+**未改 / 后续项**：
+- to_dict 59ms 余量 = 2M PyLong 物化 + 2M 次 dict 插入（Python 对象边界
+  下界；pandas to_dict 同 workload ~343ms，vf 已快 ~5.8x）；
+- apply 余量 = 1M Python 回调下界；
+- 8.88 记录的其余后续项（SGB 单列聚合、to_numpy str fallback、D.insert
+  按位插列、transform 带 args）不变。
+
 ## 优先级排序
 
 ### P0 — 立即执行

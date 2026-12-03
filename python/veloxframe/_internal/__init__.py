@@ -23,6 +23,7 @@ from ._series_helpers import (
     _is_safe_astype,
     _to_python_list,
     _to_python_list_and_index,
+    shared_default_index,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "_to_python_list",
     "_to_python_list_and_index",
     "_to_pylist_columns",
+    "shared_default_index",
 ]

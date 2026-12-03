@@ -24,6 +24,7 @@ from ._internal._series_helpers import (  # noqa: F401
     _is_range_index,
     _to_python_list_and_index,
     _to_python_list_with_dt,
+    shared_default_index,
 )
 
 
@@ -291,7 +292,8 @@ class Series:
         elif index is not None:
             self._index = list(index)
         else:
-            self._index = list(range(len(values)))
+            # 默认 0..n-1 索引：同长度共享列表（免重复物化 1M PyLong）
+            self._index = shared_default_index(len(values))
             # 默认 RangeIndex 已知，预热指纹缓存免首次 1M 全扫
             self._cached_range_check = (self._index, len(values), True)
 
@@ -332,7 +334,11 @@ class Series:
         s._inner = inner
         s._object_values = object_values
         s._dtype_str = "object"
-        s._index = list(index) if index is not None else list(range(len(object_values)))
+        s._index = (
+            list(index)
+            if index is not None
+            else shared_default_index(len(object_values))
+        )
         s._dt_values = None
         s._dt_tz = None
         s._period_freq = None
@@ -380,7 +386,7 @@ class Series:
         if index is not None:
             s._index = list(index)
         else:
-            s._index = list(range(inner.size))
+            s._index = shared_default_index(inner.size)
             s._cached_range_check = (s._index, inner.size, True)
         s._cached_index_ref = None
         s._index_name = getattr(index, "name", None) if index is not None else None
