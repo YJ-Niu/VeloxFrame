@@ -1651,6 +1651,35 @@ impl PySeries {
         Ok((keys_list, vals_list))
     }
 
+    /// 8.90: typed 单趟单列分组聚合（共享 8.88 DGB 内核路径，免键/值字符串化）。
+    /// agg: "sum"/"mean"/"count"/"min"/"max"；self 为值列、keys 为键列。
+    /// None/NaN 键：dropna → 不入组 / 否则合成一组（排序置末）。
+    /// 返回 (typed 键列表, typed 值列表)；Err（键/值 dtype 不支持、长度
+    /// 不等）→ Python 回退。
+    fn groupby_agg_series_typed<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &PySeries,
+        agg: &str,
+        dropna: bool,
+        sort: bool,
+    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+        let (ks, vs) = py
+            .detach(|| {
+                crate::core::dataframe::merge::groupby_agg_series_typed(
+                    &keys.inner, // 键列
+                    &self.inner, // 值列
+                    agg,
+                    dropna,
+                    sort,
+                )
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let keys_list = ks.data.to_py_list(py);
+        let vals_list = vs.data.to_py_list(py);
+        Ok((keys_list, vals_list))
+    }
+
     // ---------- 批量聚合（一次遍历多聚合） ----------
 
     /// 一次遍历计算多个聚合值

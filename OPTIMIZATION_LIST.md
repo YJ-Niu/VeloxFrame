@@ -5224,6 +5224,71 @@ Series/DF 操作的公共成本）+ **测试时间**：
 - 8.88 记录的其余后续项（SGB 单列聚合、to_numpy str fallback、D.insert
   按位插列、transform 带 args）不变。
 
+### 8.90 SGB 单列 typed 单趟分组聚合内核 + O(n²) 键物化修复 + NaN/None 键统一（重建轮）（2026-12-03）
+
+**背景**：8.89 后基线测量（1M×1000 组、by=Series）发现 SGB 单列聚合普遍病态：
+sum/mean/min/max/count/prod/first/median 全部 >25s（子进程超时被杀），仅
+std 72.5ms / size 0.1ms / value_counts 106ms 可用；对照 pandas sum 4.0ms /
+std 4.3ms / size 3.7ms / value_counts 20.9ms，差距 >2500x。根因 = `_by_key`
+by=Series 分支每行两次 `.values` 整列物化（O(n²)）；8.87 只修了
+`_compute_groups`，漏了 `_agg_single` 快路径。
+
+**实施**：
+1. **提取共享键趟**（`merge.rs groupby_key_gids` + `GroupbyKeyPass` 别名）：
+   8.88 DGB typed 内核与新增 SGB 内核共享单趟键→gid（含 dropna/Null 组/
+   排序）；`groupby_agg_typed` 重构复用；辅助函数 pub(crate)。
+2. **SGB 单列 typed 内核**（`merge.rs groupby_agg_series_typed` 自由函数 +
+   `PySeries::groupby_agg_series_typed` 绑定 + `_agg_single` 快路径）：
+   by=Series + sum/mean/count/min/max → Rust 单趟，免键/值字符串化，保 int
+   dtype；值列非 int64/float64 → Err → Python 回退。
+3. **O(n) 键物化**（`_all_keys`）：每个 by Series 只物化一次 `.values`，
+   替代逐行 `_by_key`（O(n²) 根源）——回退路径（旧字符串内核、`_groups`
+   循环）同步受益。
+4. **NaN/None 键统一为缺失值**（共享内核 + Python 回退）：float NaN 键 =
+   缺失（dropna → 不入任何组 / 否则合成一个 Null 组）；`less_than` 使 Null
+   组排序置末（对齐 pandas na_position='last'），移除旧"sort + NaN/None 键
+   → Err"门控（内核原生处理，免回退）；`_compute_groups` 同步归一
+   NaN→None（覆盖 callable/level by 回退路径）。transform 不受影响
+   （独立 8.86/8.87 内核，verify_886"float 键 NaN 独立组"仍有效）。
+
+**性能**（同机同刻）：
+- SGB 1M×1000 组 sum/mean/min/max/count：>25s（O(n²) 病态）→ **11-13ms**
+  （pandas 3-4.4ms；差距从 >2500x 收敛到 ~3x，余量 = Python 对象边界）
+- size：**0.1ms**（pandas 3.6ms，vf 反超）
+- baseline workload：vf **0.301s** vs pandas 0.705s = **2.34x**（回归线
+  vf < 0.6s ✓）
+
+**A/B 等价性电池（9 类全过）**：① 6 键/值 dtype 组合×5 聚合 ② None 键
+dropna T/F ③ sort=False 首现序 ④ callable 11 op ④b str 键（旧字符串内核
+路径）⑤ NaN 键 dropna T/F ⑥ 1M×1000 组 ⑦ 类型保持（int sum 保 int）
+⑧ DGB 回归 ⑨ DGB NaN 键。
+
+**回归（全绿）**：build 内置（smoke + verify×6 + 按文件 pytest×6 **993
+passed + 10 skipped**，"all post-build tests passed."）；round153 0 FAIL /
+161 4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5；smoke_round21 0 FAILS；
+perf_verify_write True；run_all_probes 13 已知 / **0 NEW**（exit 0）。
+
+**坑**（2 个正确性 bug，均由 A/B 电池捕获、本轮内修复）：
+- PyO3 绑定位置参数把 keys/values 传反（自由函数签名 (keys, values)，绑定
+  却传 (&self.inner, &keys.inner)）→ 内核按值列分组聚合键列（结果行数 =
+  n、索引 = 值列）。A/B 电池以"分组数 = 行数 + 索引 = 值列"立即定位；无
+  电池则回归测试不可见此类 bug。
+- 旧内核对"sort + NaN/None 键"一律 Err 回退，而回退路径 NaN 键逐行独立
+  成组（Rust 读回 NaN 与 dict 键合并语义不一致）——与 pandas（dropna 丢
+  NaN 行 / dropna=False 合并一组）分歧。改内核原生处理 + 回退归一
+  NaN→None，两侧对齐 pandas。
+
+**未改 / 后续项**：
+- std 68.7ms（pandas 4.3ms）= Python 逐组回退（std/var/prod/first/median
+  无 typed 内核）——SGB 剩余项；
+- value_counts 101ms（pandas 19.5ms）= S.value_counts 未接 Rust 内核；
+- SGB prod 大整数溢出（回退路径精确 Python int → Series 构造
+  OverflowError；pandas 为 i64 环绕）为预存差距，不在本轮；
+- callable by 语义差（vf 作用于 value vs pandas 作用于 index）为预存
+  差距，电池 ④ 用显式值基键做控制对比；
+- 8.89 记录的其余后续项（to_numpy str fallback、D.insert 按位插列、
+  transform 带 args）不变。
+
 ## 优先级排序
 
 ### P0 — 立即执行

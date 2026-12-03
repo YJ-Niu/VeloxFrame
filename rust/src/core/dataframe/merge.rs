@@ -14,7 +14,7 @@ use crate::core::series::Series;
 
 /// typed 分组键（免键字符串化；dropna=False 时 None 键合成一组 = Null）。
 #[derive(Clone)]
-enum GroupKeyValue {
+pub(crate) enum GroupKeyValue {
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -62,19 +62,23 @@ impl std::hash::Hash for GroupKeyValue {
 
 impl GroupKeyValue {
     /// 同 dtype 键比较（镜像 Python sorted；单键列恒同 dtype，跨变体不可达）。
+    /// 8.90: Null/NaN 组排序置末（对齐 pandas na_position='last'）。
     fn less_than(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => a < b,
             (Self::Float(a), Self::Float(b)) => a < b,
             (Self::Bool(a), Self::Bool(b)) => a < b,
             (Self::Str(a), Self::Str(b)) => a < b,
+            (Self::Null, Self::Null) => false,
+            (_, Self::Null) => true,
+            (Self::Null, _) => false,
             _ => false,
         }
     }
 }
 
 /// 键 → gid（保留首次出现顺序）。
-fn group_gid(
+pub(crate) fn group_gid(
     map: &mut HashMap<GroupKeyValue, i64>,
     order: &mut Vec<GroupKeyValue>,
     k: GroupKeyValue,
@@ -90,7 +94,7 @@ fn group_gid(
 }
 
 /// None 键合成组的 gid（dropna=False；首次出现时创建）。
-fn null_group_gid(
+pub(crate) fn null_group_gid(
     null_gid: &mut i64,
     map: &mut HashMap<GroupKeyValue, i64>,
     order: &mut Vec<GroupKeyValue>,
@@ -103,8 +107,186 @@ fn null_group_gid(
     *null_gid
 }
 
+/// 8.90: groupby_key_gids 返回值（gids, 最终键序, 输出位置 → 原 gid）。
+pub(crate) type GroupbyKeyPass = (Vec<i64>, Vec<GroupKeyValue>, Vec<usize>);
+
+/// 8.88/8.90: typed 键 → gid 单趟（DGB groupby_agg_typed 与 SGB
+/// groupby_agg_series_typed 共享）。
+/// 返回 (gids, order, perm)：gids[i] = -1 表示该行不属于任何组
+/// （dropna=True 的 None 键）；order 为最终输出序（sort=True 时按键排序）；
+/// perm[p] = 输出位置 p 对应的原 gid。
+/// 8.90: float NaN 键 = 缺失值（dropna → 不属于任何组；否则合成一个
+/// Null 组）；sort=True 时 Null/NaN 组排序置末（对齐 pandas
+/// na_position='last'）。
+pub(crate) fn groupby_key_gids(
+    key_col: &Series,
+    dropna: bool,
+    sort: bool,
+) -> Result<GroupbyKeyPass, String> {
+    let mut map: HashMap<GroupKeyValue, i64> = HashMap::new();
+    let mut order: Vec<GroupKeyValue> = Vec::new();
+    let mut gids: Vec<i64> = Vec::with_capacity(key_col.len());
+    let mut null_gid: i64 = -1;
+
+    match &key_col.data {
+        ColumnData::Int(v) => {
+            for x in v.iter() {
+                match x {
+                    Some(val) => {
+                        gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Int(*val)));
+                    }
+                    None => {
+                        if dropna {
+                            gids.push(-1);
+                        } else {
+                            gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                        }
+                    }
+                }
+            }
+        }
+        ColumnData::Float(v) => {
+            for x in v.iter() {
+                match x {
+                    // 8.90: NaN 键 = 缺失值（与 None 统一语义）
+                    Some(val) if val.is_nan() => {
+                        if dropna {
+                            gids.push(-1);
+                        } else {
+                            gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                        }
+                    }
+                    Some(val) => {
+                        gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Float(*val)));
+                    }
+                    None => {
+                        if dropna {
+                            gids.push(-1);
+                        } else {
+                            gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                        }
+                    }
+                }
+            }
+        }
+        ColumnData::Bool(v) => {
+            for x in v.iter() {
+                match x {
+                    Some(val) => {
+                        gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Bool(*val)));
+                    }
+                    None => {
+                        if dropna {
+                            gids.push(-1);
+                        } else {
+                            gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                        }
+                    }
+                }
+            }
+        }
+        ColumnData::String(v) => {
+            for x in v.iter() {
+                match x {
+                    Some(val) => {
+                        gids.push(group_gid(
+                            &mut map,
+                            &mut order,
+                            GroupKeyValue::Str(val.clone()),
+                        ));
+                    }
+                    None => {
+                        if dropna {
+                            gids.push(-1);
+                        } else {
+                            gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err("unsupported key dtype for groupby_agg_typed".to_string());
+        }
+    }
+
+    if sort {
+        order.sort_by(|a, b| {
+            let lt = a.less_than(b);
+            let gt = b.less_than(a);
+            if lt && !gt {
+                std::cmp::Ordering::Less
+            } else if gt && !lt {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    }
+
+    let ngroups = order.len();
+    // perm: 输出位置 → 原 gid（sort=True 时聚合状态按排序键序重排对齐；
+    // sort=False 时恒等）
+    let perm: Vec<usize> = if sort {
+        order
+            .iter()
+            .map(|k| map.get(k).copied().unwrap() as usize)
+            .collect()
+    } else {
+        (0..ngroups).collect()
+    };
+    Ok((gids, order, perm))
+}
+
+/// 8.88/8.90: 按最终键序构造 typed 键 Series（Null 组 → None）。
+pub(crate) fn groupby_key_series(key_col: &Series, order: &[GroupKeyValue]) -> Series {
+    let key_name: Option<String> = key_col.name().map(|s| s.to_string());
+    match &key_col.data {
+        ColumnData::Int(_) => Series::new_int(
+            key_name,
+            order
+                .iter()
+                .map(|k| match k {
+                    GroupKeyValue::Int(v) => Some(*v),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        ColumnData::Float(_) => Series::new_float(
+            key_name,
+            order
+                .iter()
+                .map(|k| match k {
+                    GroupKeyValue::Float(v) => Some(*v),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        ColumnData::Bool(_) => Series::new_bool(
+            key_name,
+            order
+                .iter()
+                .map(|k| match k {
+                    GroupKeyValue::Bool(v) => Some(*v),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => Series::new_string(
+            key_name,
+            order
+                .iter()
+                .map(|k| match k {
+                    GroupKeyValue::Str(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+    }
+}
+
 /// 8.88: int 列单趟聚合（sum 用 i128 累积；i64 溢出时整列退化为 Float）。
-fn agg_int_column(
+pub(crate) fn agg_int_column(
     name: &str,
     vals: &[Option<i64>],
     gids: &[i64],
@@ -231,7 +413,7 @@ fn agg_int_column(
 
 /// 8.88: float 列单趟聚合（语义镜像旧字符串内核：count 排除 NaN；sum/mean 含
 /// NaN（NaN 传播）；min/max NaN-safe（跳过 NaN，全 NaN 组 → None））。
-fn agg_float_column(
+pub(crate) fn agg_float_column(
     name: &str,
     vals: &[Option<f64>],
     gids: &[i64],
@@ -655,9 +837,9 @@ impl DataFrame {
     /// 8.88: typed 单趟分组聚合（免键/值字符串化；旧 groupby_agg 保留兼容）。
     /// by: 分组键列索引（Int/Float/Bool/String；其他 dtype → Err）；
     /// agg: "sum"/"mean"/"count"/"min"/"max"；
-    /// dropna: None 键 → 不属于任何组 (True) / 合成一组 (False)；
-    /// sort: 是否按键排序（镜像 Python sorted；sort + float NaN 键或
-    /// sort + None 键 → Err，Python 回退）。
+    /// dropna: None/NaN 键 → 不属于任何组 (True) / 合成一组 (False)；
+    /// sort: 是否按键排序（镜像 Python sorted；Null/NaN 组置末，
+    /// 对齐 pandas na_position='last'）。
     /// 返回 (typed 键 Series, 聚合结果帧)——键序即最终输出序，Python 端免
     /// _groups 构建与重排。
     pub fn groupby_agg_typed(
@@ -670,125 +852,12 @@ impl DataFrame {
         if !matches!(agg, "sum" | "mean" | "count" | "min" | "max") {
             return Err(format!("unsupported agg: {agg}"));
         }
-        let n = self.data.first().map(|s| s.len()).unwrap_or(0);
         if by >= self.data.len() {
             return Err(format!("column index {by} out of range"));
         }
 
-        let mut map: HashMap<GroupKeyValue, i64> = HashMap::new();
-        let mut order: Vec<GroupKeyValue> = Vec::new();
-        let mut gids: Vec<i64> = Vec::with_capacity(n);
-        let mut null_gid: i64 = -1;
-        let mut has_none = false;
-        let mut has_nan = false;
-
-        match &self.data[by].data {
-            ColumnData::Int(v) => {
-                for x in v.iter() {
-                    match x {
-                        Some(val) => {
-                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Int(*val)));
-                        }
-                        None => {
-                            has_none = true;
-                            if dropna {
-                                gids.push(-1);
-                            } else {
-                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
-                            }
-                        }
-                    }
-                }
-            }
-            ColumnData::Float(v) => {
-                for x in v.iter() {
-                    match x {
-                        Some(val) => {
-                            if val.is_nan() {
-                                has_nan = true;
-                            }
-                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Float(*val)));
-                        }
-                        None => {
-                            has_none = true;
-                            if dropna {
-                                gids.push(-1);
-                            } else {
-                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
-                            }
-                        }
-                    }
-                }
-            }
-            ColumnData::Bool(v) => {
-                for x in v.iter() {
-                    match x {
-                        Some(val) => {
-                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Bool(*val)));
-                        }
-                        None => {
-                            has_none = true;
-                            if dropna {
-                                gids.push(-1);
-                            } else {
-                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
-                            }
-                        }
-                    }
-                }
-            }
-            ColumnData::String(v) => {
-                for x in v.iter() {
-                    match x {
-                        Some(val) => {
-                            gids.push(group_gid(
-                                &mut map,
-                                &mut order,
-                                GroupKeyValue::Str(val.clone()),
-                            ));
-                        }
-                        None => {
-                            has_none = true;
-                            if dropna {
-                                gids.push(-1);
-                            } else {
-                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => return Err("unsupported key dtype for groupby_agg_typed".to_string()),
-        }
-
-        if sort && (has_nan || has_none) {
-            return Err("sort=True with NaN/None keys: typed kernel unsupported".to_string());
-        }
-        if sort {
-            order.sort_by(|a, b| {
-                let lt = a.less_than(b);
-                let gt = b.less_than(a);
-                if lt && !gt {
-                    std::cmp::Ordering::Less
-                } else if gt && !lt {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            });
-        }
-
+        let (gids, order, perm) = groupby_key_gids(&self.data[by], dropna, sort)?;
         let ngroups = order.len();
-        // perm: 输出位置 → 原 gid（sort=True 时聚合状态按排序键序重排对齐；
-        // sort=False 时恒等）
-        let perm: Vec<usize> = if sort {
-            order
-                .iter()
-                .map(|k| map.get(k).copied().unwrap() as usize)
-                .collect()
-        } else {
-            (0..ngroups).collect()
-        };
         let mut result_columns: Vec<String> = Vec::new();
         let mut result_data: Vec<Series> = Vec::new();
 
@@ -813,49 +882,7 @@ impl DataFrame {
         }
 
         // 键 Series（typed；Null 组 → None）
-        let key_name = self.columns[by].clone();
-        let key_series: Series = match &self.data[by].data {
-            ColumnData::Int(_) => Series::new_int(
-                Some(key_name),
-                order
-                    .iter()
-                    .map(|k| match k {
-                        GroupKeyValue::Int(v) => Some(*v),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            ColumnData::Float(_) => Series::new_float(
-                Some(key_name),
-                order
-                    .iter()
-                    .map(|k| match k {
-                        GroupKeyValue::Float(v) => Some(*v),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            ColumnData::Bool(_) => Series::new_bool(
-                Some(key_name),
-                order
-                    .iter()
-                    .map(|k| match k {
-                        GroupKeyValue::Bool(v) => Some(*v),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-            _ => Series::new_string(
-                Some(key_name),
-                order
-                    .iter()
-                    .map(|k| match k {
-                        GroupKeyValue::Str(v) => Some(v.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-        };
+        let key_series = groupby_key_series(&self.data[by], &order);
 
         Ok((
             key_series,
@@ -880,4 +907,38 @@ impl DataFrame {
         self.filter_rows(&mask)
             .unwrap_or_else(|_| DataFrame::new_empty())
     }
+}
+
+// ---------- 8.90: SGB 单列 typed 分组聚合 ----------
+
+/// 8.90: SGB 单列 typed 分组聚合（共享 8.88 键趟与单趟聚合函数，
+/// 免键/值字符串化）。
+/// keys/values: 分组键 Series 与值 Series（等长）；
+/// agg: "sum"/"mean"/"count"/"min"/"max"；
+/// dropna: None/NaN 键 → 不属于任何组 (True) / 合成一组 (False)；
+/// sort: 按键排序（Null/NaN 组置末，对齐 pandas）。
+/// 值列仅 int64/float64（其他 dtype → Err，Python 回退）。
+/// 返回 (typed 键 Series, typed 值 Series)——键序即最终输出序。
+pub fn groupby_agg_series_typed(
+    keys: &Series,
+    values: &Series,
+    agg: &str,
+    dropna: bool,
+    sort: bool,
+) -> Result<(Series, Series), String> {
+    if !matches!(agg, "sum" | "mean" | "count" | "min" | "max") {
+        return Err(format!("unsupported agg: {agg}"));
+    }
+    if keys.len() != values.len() {
+        return Err("key/value length mismatch".to_string());
+    }
+    let (gids, order, perm) = groupby_key_gids(keys, dropna, sort)?;
+    let ngroups = order.len();
+    let name: &str = values.name().unwrap_or_default();
+    let out: Series = match &values.data {
+        ColumnData::Int(vals) => agg_int_column(name, vals, &gids, agg, ngroups, &perm),
+        ColumnData::Float(vals) => agg_float_column(name, vals, &gids, agg, ngroups, &perm),
+        _ => return Err("value dtype unsupported by groupby_agg_series_typed".to_string()),
+    };
+    Ok((groupby_key_series(keys, &order), out))
 }

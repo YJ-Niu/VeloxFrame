@@ -84,6 +84,12 @@ class SeriesGroupBy:
                 ]
         else:
             keys = [self._by_key(i, v) for i, v in enumerate(values)]
+        # 8.90: NaN 键 → 统一为 None（对齐 pandas 缺失值/dropna 语义；
+        # 内核路径已原生处理，此归一覆盖回退路径）
+        keys = [
+            None if k is not None and isinstance(k, float) and k != k else k
+            for k in keys
+        ]
         # 使用 dict.setdefault + enumerate 一步构建分组，避免 if/else 嵌套
         groups: dict = {}
         for i, (v, key) in enumerate(zip(values, keys)):
@@ -123,6 +129,33 @@ class SeriesGroupBy:
             return self._by[i] if i < len(self._by) else None
         else:
             return self._by
+
+    def _all_keys(self) -> list:
+        """8.90: 一次生成全部键列表（O(n)；每个 by Series 只物化一次）。
+
+        与 ``_compute_groups`` 的键构造逐分支等价；替代"逐行调 _by_key"
+        （by=Series 模式下 _by_key 每行取 .values → O(n²) 物化）。
+        """
+        by = self._by
+        n = len(self._s)
+        if isinstance(by, Series):
+            bv = by.values
+            return [bv[i] if i < len(bv) else None for i in range(n)]
+        if isinstance(by, list) and all(isinstance(x, Series) for x in by):
+            bys_values = [x.values for x in by]
+            if len(bys_values) == 1:
+                bv = bys_values[0]
+                return [bv[i] if i < len(bv) else None for i in range(n)]
+            return [
+                tuple(bv[i] if i < len(bv) else None for bv in bys_values)
+                for i in range(n)
+            ]
+        if isinstance(by, list):
+            return [by[i] if i < len(by) else None for i in range(n)]
+        if self._level is not None or callable(by):
+            values = self._s.values
+            return [self._by_key(i, v) for i, v in enumerate(values)]
+        return [by] * n
 
     def std(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组标准差。
@@ -934,17 +967,39 @@ class SeriesGroupBy:
         """单函数聚合（原始 agg 逻辑）。"""
         import math
 
-        # 优先调用 Rust 层 groupby_agg_series（仅支持内置聚合名，不支持 callable）
-        # 限制：Rust 路径按排序键返回且不过滤 None 键，仅在 sort=True 且键全非 None 时使用
+        # 8.90 快路径①：by=Series + 五类聚合 → Rust typed 单列内核
+        # （免键/值字符串化；None/NaN 键内核原生处理：dropna → 不入组 /
+        # 否则合成一组且排序置末；值列仅 int64/float64，其他 dtype → Err 回退）
+        if (
+            isinstance(func, str)
+            and func in ("sum", "mean", "count", "min", "max")
+            and not args
+            and not kwargs
+            and self._sort
+            and isinstance(self._by, Series)
+        ):
+            try:
+                rust_keys, rust_vals = self._s._inner.groupby_agg_series_typed(
+                    self._by._inner, func, self._dropna, True
+                )
+                # typed 内核输出已是正确类型（int 列 sum/min/max/count → int，
+                # mean → float），免旧字符串内核的 f64→int 还原扫描
+                return Series(
+                    list(rust_vals), index=list(rust_keys), name=self._s.name
+                )
+            except Exception:
+                pass
+
+        # 快路径②：其他 by 模式（callable/level/list/标量）→ 旧字符串内核
+        # （仅支持内置聚合名，不支持 callable）。键构造走 _all_keys O(n)
+        # （原逐行 _by_key 在 by=Series 模式下每行物化整列 = O(n²)）
         if isinstance(func, str) and func not in ("quantile", "all", "any") and not args and not kwargs and self._sort:
             try:
-                # 构造分组键字符串列表（按原 Series 顺序）
                 values = self._s.values
-                keys_list = [self._by_key(i, v) for i, v in enumerate(values)]
+                keys_list = self._all_keys()
                 if all(k is not None for k in keys_list):
-                    by_str = list(keys_list)
                     rust_keys, rust_vals = self._s._inner.groupby_agg_series(
-                        by_str, func
+                        list(keys_list), func
                     )
                     # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 主流库 dtype）
                     all_int = all(
