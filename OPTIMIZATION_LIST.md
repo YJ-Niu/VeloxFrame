@@ -4541,6 +4541,147 @@ smoke_round21 0 FAILS；perf_verify_write 一致 True；where/mask 语义电池 
 （12 直接匹配 + 3 to_dict 显示面预存差异，`.values` 权威比对——object 原始值 /
 str 混合列——全匹配）
 
+### 8.80 top 差距专项：循环内整列物化 O(n²) 修复 + 既有内核接线（2026-12-02）
+
+**背景**：8.78/8.79 把 where/mask 压到 1.8x/1.1x 后，基线 workload 头部项已近
+下界。改用系统化**速度比扫描**（50 常用操作 vf vs pandas 同机同刻，新脚本
+`testing/perf/perf_ratios_scan.py`）找出病态差距：
+
+- `df.duplicated()` / `df.drop_duplicates()`：**>15s**（命中超时上限）vs pandas 66ms
+- `df.dropna()` 639ms vs 1.9ms（300x）
+- `s.round(2)`（int 列）217ms vs 0.3ms（700x）
+- `s.std()`（int 列）80ms vs 2.2ms（36x）
+- `s.sort_values()` 93ms vs 11ms
+- （扫描同时确认 vf 更快面：to_dict 1.9x、dot 1.77x、isin 1.69x、quantile 1.29x）
+
+**根因（两类）**：
+1. **循环内整列物化 O(n²k)**：`tuple(get_column(c).values[i] for c in subset) for i in
+   range(n)` 对每一行物化整个 1M 列只为取一个元素（duplicated/drop_duplicates）；
+   另 10 处重建同样模式 `[get_column(c).values[i] for i in order]`
+   （sort_index×2/drop/步长切片/_select_indices/truncate/between_time/at_time/
+   sample/loc 切片）——`Series` 无 Arc，每次 `.values` 都是整列深拷贝。
+2. **既有 Rust 内核未接线**：Series std/var/sem 纯 Python 双趟（Rust 并行 var 内核
+   早已存在，但为总体方差 ddof=0）；round 的 int 列走 Python 循环（astype 内核可
+   替代）；Series.sort_values int64/bool 升序走 Python 排序（sort_values+argsort
+   双内核已有）。
+
+**实施（全部纯 Python 层，免重建）**：
+1. **12 处物化提升**（每列只物化一次）：duplicated/drop_duplicates（row_keys +
+   重建，row_keys 用 C 速 `zip(*列)`）、sort_index（普通+MultiIndex）、drop、
+   步长切片、_select_indices、truncate、between_time、at_time、sample、
+   _LocIndexer 切片。
+2. **dropna axis=0 接线**：无 subset/thresh 的 how="any" → `notnull_rows()`
+   （rayon 行并行；与 Python 侧 `all(v is not None)` 语义一致——NaN 两侧均视为
+   非缺失）+ `filter_rows()`；通用路径（subset/thresh/how="all"）Python mask +
+   `filter_rows()`（免 Python 逐列过滤 + DataFrame 重解析）；索引重建走
+   `itertools.compress`（C 速）；inplace 补清 `_cached_index_ref` /
+   `_col_object_values`（修复该路径索引缓存遮蔽潜在风险，8.73 类）。
+3. **std/var/sem int64 快路径**：Rust 内核（总体方差）×n/(n-ddof) 换算目标 ddof；
+   int 列 `count()` 即精确非缺失数（int 无 NaN）。float64 不接（count 不过滤
+   NaN，n 不准）、skipna=False 走原 Python 路径。
+4. **round int64 + decimals≥0**：int 舍入为恒等变换 → `astype("float64")` 内核
+   （None 位保留；decimals<0 仍走 Python 回退）。
+5. **sort_values 快路径**：int64/bool + 升序 + na_position="last" + 无 key →
+   `sort_values`（值）+ `argsort`（索引）双内核；默认 RangeIndex 直接复用 order
+   列表（`_check_range_index` 指纹缓存）。降序不适用（Rust 降序 None 置首，与
+   na_position="last" 冲突）、float64 不适用（两内核 NaN 位置语义不一致）、
+   自定义索引 gather 1M（~40ms，收益有限仍保留）。
+
+**性能**（同机同刻，1M×4 / 1M）：
+- df.duplicated：>15s → **248ms**；df.drop_duplicates：>15s → **393ms**
+  （vs pandas 66/67ms：220x+ → 4~6x）
+- df.dropna：639ms → **18ms**（35x）
+- s.round(2) int：217ms → **3.1ms**（70x）
+- s.std/var/sem int：80/68/70ms → **3.8/2.9/2.7ms**（sem 已反超 pandas 2.9ms）
+- s.sort_values int：93ms → **46ms**
+- 其余 hoist 项：sort_index O(n²)→31ms、步长切片 114ms、loc 切片 70ms、
+  drop 186ms、sample 67ms
+- baseline workload：vf **0.349s** vs pandas 0.792s = **2.27x**（无回归，机器
+  热状态波动带内）
+
+**回归（全绿）**：快速套件（round153 0 FAIL；round161 4DIFF+1KNOWN /
+round162 41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write
+True）；run_all_probes 13 已知 / **0 NEW**（exit 0）；pytest×6 **993 passed +
+10 skipped**；verify×6 全 PASS；pandas 语义电池 40+ 边界情形（keep
+first/last/False、subset、thresh、how=all、inplace+缓存遮蔽、None、自定义索引、
+name 保留、desc/na-first 回退、负 decimals、bool 列、between_time/at_time 值序列、
+object 列抽查）**ALL PASS**。
+
+**未改（预存差异/后续项，在案）**：
+- between_time/at_time 返回默认 RangeIndex（pandas 保留 datetime 索引标签）——
+  语义电池按值序列比对；
+- groupby/resample 逐组收集同为“循环内整列物化”（O(n_groups×n) 物化，修复为同
+  一提升模式），待下轮专项；
+- D.sort_values 多键 cmp_to_key + Python gather（471ms，需 Rust 行重排内核再压，
+  需重建）；
+- 速度比扫描中 vf 仍慢但已 <50ms 的小项（duplicated 剩余 set 标记 ~200ms 为
+  Python 下界、dropna 剩余 mask 穿越 + compress ~15ms）。
+
+### 8.81 Series 填充/删除 + D.copy/clip 零穿越接线 + clip int 列 dtype 修复（2026-12-02）
+
+> 注：本轮起项目已从 rspandas 迁移至 `/Users/user/Desktop/rust_project/veloxframe`
+> （canonical 路径；旧目录仅剩 testing 残留）。
+
+**背景**：速度比扫描（perf_ratios_scan.py）暴露的下一批病态差距，全部属"内核已有
+但被物化旁路"——s.ffill 19.7ms / s.bfill 18.5ms / s.fillna 18.7ms /
+s.dropna 21.6ms（pandas ≈0.01ms，view/no-op 语义）、df.copy 90ms（pandas 0.93ms）、
+df.clip 243ms（pandas 4.1ms）。PySeries 已含 ffill/bfill/fillna/dropna/clip 全部
+内核；根因 = 内核结果走 `Series(new_inner, ...)` 构造器（物化整列 + 重解析），或
+D.copy/D.clip 逐列 `.values` 物化 + DataFrame 重构，把内核 ~1ms 埋在 ~20ms 物化下。
+
+**实施（全部纯 Python 层，免重建）**：
+1. **S.ffill/bfill/fillna 零穿越包装**：内核结果 → `Series._from_inner`（免构造器
+   物化 + 重解析）。fillna 的 dtype 取内核结果（`new_inner.dtype`，int→float64
+   提升自动正确）；ffill/bfill 保持输入 dtype。
+2. **S.dropna 无缺失快路径**：`count() == len(self)`（count 内核不过滤 NaN，与
+   "仅 None 为缺失"语义一致）→ `dropna()`（Rust 数据 clone）+ 索引不变，免
+   `dropna_with_index` 的 1M positions 穿越 + Python gather；有缺失走原
+   `dropna_with_index` + 索引回查路径。
+3. **D.copy(deep=True) 零穿越**：`get_column` 即 Rust 数据深拷贝（owned
+   ColumnData）→ 直接组装新 `_PyDataFrame` + `_from_inner(src=self)`（继承
+   dtype/记账/索引元数据，索引列表另行拷贝避免别名）；原为整列 `.values` 物化 +
+   `DataFrame(new_data)` 重解析。object 列行为不变（新旧路径均保留 str）。
+4. **D.clip 标量边界快路径**：逐列 `get_column` + `PySeries.clip` 内核（与
+   Series.clip 接线同款 flags 逻辑：float 边界 + int 字面量标志）+ `_PyDataFrame`
+   + `_from_inner(src=self)`；list 边界 / 非数值列（内核返回 None）/ 非数值边界 →
+   原 Python 路径回退。
+5. **clip int 列 + float 边界 dtype 修复（预存 bug，2 处）**：① Series.clip 8.74
+   内核快路径对 int 列用 float 边界裁剪时，内核截断保留 int（如
+   [1..5].clip(2.5,4.5)→[2,2,3,4,4] int64），主流库 3.x 提升 float64；而 8.74 前
+   该场景 Python 回退路径直接抛 `TypeError: type mismatch (int)`（float 列表强制
+   int dtype）。现：int 列 + float 边界 → Python 路径，且回退路径把结果提升
+   float64；② D.clip 快路径同款逐列守卫（用 PySeries `.dtype` 属性 O(1) 判断；
+   `_col_dtypes` 可能为空 dict，不可用）。
+
+**性能**（同机同刻，1M / 1M×4）：
+- s.ffill：19.7ms → **3.0ms**（6.6x）；s.bfill：18.5ms → **2.1ms**（8.7x）
+- s.fillna(0)：18.7ms → **2.1ms**（8.8x）
+- s.dropna（无缺失）：21.6ms → **5.4ms**（4x；有缺失 17.5ms = positions 穿越 +
+  gather，实际工作量）
+- df.copy：90ms → **4.7ms**（19x）
+- df.clip(0,N/2)：243ms → **6.4ms**（38x）；float 列 6.3ms
+- s.clip int 列 + int 界：2.1ms（内核）；int 列 + float 界回退 44/286ms（S/D）为
+  预存 Python 路径，现语义正确（float64 提升），正确性优先
+- df["c0"]+1 8.6ms vs pandas 0.2ms = 拷贝语义（内核 5ms + 2 次 `_from_inner`
+  索引列表拷贝 + get_column 深拷贝），与 pandas CoW view 的固有差距，不改
+- baseline workload：vf **0.350s** vs pandas 0.786s = **2.25x**（无回归，机器热
+  状态波动带内）
+
+**回归（全绿）**：快速套件（round153 0 FAIL；round161 4DIFF+1KNOWN /
+round162 41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write
+True）；run_all_probes 13 已知 / **0 NEW**（exit 0）；pytest×6 **993 passed +
+10 skipped**；verify×6 全 PASS；pandas 语义电池
+`testing/verify/verify_881_fill_copy_clip.py` 107 断言 **ALL PASS**（fillna/
+ffill/bfill/dropna 值+索引+inplace+全缺失+str 列+NaN 约定、clip int 界/float 界
+提升/单侧/无界/list 界/inplace/含 None、copy 深独立/索引名/自定义索引/浅拷贝）。
+
+**未改（预存差异/后续项，在案）**：
+- vf↔pandas 缺失值约定差异（int 列含 None 保持 int64；float 列内 NaN 是普通值，
+  ffill/bfill/dropna 不触碰）——电池单独断言 vf 侧行为；
+- 后续扫描项：groupby/resample 逐组物化、D.sort_values 多键（需重建）、
+  pd.concat 265ms、to_numpy 121ms、value_counts 109ms、memory_usage 102ms、
+  reset_index 103ms（多为物化下界 / 需内核重建）。
+
 ## 优先级排序
 
 ### P0 — 立即执行

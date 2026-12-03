@@ -492,7 +492,8 @@ def concat(
         return _Series([])
 
     if all(isinstance(o, _Series) for o in objs):
-        all_values = list(chain.from_iterable(list(s.values) for s in objs))
+        # 8.82: s.values 已是 list（原多一次 list() 拷贝）
+        all_values = list(chain.from_iterable(s.values for s in objs))
         if ignore_index:
             return _Series(all_values)
         all_index = list(
@@ -514,11 +515,12 @@ def concat(
                 all_columns = list(
                     dict.fromkeys(c for df in objs for c in df._columns)
                 )
+            # 8.82: 去掉冗余 list() 拷贝（values 本身是 list）
             all_data = {
                 col: list(
                     chain.from_iterable(
                         (
-                            list(df._inner.get_column(col).values)
+                            df._inner.get_column(col).values
                             if col in df._columns
                             else [None] * df._nrows
                         )
@@ -534,7 +536,7 @@ def concat(
             all_index = list(
                 chain.from_iterable(
                     (
-                        list(df._index)
+                        df._index
                         if df._index is not None
                         else list(range(df._nrows))
                         for df in objs

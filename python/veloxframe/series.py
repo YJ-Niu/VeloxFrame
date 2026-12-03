@@ -32,7 +32,7 @@ import rsarray as rnp
 from .veloxframe import _DataFrame as _PyDataFrame
 from .veloxframe import _Series as _PySeries  # type: ignore
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional, Tuple, Union
 
 if TYPE_CHECKING:
@@ -577,7 +577,7 @@ class Series:
             if missing:
                 from .indexes import Index as _Idx
 
-                raise KeyError(f"None of [{repr(_Idx(list(missing))) }] are in the [index]")
+                raise KeyError(f"None of [{repr(_Idx(list(missing)))}] are in the [index]")
             vals = [self.values[old_index_map[lbl]] for lbl in key]
             return Series(vals, name=self.name, index=list(key))
         if isinstance(key, Series):
@@ -1863,7 +1863,14 @@ class Series:
         # 普通路径
         # rsarray 不支持 None 与数值混合，将 None 转为 nan (float 数组)
         vals = self.values
-        if any(v is None for v in vals):
+        # 8.82: 类型化列用 count() 内核判有无 None（免 1M Python 全扫）
+        if self._dtype_str in ("int64", "float64", "bool", "str") and (
+            self._inner.count() < len(self)
+        ):
+            has_none = True
+        else:
+            has_none = any(v is None for v in vals)
+        if has_none:
             non_none = [v for v in vals if v is not None]
             # 仅当其余值为数值时，将 None 转为 nan
             if non_none and all(
@@ -2153,6 +2160,33 @@ class Series:
             raise ValueError(f"axis must be 0 for Series, got {axis}")
 
         n = len(self)
+
+        # 快路径：int64/bool 列（无 NaN）+ 升序 + na_position="last" + 无 key
+        # → Rust sort_values（值）+ argsort（索引）双内核，免 values 物化与 Python 排序。
+        # 降序不适用：Rust sort_values 降序时 None 置首，与 na_position="last" 冲突。
+        if (
+            key is None
+            and ascending
+            and na_position == "last"
+            and self._dtype_str in ("int64", "bool")
+        ):
+            order = self._inner.argsort(True)
+            if len(order) == n:
+                sorted_inner = self._inner.sort_values(True)
+                if ignore_index:
+                    new_index = list(range(n))
+                elif self._index is None:
+                    new_index = None
+                elif self._check_range_index():
+                    new_index = order
+                else:
+                    new_index = [self._index[i] for i in order]
+                if inplace:
+                    self._inner = sorted_inner
+                    self._index = new_index
+                    self._cached_index_ref = None
+                    return self
+                return Series._from_inner(sorted_inner, new_index, self._dtype_str)
 
         # 使用 Python 实现（保留原始索引标签，对齐 主流库 行为；
         # Rust 层 sort_values 会重排索引，无法保留原始索引标签，故不使用）
@@ -2844,6 +2878,20 @@ class Series:
             return self if inplace else self.copy()
 
         if how == "any":
+            # 快路径: 无缺失 → 内核原样返回数据、索引不变（免 1M positions 穿越 + gather）。
+            # count 不过滤 NaN，与 dropna "仅 None 为缺失" 语义一致
+            if self._inner.count() == len(self):
+                inner_r = self._inner.dropna()
+                if ignore_index:
+                    new_index = list(range(len(self)))
+                else:
+                    new_index = list(index) if index is not None else list(range(len(self)))
+                if inplace:
+                    self._inner = inner_r
+                    self._index = new_index
+                    self._cached_index_ref = None
+                    return None
+                return Series._from_inner(inner_r, new_index, dtype_str=self._dtype_str)
             # 快路径: Rust 内核（零穿越 + 保留位置回查 index）
             inner_r, positions = self._inner.dropna_with_index()
             idx_src = index if index is not None else list(range(len(self)))
@@ -3364,8 +3412,12 @@ class Series:
         :param axis: 轴 (占位, Series 仅 0)
         :param inplace: 是否原地修改
         """
-        # 快路径: 数值列 → Rust 内核（零穿越）
-        if self._dtype_str in ("int64", "float64"):
+        # 快路径: 数值列 → Rust 内核（零穿越）。
+        # int 列 + float 边界必须走 Python 路径：内核截断保留 int，主流库 3.x 提升 float64
+        if self._dtype_str in ("int64", "float64") and not (
+            self._dtype_str == "int64"
+            and any(isinstance(b, float) for b in (lower, upper))
+        ):
             r = self._inner.clip(
                 None if lower is None else float(lower),
                 None if upper is None else float(upper),
@@ -3395,7 +3447,14 @@ class Series:
             )
             for v in self.values
         ]
-        result = Series(out, name=self.name, dtype=self._dtype_str, index=self._index)
+        # int 列 + float 边界: 值已是 float，按主流库 3.x 提升 float64
+        # （强制原 int dtype 会抛 TypeError: type mismatch）
+        new_dtype = self._dtype_str
+        if new_dtype in ("int8", "int16", "int32", "int64", "int") and any(
+            isinstance(b, float) for b in (lower, upper)
+        ):
+            new_dtype = "float64"
+        result = Series(out, name=self.name, dtype=new_dtype, index=self._index)
         if inplace:
             self._inner = result._inner
             self._dtype_str = result._dtype_str
@@ -4086,6 +4145,15 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 快路径：int64 列（无 NaN，count() 即非缺失数）→ Rust 并行内核。
+        # Rust var 为总体方差（ddof=0），按 ×n/(n-ddof) 换算为目标 ddof。
+        if skipna and self._dtype_str == "int64":
+            r = self._inner.std()
+            if r is not None:
+                n = self._inner.count()
+                if n - ddof > 0:
+                    return r * (n / (n - ddof)) ** 0.5
+                return None
         values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -4112,6 +4180,14 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 快路径：int64 列 → Rust 并行内核（总体方差 ×n/(n-ddof) 换算为目标 ddof）
+        if skipna and self._dtype_str == "int64":
+            r = self._inner.var()
+            if r is not None:
+                n = self._inner.count()
+                if n - ddof > 0:
+                    return r * n / (n - ddof)
+                return None
         values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -4138,6 +4214,14 @@ class Series:
         :param ddof: 自由度调整 (默认 1)
         :param numeric_only: 是否仅计算数值 (占位)
         """
+        # 快路径：int64 列 → Rust 并行内核（pop_std/√(n-ddof) = sem）
+        if skipna and self._dtype_str == "int64":
+            r = self._inner.std()
+            if r is not None:
+                n = self._inner.count()
+                if n - ddof > 0:
+                    return r / (n - ddof) ** 0.5
+                return None
         values = self.values
         non_null = [v for v in values if not _is_missing(v)]
         if not skipna and len(non_null) < len(values):
@@ -4350,8 +4434,14 @@ class Series:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
         # 主流库 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
-        if skipna and self.values and all(_is_missing(v) for v in self.values):
-            raise ValueError("Encountered all NA values")
+        # 8.82: int64/bool 无 NaN，count() 内核可精确判全缺失（免整列物化）；
+        # float/str 仍走原检查（NaN 视为缺失，count 不过滤它）
+        if skipna and len(self) > 0:
+            if self._dtype_str in ("int64", "bool"):
+                if self._inner.count() == 0:
+                    raise ValueError("Encountered all NA values")
+            elif all(_is_missing(v) for v in self.values):
+                raise ValueError("Encountered all NA values")
         idx = self.argmax()
         if idx is None:
             return None
@@ -4365,8 +4455,14 @@ class Series:
                 if _is_missing(v):
                     raise ValueError("Encountered an NA value with skipna=False")
         # 主流库 3.1.1: skipna=True + 全缺失 → 抛精确 ValueError
-        if skipna and self.values and all(_is_missing(v) for v in self.values):
-            raise ValueError("Encountered all NA values")
+        # 8.82: int64/bool 无 NaN，count() 内核可精确判全缺失（免整列物化）；
+        # float/str 仍走原检查（NaN 视为缺失，count 不过滤它）
+        if skipna and len(self) > 0:
+            if self._dtype_str in ("int64", "bool"):
+                if self._inner.count() == 0:
+                    raise ValueError("Encountered all NA values")
+            elif all(_is_missing(v) for v in self.values):
+                raise ValueError("Encountered all NA values")
         idx = self.argmin()
         if idx is None:
             return None
@@ -4423,10 +4519,12 @@ class Series:
         if limit is None:
             try:
                 new_inner = self._inner.fillna(value)
-                new_series = Series(new_inner, name=self.name, index=self._index)
+                # 零穿越包装；dtype 取内核结果（fillna 可能 int→float 提升）
+                new_dtype = getattr(new_inner, "dtype", None) or self._dtype_str
+                new_series = Series._from_inner(new_inner, self._index, dtype_str=new_dtype)
                 if inplace:
                     self._inner = new_series._inner
-                    self._dtype_str = new_series._dtype_str
+                    self._dtype_str = new_dtype
                     return self
                 return new_series
             except Exception:
@@ -4471,6 +4569,10 @@ class Series:
 
         :param dropna: 是否排除 None/NaN (默认 True)
         """
+        # 8.82: 类型化列 + dropna → Rust unique 内核（无物化，内核排除 None）；
+        # float 不接（内核视 NaN 为值，与 _is_missing 排除 NaN 的语义不符）
+        if dropna and self._dtype_str in ("int64", "bool", "str"):
+            return self._inner.unique().size
         values = self.values
         if dropna:
             values = [v for v in values if not _is_missing(v)]
@@ -4871,7 +4973,7 @@ class Series:
 
         out = buf if buf is not None else sys.stdout
         # 主流库 3.1.1 格式（memory usage = 132 + n*itemsize, 实证公式）
-        idx = self._index if self._index is not None else list(range(len(self)))
+        # idx = self._index if self._index is not None else list(range(len(self)))
         lines = [
             "<class 'veloxframe.Series'>",
             f"RangeIndex: {len(self)} entries, 0 to {max(len(self) - 1, 0)}",
@@ -5670,13 +5772,14 @@ class Series:
         if limit is None and limit_area is None:
             try:
                 new_inner = self._inner.ffill()
-                result = Series(new_inner, name=self.name, index=self._index)
+                # 零穿越包装（构造器版会物化整列再重解析）
+                result = Series._from_inner(new_inner, self._index, dtype_str=self._dtype_str)
             except Exception:
                 pass
         if result is None:
             # Python 实现（支持 limit / limit_area）
             values = self.values
-            n = len(values)
+            # n = len(values)
             # 主流库 3.1.1 limit_area: inside=仅填充 [first_valid, last_valid] 区间内；
             # outside=仅填充区间外（ffill 只有尾部区可填，头部无前置有效值）
             first = last = None
@@ -5738,7 +5841,8 @@ class Series:
         if limit is None and limit_area is None:
             try:
                 new_inner = self._inner.bfill()
-                result = Series(new_inner, name=self.name, index=self._index)
+                # 零穿越包装（构造器版会物化整列再重解析）
+                result = Series._from_inner(new_inner, self._index, dtype_str=self._dtype_str)
             except Exception:
                 pass
         if result is None:
@@ -6077,10 +6181,17 @@ class Series:
         """
         # 快路径：Float64 列 → Rust half-even 内核（无 values 物化）；
         # int 列（结果 float 语义）/str 列/np 整数 decimals 走 Python 回退
-        if isinstance(decimals, int) and self._dtype_str == "float64":
-            r = self._inner.round(decimals)
-            if r is not None:
-                return Series._from_inner(r, self._index, "float64")
+        if isinstance(decimals, int):
+            if self._dtype_str == "float64":
+                r = self._inner.round(decimals)
+                if r is not None:
+                    return Series._from_inner(r, self._index, "float64")
+            elif self._dtype_str == "int64" and decimals >= 0:
+                # int 无小数部分：decimals>=0 的舍入是恒等变换，结果 = float(v)
+                # （astype 内核，None 位保留）
+                r = self._inner.astype("float64")
+                if r is not None:
+                    return Series._from_inner(r, self._index, "float64")
         # 主流库 3.1.1 == np.round：对 x*10^decimals 的浮点结果做 half-even
         # (14511 样本 × 7 decimals 验证 0 失配，含 inf/-inf/nan 与负 decimals)
         from decimal import Decimal, ROUND_HALF_EVEN
@@ -6458,6 +6569,7 @@ class Series:
             sep.join(["", col_name] if index else [col_name]) if header else None
         )
         # 主流库 3.1.1: float_format 仅作用于 float 单元格（% 格式化）
+
         def _fmt(v):
             if v is None:
                 return na_rep
@@ -7968,7 +8080,7 @@ class Series:
                 mask = [i[level] == key for i in idx]
             new_idx = (
                 [
-                    i[:level] + i[level + 1 :] if drop_level else i
+                    i[:level] + i[level + 1:] if drop_level else i
                     for i, m in zip(idx, mask)
                     if m
                 ]

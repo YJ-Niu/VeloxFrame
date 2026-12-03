@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from itertools import compress
 
 import rsarray as rnp
 
@@ -1390,10 +1391,12 @@ class DataFrame:
             or all(x in self._columns or str(x) in self._columns for x in key)
         ):
             col_key = {c: c if c in self._columns else str(c) for c in key}
-            new_data = {
-                c: self._inner.get_column(col_key[c]).values for c in key
-            }
-            new_df = DataFrame(new_data, index=self._index)
+            # 8.82: get_column 深拷贝 + _from_inner 零穿越（原整列物化 + 构造器重解析）
+            names = [c if isinstance(c, str) else str(c) for c in key]
+            new_df = DataFrame._from_inner(
+                _PyDataFrame(names, [self._inner.get_column(col_key[c]) for c in key]),
+                index=list(self._index) if self._index is not None else None,
+            )
             stored = set(col_key.values())
             new_df._col_dtypes = {
                 k: v for k, v in self._col_dtypes.items() if k in stored
@@ -2636,28 +2639,33 @@ class DataFrame:
                     return any(v is not None for v in row_values)
                 raise ValueError(f"invalid how: {how}")
 
-            # 批量预取列值，消除 N×M 次 PyO3 跨边界
-            col_cache = self._cache_columns(cols_to_check)
-            keep_mask = [
-                _keep_row([col_cache[c][i] for c in cols_to_check]) for i in range(n)
-            ]
+            # 快路径：无 subset/thresh 的 how="any" → Rust 整帧内核（rayon 行并行，
+            # 与 Python 侧 "all(v is not None)" 语义一致：NaN 两侧均视为非缺失）
+            if subset is None and thresh is None and how == "any":
+                keep_mask = self._inner.notnull_rows()
+            else:
+                # 批量预取列值，消除 N×M 次 PyO3 跨边界
+                col_cache = self._cache_columns(cols_to_check)
+                keep_mask = [
+                    _keep_row([col_cache[c][i] for c in cols_to_check])
+                    for i in range(n)
+                ]
 
-            # 同样预取所有列用于重建
-            full_cache = self._cache_columns(self._columns)
-            new_data = {
-                c: [full_cache[c][i] for i in range(n) if keep_mask[i]]
-                for c in self._columns
-            }
-            new_index = [self._index[i] for i in range(n) if keep_mask[i]]
-            if ignore_index:
-                new_index = list(range(len(new_index)))
+            # 列重建走 Rust filter_rows（免 Python 逐列过滤 + DataFrame 重解析）
+            new_inner = self._inner.filter_rows(keep_mask)
+            if ignore_index or self._index is None:
+                new_index = list(range(new_inner.nrows))
+            else:
+                new_index = list(compress(self._index, keep_mask))
 
             if inplace:
-                self._reload(new_data)
+                self._inner = new_inner
                 self._index = new_index
-                self._nrows = len(new_index)
+                self._nrows = new_inner.nrows
+                self._cached_index_ref = None
+                self._col_object_values = {}
                 return None
-            return DataFrame(new_data, index=new_index)
+            return DataFrame._from_inner(new_inner, index=new_index, src=self)
 
         elif axis == 1:
             # 按列删除
@@ -3191,18 +3199,17 @@ class DataFrame:
         :param deep: True=深拷贝, False=浅拷贝
         """
         if deep:
-            new_data = {
-                c: self._inner.get_column(c).values for c in self._columns
-            }
-            new_index = list(self._index) if self._index is not None else None
-            new_df = DataFrame(new_data, index=new_index)
-            new_df._col_dtypes = dict(self._col_dtypes)
-            new_df._col_categories = dict(self._col_categories)
-            # 保留索引元数据
-            if self._index_names is not None:
-                new_df._index_names = list(self._index_names)
-            new_df._index_name_val = self._index_name_val
-            new_df._columns_name = self._columns_name
+            # 快路径: get_column 即 Rust 数据深拷贝 (owned ColumnData)，直接组装
+            # 新 _PyDataFrame 零穿越包装——免 Python 逐列物化 + 构造器重解析；
+            # 索引元数据经 src= 继承（索引列表另行拷贝避免别名）
+            new_df = DataFrame._from_inner(
+                _PyDataFrame(
+                    list(self._columns),
+                    [self._inner.get_column(c) for c in self._columns],
+                ),
+                index=list(self._index) if self._index is not None else None,
+                src=self,
+            )
             new_df._flags = dict(getattr(self, "_flags", {}))
             if hasattr(self, "_attrs"):
                 new_df._attrs = dict(self._attrs)
@@ -3807,10 +3814,8 @@ class DataFrame:
                 )
 
             order = [i for _, i in indexed]
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in order]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in order] for c in self._columns}
             new_index = [self._index[i] for i in order]
 
             if inplace:
@@ -3918,10 +3923,8 @@ class DataFrame:
             key=lambda i: _row_key(i, na_position == "first"),
             reverse=not ascending,
         )
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in order]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in order] for c in self._columns}
         new_index = [self._index[i] for i in order]
 
         if inplace:
@@ -4448,11 +4451,9 @@ class DataFrame:
             subset = self._columns
         elif isinstance(subset, str):
             subset = [subset]
-        # 取每行的 key tuple - 使用列表推导式替代显式 for 循环
+        # 每列只物化一次后用 C 速 zip 取行 key tuple（原实现逐行物化整列 → O(n²k)）
         n = self._nrows
-        row_keys = [
-            tuple(self._inner.get_column(c).values[i] for c in subset) for i in range(n)
-        ]
+        row_keys = list(zip(*(self._inner.get_column(c).values for c in subset)))
         seen: set = set()
         if keep == "first":
             # 使用 seen.add 副作用技巧替代显式 for 循环
@@ -4490,10 +4491,8 @@ class DataFrame:
             subset = self._columns
         elif isinstance(subset, str):
             subset = [subset]
-        n = self._nrows
-        row_keys = [
-            tuple(self._inner.get_column(c).values[i] for c in subset) for i in range(n)
-        ]
+        # n = self._nrows
+        row_keys = list(zip(*(self._inner.get_column(c).values for c in subset)))
         seen: set = set()
         if keep == "first":
             # 使用 seen.add 副作用技巧替代显式 for 循环
@@ -4514,10 +4513,10 @@ class DataFrame:
 
             counts = Counter(row_keys)
             keep_idx = [i for i, k in enumerate(row_keys) if counts[k] == 1]
-        # 使用字典推导式替代显式 for 循环
+        # 每列只物化一次后按位置收集（原实现 .values 在 comprehension 内 → O(n²k)）
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
         new_data: Dict[str, list] = {
-            c: [self._inner.get_column(c).values[i] for i in keep_idx]
-            for c in self._columns
+            c: [col_cache[c][i] for i in keep_idx] for c in self._columns
         }
         new_index = None
         if not ignore_index and self._index is not None:
@@ -4587,6 +4586,10 @@ class DataFrame:
         # 混合类型列: Rust 层存 str, 从缓存还原原始值 (主流库 object dtype 语义)
         obj_vals = getattr(self, "_col_object_values", {})
         has_object = any(c in obj_vals for c in cols)
+        # 8.82 注: 曾试逐列 rnp.array + column_stack 快路径，实测 932ms 慢于
+        # 嵌套路径 ~570ms（column_stack 自身多一次 412ms 整拷，rsarray 无更优
+        # 2D 构造 API）→ 回退嵌套路径；真正改善需 Rust to_numpy 内核（见
+        # OPTIMIZATION_LIST 8.82/8.83）
         if has_object:
             data = [
                 [
@@ -4922,10 +4925,8 @@ class DataFrame:
                 if missing:
                     raise KeyError(f"labels {missing} not found in axis")
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in keep_idx]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in keep_idx] for c in self._columns}
             new_index = [self._index[i] for i in keep_idx] if self._index else None
             result = DataFrame(new_data, index=new_index)
         else:
@@ -5115,9 +5116,9 @@ class DataFrame:
         :param allow_duplicates: 索引名已存在时是否静默跳过（False 时抛 ValueError）
         :param names: 索引级别重命名（占位）
         """
-        new_data = {c: self._inner.get_column(c).values for c in self._columns}
-        new_columns = list(self._columns)
-
+        # 8.82: 数据列走 get_column 深拷贝 + _from_inner 零穿越（原整列物化 +
+        # 构造器重解析）；索引列是 Python 对象列表，经 Series 构造器解析
+        extra_cols = []  # (列名, 值列表)，按插入顺序前置
         if not drop and self._index is not None:
             index_name = "index"
             if hasattr(self._index, "name") and self._index.name is not None:
@@ -5142,8 +5143,7 @@ class DataFrame:
                                 "use allow_duplicates=True to add it anyway"
                             )
                     else:
-                        new_data[lvl_name] = [idx[lvl] for idx in self._index]
-                        new_columns.insert(0, lvl_name)
+                        extra_cols.insert(0, (lvl_name, [idx[lvl] for idx in self._index]))
             else:
                 if index_name in self._columns:
                     if not allow_duplicates:
@@ -5152,18 +5152,17 @@ class DataFrame:
                             "use allow_duplicates=True to add it anyway"
                         )
                 else:
-                    new_data[index_name] = list(self._index)
-                    new_columns.insert(0, index_name)
+                    extra_cols.append((index_name, list(self._index)))
 
-        # 按最终列序重建（索引列在前，与 主流库 一致）
-        ordered_data = {c: new_data[c] for c in new_columns}
-        result = DataFrame(ordered_data)
-        result._index = list(range(self._nrows))
+        # 按最终列序组装（索引列在前，与 主流库 一致）
+        new_columns = [name for name, _ in extra_cols] + list(self._columns)
+        col_series = [
+            Series(vals, name=name)._inner for name, vals in extra_cols
+        ] + [self._inner.get_column(c) for c in self._columns]
+        result = DataFrame._from_inner(_PyDataFrame(new_columns, col_series), index=None)
 
         if inplace:
-            self._reload(ordered_data)
-            self._columns = new_columns
-            self._index = list(range(self._nrows))
+            self.__dict__.update(result.__dict__)
             return self
         return result
 
@@ -5924,9 +5923,8 @@ class DataFrame:
             return DataFrame({})
         stop = min(stop, self._nrows)
         idx = list(range(start, stop, step))
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in idx] for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in idx] for c in self._columns}
         new_index = [self._index[i] for i in idx]
         return DataFrame(new_data, index=new_index)
 
@@ -5977,10 +5975,8 @@ class DataFrame:
                 if idx < 0 or idx >= n:
                     raise IndexError(f"index {idx} out of range")
                 norm.append(idx)
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in norm]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in norm] for c in self._columns}
         new_index = [self._index[i] for i in norm]
         return DataFrame(new_data, index=new_index)
 
@@ -8794,11 +8790,9 @@ class DataFrame:
                         and self._index[i] > after
                     )
                 ]
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
-            return DataFrame(new_data)
+                col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+                new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
+                return DataFrame(new_data)
         else:
             # axis == 1: 截断列
             cols = list(self._columns)
@@ -9103,10 +9097,8 @@ class DataFrame:
                 if in_range:
                     indices.append(i)
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
             return DataFrame(new_data)
         else:
             # axis == 1: 不常用
@@ -9145,10 +9137,8 @@ class DataFrame:
                 if t == time:
                     indices.append(i)
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
             return DataFrame(new_data)
         else:
             return self.copy()
@@ -10016,6 +10006,39 @@ class DataFrame:
             lower_list = list(lower) if isinstance(lower, (list, tuple)) else None
             upper_list = list(upper) if isinstance(upper, (list, tuple)) else None
 
+            # 快路径: 标量边界 → 逐列 Rust clip 内核（零穿越）。
+            # 某列内核不支持（bool/object 等返回 None）或 list 边界 → 走下方 Python 路径
+            if lower_list is None and upper_list is None and all(
+                b is None
+                or (isinstance(b, (int, float)) and not isinstance(b, bool))
+                for b in (lower, upper)
+            ):
+                lo_f = None if lower is None else float(lower)
+                hi_f = None if upper is None else float(upper)
+                lo_int = lower is not None and isinstance(lower, int) and not isinstance(lower, bool)
+                hi_int = upper is not None and isinstance(upper, int) and not isinstance(upper, bool)
+                inner_cols = []
+                for c in self._columns:
+                    col = self._inner.get_column(c)
+                    # int 列 + float 边界: 内核截断保留 int（主流库提升 float64）
+                    # → 放弃整帧快路径，走下方 Python 路径
+                    if col.dtype == "int64" and any(isinstance(b, float) for b in (lower, upper)):
+                        break
+                    r = col.clip(lo_f, hi_f, lo_int, hi_int)
+                    if r is None:
+                        break
+                    inner_cols.append(r)
+                if len(inner_cols) == len(self._columns):
+                    result = DataFrame._from_inner(
+                        _PyDataFrame(list(self._columns), inner_cols),
+                        index=list(self._index) if self._index is not None else None,
+                        src=self,
+                    )
+                    if inplace:
+                        self.__dict__.update(result.__dict__)
+                        return self
+                    return result
+
             def _clip_val(v, c_idx):
                 """单值裁剪：None 保持，否则按上下界裁剪（list 边界按列）。"""
                 if v is None:
@@ -10369,16 +10392,15 @@ class DataFrame:
             else:
                 # 默认 RangeIndex：主流库 RangeIndex 内存恒为 132
                 result["Index"] = 132
-        result.update(
-            {
-                c: sum(
-                    # 主流库 deep: str 内存 = 49 + len（主流库 固定基址，非 sys.getsizeof）
-                    (49 + len(v)) if deep and isinstance(v, str) else 8
-                    for v in self._inner.get_column(c).values
-                )
-                for c in self._columns
-            }
-        )
+        def _col_usage(col: str) -> int:
+            inner = self._inner.get_column(col)
+            # 8.82: 非 deep 或数值列 = 每元素 8 字节（O(1)，免物化）；仅 deep +
+            # str/object 列需逐元素（主流库: str 内存 = 49 + len，固定基址）
+            if not deep or inner.dtype not in ("str", "object"):
+                return 8 * inner.size
+            return sum((49 + len(v)) if isinstance(v, str) else 8 for v in inner.values)
+
+        result.update({c: _col_usage(c) for c in self._columns})
         return Series(result)
 
     # ---------- v2.0.0: 数据访问 ----------
@@ -11657,10 +11679,8 @@ class DataFrame:
             else:
                 indices = _random.sample(range(self._nrows), min(n, self._nrows))
 
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in indices]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
         new_index = [self._index[i] if self._index else i for i in indices]
         if ignore_index:
             new_index = list(range(len(new_index)))

@@ -438,10 +438,10 @@ class _LocIndexer(_IndexerBase):
                 stop = min(stop, n - 1)
                 idx = list(range(start, stop + 1, step))
 
-            new_data = {
-                c: [self._df._inner.get_column(c).values[i] for i in idx]
-                for c in self._df._columns
+            col_cache = {
+                c: self._df._inner.get_column(c).values for c in self._df._columns
             }
+            new_data = {c: [col_cache[c][i] for i in idx] for c in self._df._columns}
             new_index = [self._df._index[i] for i in idx]
             return DataFrame(new_data, index=new_index)
 
