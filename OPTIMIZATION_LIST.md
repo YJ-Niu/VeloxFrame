@@ -4682,6 +4682,493 @@ ffill/bfill/dropna 值+索引+inplace+全缺失+str 列+NaN 约定、clip int �
   pd.concat 265ms、to_numpy 121ms、value_counts 109ms、memory_usage 102ms、
   reset_index 103ms（多为物化下界 / 需内核重建）。
 
+### 8.82 groupby/transform O(n_groups×n) 物化提升 + unique/idxmax/nunique/reset_index/memory_usage/选列/concat 零穿越（2026-12-03）
+
+**背景**：8.81 遗留扫描项。根因（实测确认）：
+- groupby 7 方法（cumsum/cumprod/cummax/cummin/diff/shift + ffill/bfill）逐组逐列
+  `get_column` 深拷贝 + 整列物化 = O(n_groups×n)；
+- `_cache_columns` 名不副实——**非跨调用缓存**（每次调用重新物化全部列）→ transform
+  kernel/callable 分支与 filter 方法逐组 `self._df.iloc[idxs]` 每组重新物化全部列：
+  1M 行×1000 组×4 列 transform('cumsum') = **109.7s**；
+- s.unique 走构造器（物化+重解析）；s.idxmax/idxmin 全缺失检查物化整列；
+  s.nunique 物化+set()；
+- D.reset_index 整列物化+构造器重解析；D.memory_usage 即使 deep=False 也物化全部列；
+  df[[cols]] 选列物化+重解析；
+- concat 冗余 list() 拷贝（每帧一次 1M list 拷贝）；
+- resample int 判定重新物化整列 + all(isinstance) 扫描；
+- D.to_numpy 的 O(n×k) isinstance 重扫（纯数值存储下结果已确定）。
+
+**实施（全部纯 Python 层，免重建）**：
+1. **groupby 7 方法物化提升**：`col_vals = {c: get_column(c).values}` 提升到组循环外
+   （每列只物化一次，O(n_groups×n) → O(n)）；_agg 回退路径外提逐列 Series 包装+物化、
+   逐组子 Series 从物化列表构造（原逐组 `self._df[c]` 克隆 + `ser.iloc` 整列物化）。
+2. **transform kernel/callable 分支 + filter**：逐列物化提升、逐组子 Series/子 DataFrame
+   直接从列表构造（原逐组 `df.iloc` 每次重新物化全部列）。
+   transform('cumsum') 109.7s → **0.66s**（166x）。
+3. **s.unique** → `Series._from_inner(self._inner.unique(), None)` 零穿越。
+4. **s.idxmax/idxmin**：int64/bool（无 NaN）用 `count() == 0` 内核判全缺失（免整列
+   物化）；float/str 保留原检查（NaN 视为缺失，count 不过滤它）。
+5. **s.nunique**：int64/bool/str + dropna → `unique().size` 内核；float 不接（内核视
+   NaN 为值，与 _is_missing 排除 NaN 的语义不符）。
+6. **D.reset_index**：数据列 `get_column` 深拷贝 + `_from_inner` 零穿越；索引列
+   （Python 对象列表）经 Series 构造器解析；inplace = `__dict__.update`（原 `_reload`
+   重建）。
+7. **D.memory_usage**：非 deep 或数值列 = 8×size O(1) 免物化；仅 deep + str/object
+   列逐元素 49+len（与旧逻辑字节等价，电池直接对比旧逻辑验证）。
+8. **df[[cols]]** → `_PyDataFrame` + `_from_inner` 零穿越（_col_dtypes/_col_categories
+   过滤行为保持）。
+9. **concat**：删冗余 `list()` 拷贝（s.values/_index 本身是 list）。
+10. **resample**：int 判定改 `_dtype_str` int 族检查（原"重新物化整列+扫描"；语义
+    等价：非 int 列 all-int 恒 False，bool 列被原 isinstance 条件排除）。
+11. **D.to_numpy**：纯数值存储（int64/float64/bool）跳过 O(n×k) isinstance 重扫
+    （值必为数值或 None，131 探针 + 电池等价性验证）。
+
+**性能**（同机同刻；1M / 1M×4 / 1000 组）：
+- groupby transform('cumsum')：109,665ms → **658ms**（166x）；transform('shift')
+  760ms；filter(lambda) 786ms
+- groupby cumsum/shift(2)：614/656ms（O(n) Python 逐元素下界 + 终帧构造；原
+  O(n_groups×n) 路径为数十秒级）；双键 sum（Python 回退）687ms
+- s.idxmax：25ms → **1ms**（25x）；s.nunique 38.8ms（unique 内核下界）；
+  s.unique 66→65ms（持平，1M 全 unique 结果的内核成本主导）
+- D.reset_index(drop)：109ms → **12.6ms**（8.7x）
+- D.memory_usage：106ms → **1.4ms**（75x）
+- df[[c0,c1]]：45.8ms → **3.1ms**（14.8x）
+- concat(2×500k×4)：280ms → **102.7ms**（2.7x；余量 = DataFrame 构造器重解析下界，
+  Rust concat 内核 = 8.83）
+- D.to_numpy：934ms → **919ms**（持平；嵌套构造 + rsarray 列表摄入 ~900ms 为纯
+  Python 下界）。曾试逐列 rnp.array + column_stack 快路径实测 932ms ≈ 嵌套路径
+  （column_stack 自身多一次 412ms 整拷，rsarray 无更优 2D 构造 API）→ 回退保留
+  嵌套路径；S.to_numpy 122.9ms（rnp.array 1M list 下界）。真正改善需 Rust
+  to_numpy 内核（8.83）
+- baseline workload：vf **0.350s** vs pandas 0.721s = **2.06x**（vf 与 8.81 持平
+  0.350s，pandas 在机器热状态波动带内；回归线 vf < 0.6s ✓）
+
+**回归（全绿，最终代码）**：round153 0 FAIL；round161 4DIFF+1KNOWN / round162
+41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write True；
+run_all_probes 13 已知 / **0 NEW**（exit 0）；verify×6 全 PASS；pytest×6 **993
+passed + 10 skipped**；pandas 语义电池
+`testing/verify/verify_882_groupby_unique_reset.py` 133 断言 **ALL PASS**
+（groupby 8 方法值+索引、cum* 含 None 携带行为、_agg dict/双键、unique/idxmax/
+idxmin/nunique 含全 NA、reset_index drop/命名/inplace/含 None、memory_usage
+字节等价、选列独立性、to_numpy、concat 缺列、resample int dtype）。
+
+**回归教训（本轮两次自伤，均被 run_all_probes 抓住）**：
+- ① rsarray 不接受含 None 的数值列表（`column_stack int list with None: Unsupported
+  data type`，返回错误/垃圾值）——首版 to_numpy 快路径让任何含缺失值的结果帧
+  to_numpy 崩溃，级联成 134 个探针"失败"（方法本身正确、harness 经 to_numpy 取值
+  失败）；快路径最终回退（性能持平且复杂度高）。
+- ② 空集 `set() <= {"int64","bool"}` 为 True → 0 列帧（D.align inner 结果）命中
+  快路径、`rnp.column_stack([])` 报错 → 需 `cols` 非空守卫。
+
+**未改（预存差异/后续项，在案）**：
+- Rust concat 内核缺失（concat 2×500k×4 余量 102.7ms = 构造器重解析；pandas 2.37ms）
+  → 8.83；
+- D.to_numpy / S.to_numpy rsarray 列表摄入下界（D ~919ms / S ~123ms；pandas
+  0.01ms / 0.00ms）→ Rust to_numpy 内核 → 8.83；
+- D.sort_values 多键行重排（476ms）→ Rust 内核 → 8.83；
+- groupby cum* None 位"携带累计值"（pandas 为 NaN）——预存约定，电池单独断言 vf
+  侧行为，不对齐；
+- groupby 结果组序 = 首现序（pandas 按键排序）——预存约定，电池双键场景按排序后
+  值比对；
+- transform Python 下界（逐组子 Series 构造+内核，1M×1000 组 658ms；pandas
+  ~0.2-0.5s）——Rust transform 内核可再压，8.83+ 候选。
+
+### 8.83 Rust concat 内核（重建轮）（2026-12-03）
+
+**背景**：concat 是 8.82 后最大的剩余纯差距（2×500k×4 = 102.7ms vs pandas 2.37ms，
+43x）。根因在 Python 侧：逐列 `get_column` 物化 + 嵌套列表 + DataFrame 构造器重解析；
+Rust 侧无任何 concat/extend/vstack（搜索确认）。
+
+**实施（Rust 内核 + Python 接线，重建轮）**：
+1. **`Series::concat_all(&[&Series])`**（series/basic.rs）：4 种 dtype 存储
+   （Int/Float/Bool/String `Vec<Option<T>>`）C 级逐元素 `extend`；结果 name 为 None
+   （与 Python concat 丢 name 语义一致）；Categorical/dtype 不一致 unreachable
+   （调用方门控保证）。
+2. **`DataFrame::concat_frames(&[DataFrame]) -> PyResult`**（dataframe/mod.rs）：
+   校验列列表一致（含顺序）+ 逐列 dtype 相同且 ∈ {int64, float64, bool, object}，
+   失败返回 ValueError（Python 侧回退原路径）；列间 rayon 并行，逐列委托
+   concat_all。
+3. **PyO3 静态绑定 ×2**（`#[staticmethod] concat_frames / concat_series`）：
+   收 `Vec<PyDataFrame>`/`Vec<PySeries>`（move，无拷贝），纯 Rust 计算免 GIL 释放。
+4. **Python 接线（__init__.py concat）**：
+   - Series fast path：全同 dtype ∈ {int64, float64, bool} → 内核 + `_from_inner`
+     零穿越；str 存储（可能带混合原始值缓存）/ dtype 不一致 → 原路径。
+   - DataFrame axis=0 fast path：列列表相同（顺序）+ 全 `_col_dtypes`/
+     `_col_object_values` 空 + 逐列 dtype ∈ {int64, float64, bool, object} + 无 0 行
+     帧 + 逐列 dtype 一致 → 内核 + `_from_inner` 零穿越；索引 Python 侧拼接
+     （C 级 extend），`out._index = all_index` 镜像原路径（_index_explicit 标志
+     行为一致）。
+   - 缺列（outer/inner）、dt/td 列、混合原始值、0 行帧、axis=1 全走原路径
+     （零语义改动）。
+
+**接线 bug（内置验证抓到）**：PyO3 无参方法自动暴露为**属性**——`first._inner.
+dtypes` 是 dict 属性不可调用，首版 `.dtypes()` TypeError（构建本身成功，post-build
+verify 的 8.82 电池先于全量回归抓到）。
+
+**性能**（同机同刻）：
+- df.concat 同 schema 2×500k×4：102.7ms → **42.9ms**（2.4x；余量 = 内核 extend
+  + 1M 索引列表拼接 + `_from_inner`；pandas 2.37ms 为 CoW view 语义，固有差距）
+- df.concat 同 schema 4×125k×2：**8.0ms**；2×500k×1（10% None，float64）：**15.0ms**
+- s.concat int 2×500k：**6.6ms**；float 2×500k：**4.8ms**（原路径 ~88ms 级，参照
+  str fallback 实测 88.4ms，≈13-18x）
+- fallback 路径不变：缺列 94.1ms / s.str 88.4ms（原 Python 路径）
+- baseline workload：vf **0.354s** vs pandas 0.733s = **2.07x**（vf 与 8.82 的
+  0.350s 持平，回归线 vf < 0.6s ✓）
+
+**回归（全绿，最终代码）**：round153 0 FAIL；round161 4DIFF+1KNOWN / round162
+41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write True；
+run_all_probes 13 已知 / **0 NEW**（exit 0）；verify×6 全 PASS；pytest×6 **993
+passed + 10 skipped**；8.82 电池 133 PASS 复验；8.83 语义电池
+`testing/verify/verify_883_concat.py` 55 断言 **ALL PASS**（Series fast path
+int/float/bool + 自定义索引 + ignore_index + name 丢弃 + 单/多对象；Series
+fallback str/dtype 提升/混合原始值；DataFrame fast path 同 schema/自定义索引/纯
+str 列/ignore_index/同对象两次；DataFrame fallback 缺列 outer+inner/跨帧 dtype
+不一致/dt 列/0 行帧/混合原始值/不规则索引；空 objs/混类型 TypeError/axis=1
+冒烟）。
+
+**约定澄清（电池中确认）**：
+- pandas concat 保留各帧原索引（重复索引可出现），不重编号——fast path 索引拼接
+  与此一致；
+- 构造器对"int 列表含 None"推断 float64（对齐主流库）；"存储 int64 列含 None
+  保持 int64"是另一 vf 存储约定，两者不矛盾；
+- 混合列（int/str 混）Rust 存 str，concat fallback 物化保留 str（1 → '1'），
+  预存约定。
+
+**未改（预存差距/后续项，在案）**：
+- concat 42.9ms 余量 = 内核 extend + 1M 索引拼接 + `_from_inner`；到 pandas
+  2.37ms 级需 CoW view 语义（大架构改动），暂不做；
+- D.to_numpy / S.to_numpy rsarray 列表摄入下界（D ~919ms / S ~123ms；pandas
+  0.01ms / 0.00ms）→ Rust to_numpy 内核（需先调查 rsarray 2D 构造 API 能否
+  Rust 侧调用）；
+- D.sort_values 多键行重排（476ms）→ Rust 内核；
+- transform Python 下界（658ms @ 1M×1000 组）→ Rust transform 内核。
+
+### 8.84 Rust sort_values 多键内核（重建轮）（2026-12-03）
+
+**背景**：D.sort_values 多键路径 = 逐行 Python 键元组构造 + cmp_to_key
+O(n log n) Python 级比较 + 逐列 Python gather（1M×4 双键 ≈476ms）。Rust 侧已有
+单键 sort_values 内核但只取 by[0]、None 位置与 ascending 耦合、不返回 perm
+（无法还原索引标签），故 Python 层刻意未用（注释"Rust 层会重排索引，故不使用"）。
+
+**实施（Rust 内核 + Python 接线，重建轮）**：
+1. **3 个 per-key 比较器**（dataframe/mod.rs）：`cmp_key_opt_ord /
+   cmp_key_opt_f64 / cmp_key_opt_str`——None 位置由 `na_first` 独立决定（与
+   ascending 解耦，pandas na_position 语义）；NaN 视为普通值（partial_cmp →
+   Equal，稳定排序保持相对顺序，与 Python cmp 路径一致）。
+2. **`DataFrame::sort_values_multi(by: &[(列idx, ascending, na_first)]) ->
+   (DataFrame, Vec<usize>)`**（sort.rs）：逐键比较（相等继续下一键，稳定排序
+   保持原序）；支持全部 5 种存储（Categorical 按类别字符串值）；rayon 逐列
+   gather_series 行重排；返回排序帧 + perm（perm[i] = 排序后第 i 位原行号）。
+   旧单键内核保留不动（S.sort_values 仍用它）。
+3. **PyO3 绑定**（`PyDataFrame::sort_values_multi`，返回 (帧, perm) 元组）：
+   此版本 pyo3 `PyTuple::new` 要求同质元素 + prelude 不含 `PyObject`/
+   `IntoPy`——4 轮试错后定型为 `Py::new(...) → bind(py).clone().into_any()`
+   + `PyList::new → into_any()` 模式（后续构造异质元组的备忘）。
+4. **Python 接线（dataframe.py sort_values）**：`key is None` 且全部 by 为列
+   来源 → 内核 + `_from_inner`（索引标签按 perm 还原；`_index_names`/
+   `_index_name_val` 按原 `_make_sorted_df` 语义拷贝；inplace 分支
+   `__dict__.update`、ignore_index 重置索引名）；level 来源 / key 函数 → 原
+   cmp_to_key 路径（零语义改动）。
+
+**性能**（同机同刻，1M×4）：
+- 双键 (c0,c1)：476ms → **104.7ms**（4.5x）
+- 双键混合升降：**76.0ms**；三键：**131.5ms**
+- 单键 int：**68.7ms**；单键 float：**67.3ms**；单键 ignore_index：**70.0ms**
+- baseline workload：vf **0.352s** vs pandas 0.712s = **2.02x**（vf 与 8.83
+  的 0.354s 持平，回归线 vf < 0.6s ✓）
+
+**回归（全绿，最终代码）**：round153 0 FAIL；round161 4DIFF+1KNOWN / round162
+41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write True；
+run_all_probes 13 已知 / **0 NEW**（exit 0）；verify×6 全 PASS；pytest×6
+**993 passed + 10 skipped**；8.82 电池 133 PASS 复验、8.83 电池 55 PASS 复验；
+8.84 语义电池 `testing/verify/verify_884_sort.py` 50 断言 **ALL PASS**（单键
+int/float/str/bool 升降序 + 索引标签保留；None 位置 na_position first/last ×
+升/降（含 pandas 语义"降序+last None 仍在最后"）；float NaN 用例 = 内核==
+fallback 等价断言（NaN 比较为非传递关系，timsort 结果为算法产物但两路径一致）；
+多键混合升降/逐键 na_position/等键稳定顺序/重复列键；ignore_index / inplace /
+命名索引 / 索引名元数据；fallback key 函数 / dt 列；错误路径；pandas 交叉核对）。
+
+**约定澄清（电池中确认）**：
+- float 列：NaN 输入与 None 输入物化形态不同（nan / None）；None（真缺失）
+  位置受 na_position 控制；NaN 比较为非传递关系（B==A、B==C 但 C<A），稳定
+  timsort 结果为算法产物，内核与原 Python 路径一致（同算法+同比较语义）——
+  两路径等价才是不变量，而非某个具体顺序。
+
+**未改（预存差距/后续项，在案）**：
+- D.to_numpy / S.to_numpy rsarray 列表摄入下界（D ~919ms / S ~123ms；pandas
+  0.01ms / 0.00ms）→ Rust to_numpy 内核（需先调查 rsarray 2D 构造 API 能否
+  Rust 侧调用）；
+- transform Python 下界（658ms @ 1M×1000 组）→ Rust transform 内核；
+- sort_values 余量（~70-130ms）= perm 穿越 + 索引标签 Python 侧重建 + gather；
+  索引标签在 Python 层，内核层无进一步空间（除非索引也下沉 Rust）。
+
+### 8.85 to_numpy Rust 打包 + from_buffer_typed 零列表直构（重建轮）（2026-12-03）
+
+**背景**：to_numpy 是纯数值导出路径上最后的列表摄入瓶颈——D 1M×4 =
+919ms（Python 嵌套列表构造 + rnp.array 推断）、S 1M = 123ms（列表物化 +
+rnp.array）。8.82 曾试逐列 rnp.array + column_stack 快路径，实测 932ms ≈
+嵌套路径（column_stack 自身 412ms 整拷）——判定"需 Rust to_numpy 内核"。
+
+**关键发现（调查）**：
+- `num_core.from_buffer_typed(buf, typestr, shape)`（rsarray Rust 核心直接
+  导出）= **零列表 2D 直构**：4M f64 仅 5.67ms；typestr 用 array-interface
+  格式 `'<f8'`/`'<i8'`；bool typestr（'?'/ '<?'）不支持 → 全 bool 帧走回退；
+  1D 不支持 → S 路径走 (n,1) + reshape（~0.3ms）。
+- Python 层 `rnp.frombuffer` 慢（251ms/1M——struct.unpack 后仍走 Python
+  列表 → ndarray）——必须直接调 Rust 核心函数。
+- 包装：`rnp.ndarray._wrap(raw, _dtype=...)`（rsarray 内部 array_methods
+  同款路径）。
+
+**实施（Rust 内核 + Python 接线，重建轮）**：
+1. **`Series::to_flat_buffer() -> Result<Vec<u8>>`**（series/basic.rs）：
+   int64 → i64 LE、float64 → f64 LE（NaN 为普通值，位模式原样保留）；含
+   None / 非数值存储 → Err。
+2. **`DataFrame::to_flat_buffer_rowmajor() -> Result<Vec<u8>>`**
+   （dataframe/mod.rs）：行主序打包；列 ∈ {int64, float64, bool} 且全列无
+   None；含任一 float64 列 → f64 提升（int/bool 转 f64，对齐主流库
+   promotion 语义），否则 i64（bool → 0/1）；rayon map+collect+flatten
+   行并行；其他情形 Err。
+3. **PyO3 绑定**：`PySeries::to_flat_buffer` /
+   `PyDataFrame::to_flat_buffer_rowmajor` → `Bound<'py, PyBytes>`（Err →
+   PyValueError，Python 侧 try/except 回退）。
+4. **Python 接线**：
+   - S.to_numpy 快路径门控：dtype/na_value 均 None + 无 dt 缓存 +
+     _dtype_str ∈ {int64, float64} + len>0 + count()==len →
+     打包 + from_buffer_typed (n,1) + _wrap + reshape(n)。
+   - D.to_numpy 快路径门控：dtype/na_value 均 None + 无 object 列 +
+     nrows>0 + 全列 ∈ {int64, float64, bool} + 非全 bool + 无 None +
+     **列序一致性 `column_index(c) == i`**（见下）→ 打包 +
+     from_buffer_typed (n, k) + _wrap。
+   - 不满足门控 → 原列表路径（零语义改动）。
+
+**列序失同步发现（回归中抓到的预存陷阱）+ 修复**：
+- 首轮全量回归 NEW FAILS: 2（round47 D.insert / round56 D.insert loc）：
+  探针 insert(loc=1) 后全数值帧 to_numpy 的列序 = Rust 追加序（被插值在
+  末尾）而非 Python 列名序。
+- 根因：`D.insert(loc)` 只把列名 splice 进 Python `_columns`，Rust 内部
+  数据 set_column 追加在末尾——**列序失同步（预存状态）**；旧按名 to_numpy
+  （col_cache）正确，新按序内核暴露之。
+- 修复：快路径加列序一致性门控（k 次 column_index 跨边界，廉价）；失同步
+  帧回退按名路径。回归复跑 13 已知 / 0 NEW ✓。
+- 在案风险：其他"按 Rust 内部列序"消费的内核（若有）须同样门控；长期修复
+  = D.insert 在 Rust 侧同步 splice 列（未做，属独立改造）。
+
+**Clippy 教训（8 轮中的 2 轮构建失败）**：
+- E0606：Rust 不允许 `bool as f64` 直接转型 → `f64::from(bool)`。
+- E0596："expects Fn instead of FnMut"——rayon for_each 闭包内可变借用
+  外部 Vec 失败 → 改 `.map()`（闭包无捕获变更，row 为局部）+ collect +
+  flatten（与 concat_frames 同模式，本文件已证明可编译）。
+
+**性能**（同机同刻，1M）：
+- df.to_numpy int+float 1M×4：919ms → **63.9ms**（**14.4x**）
+- df.to_numpy int 1M×4：**58.3ms**
+- s.to_numpy int 1M：123ms → **2.8ms**（**44x**）
+- s.to_numpy float 1M：**2.0ms**
+- df.to_numpy str fallback：643.6ms（回退路径不变）
+- baseline workload：vf **0.345s** vs pandas 0.724s = **2.10x**（回归线
+  vf < 0.6s ✓）
+
+**回归（全绿，最终代码）**：round153 0 FAIL；round161 4DIFF+1KNOWN /
+round162 41-0-7 / round163 29-0-5；smoke_round21 0 FAILS；perf_verify_write
+True；run_all_probes 13 已知 / **0 NEW**（exit 0，含列序门控修复后复跑）；
+verify×6 全 PASS；pytest×6 **993 passed + 10 skipped**；8.85 语义电池
+`testing/verify/verify_885_to_numpy.py` 40 断言 **ALL PASS**（S fast：
+int/float dtype/值/NaN 位保留/1M 规模；S fallback：int+None→float64 nan、
+bool、str、dtype 参数、na_value、空；D fast：int+float f64 提升、int+bool
+bool→0/1、纯 int、float 含 NaN、1M×4 行值；D fallback：int+None→object、
+str 列、全 bool→bool dtype、0 行、dt 列 ISO 串原序、dtype 参数；pandas
+交叉核对 int-only/int+float dtype+值）。
+
+**预存差距记录（非 8.85 引入）**：
+- pandas 3.x bool+int 帧 to_numpy → object dtype；veloxframe（含 8.85 前
+  列表路径）→ int64（值一致，dtype 差，电池已锁定 vf 行为 + 记录）。
+- D.insert(loc) 列序失同步（Python `_columns` vs Rust 数据序）——8.85 门控
+  已防护 to_numpy；长期需 Rust 侧同步 splice。
+
+**未改（预存差距/后续项，在案）**：
+- transform Python 下界（658ms @ 1M×1000 组）→ Rust transform 内核；
+- sort_values 余量（见 8.84）；
+- to_numpy 回退路径（str/混合/含 None 帧）仍是列表摄入（str fallback
+  643ms/1M×2）——str 列快速导出需 rsarray str dtype 缓冲摄入支持。
+
+### 8.86 groupby transform Rust 单趟分组状态内核 + DGB._groups 惰性构造（重建轮）（2026-12-03）
+
+**背景**：DGB.transform 的 7 个 transformation 内核（cumsum/cumprod/cummin/
+cummax/diff/shift/pct_change）= 4000 次逐组（组×列）循环（Python 列表构造子
+Series + 内核 + .values 物化 + 逐元素 scatter）+ col_vals 物化 +
+DataFrame(lists) 构造，1M×3 值列×1000 组 = 658ms（8.82 基线）。剖析另发现：
+**groupby() 构造本身 313ms**（`_groups` 1M Python 循环——所有 groupby 操作的
+公共固定成本）；Rust 内核调用本身仅 24.2ms、输出包装 1.7ms。
+
+**实施（重建轮：Rust 内核 + 绑定 + Python 接线；另纯 Python 惰性 _groups）**：
+1. **`Series::group_transform(key, op, dropna) -> Result<Series, String>`**
+   （series/numeric_ops.rs）：单趟分组状态机（无排序，O(n)）：
+   - 键→逐行 gid（HashMap）：Int/Float/Bool/String 四类键 dtype；Float 键
+     -0.0 归一 0.0（Python 相等）；**NaN 键每行独立成组**（镜像 Python
+     tuple(nan) 不等语义）；None 键 dropna=true → 不属于任何组（输出 None），
+     dropna=false → 合成一组（镜像 Python None 相等）
+   - 7 op × int/float 状态机逐字节镜像现有逐组 S 内核：cum*（int wrapping
+     算术，None → 输出 None 且累积继续 = skipna）；diff/shift（组首/任一侧
+     缺失 → None）；pct_change（恒 float64，公式 `a/b - 1`，prev==0 →
+     None/±inf）
+2. **`DataFrame::group_transform`**（dataframe/mod.rs）：逐列委托，输出帧列
+   序随输入 cols
+3. **PyO3 绑定 ×2**：Err → PyValueError → Python 回退旧路径
+4. **DGB.transform 接线门控**（dataframe_groupby.py）：无 args/kwargs
+   （periods=1）+ 单 str 列键 + 目标列全 int64/float64 +
+   `VF_DISABLE_GROUP_TRANSFORM_KERNEL` env（A/B 差分开关）；不满足 → 旧
+   逐组路径（零语义改动）
+5. **DGB._groups 惰性构造**（纯 Python，免重建）：键列校验/物化/快照保留在
+   `__init__`（错误时机与快照语义不变），组映射改 property 首访构造 + 缓存
+   （`_groups_cache`）——transform 快路径完全避开 1M Python 循环
+   （groupby() 构造 313ms → ~30ms）
+
+**构建教训（3 轮重建失败）**：
+- 插方法时 edit_file 的 old_string 吞掉前一方法闭合括号 → parse error
+  （old_string 必须含周边结构，如后续方法签名行）
+- `match (cell, cur_f)` 元组构造移动 `&mut` 捕获（E0382）→
+  `cell.as_ref().copied()`
+- clippy collapsible_match + manual_map：嵌套 match 折叠为
+  `(Some(Some(p)), Some(val))` 单层模式
+
+**性能**（同机同刻，1M×3 值列×1000 组）：
+- transform('cumsum')：658ms → **39.7ms（16.6x）**
+- cumprod/cummax/diff/shift/pct_change：均 **~39-40ms**
+- Rust 内核调用本身（含 4× get_column）：24.2ms
+- baseline workload：vf **0.343s** vs pandas 0.728s = **2.12x**（回归线
+  vf < 0.6s ✓）
+
+**回归（全绿）**：886 电池 `verify_886_transform.py` **A/B 双模式 40 PASS**
+（内核开/关等价；含 pandas 交叉核对 ×14、dropna True/False、float 键
+NaN/-0.0、str/bool 键、回退路径）；882 groupby 电池 133 PASS（共享
+_groups 回归）；全量回归链：round153 0 FAIL / 161 4DIFF+1KNOWN /
+162 41-0-7 / 163 29-0-5 / smoke_round21 0 FAILS / perf_verify_write True /
+**run_all_probes 13 已知 / 0 NEW**（exit 0）/ verify×6 全 PASS / pytest×6
+**993 passed + 10 skipped**。
+
+**未改 / 后续项**：
+- SGB.transform 同逐组模式未接线（SeriesGroupBy 惰性 _groups + 单列内核
+  接线 = 下一轮候选）
+- transform 带 args（periods≠1 / fill_value）走旧路径——逐组 deque 内核
+  为后续候选
+- groupby 聚合（agg 逐组 values 循环）仍走 Python——groupby 聚合内核候选
+- to_numpy 回退路径（str/混合/含 None 帧）仍是列表摄入（str fallback
+  643ms/1M×2）——str 列快速导出需 rsarray str dtype 缓冲摄入支持。
+
+### 8.87 SGB.transform Rust 分组状态内核接线 + 惰性 _groups + O(n²) 物化修复（纯 Python 轮）（2026-12-03）
+
+**背景**：SGB.transform 的 7 个 transformation 内核（cumsum/cumprod/cummin/
+cummax/diff/shift/pct_change）与 DGB 同逐组模式（Python 列表构造子 Series +
+内核 + .values 物化 + 逐元素 scatter）。剖析另发现预存缺陷：by=Series 模式
+`_by_key` 每行调 `self._by.values`，而 **S.values 未缓存（Rust 绑定每次调用
+都物化整列）→ O(n²) 物化**——影响 by=Series 模式下所有 SGB 操作（含
+agg），1M 尺度不可行。
+
+**实施（纯 Python 免重建——复用 8.86 `Series::group_transform` 内核）**：
+1. **SGB._groups 惰性构造**（property + `_groups_cache`，镜像 8.86 DGB）：
+   transform 快路径免 1M `_by_key` 循环
+2. **`_compute_groups` by=Series / 多 Series 模式提升 .values 物化**：
+   O(n²) → O(n)（语义等价 _by_key 分支；同时修复 by=Series 模式下所有
+   SGB 操作的 O(n²)）
+3. **SGB.transform 快路径**：无 args/kwargs（periods=1）+ 目标
+   int64/float64 + by=Series（长度匹配）→ 直接 `group_transform`
+   （`_by._inner` 作键零穿越；内核自门控 4 类键 dtype，Err→回退）；
+   by=scalar（非 None/callable/list/tuple/Series）→ 单组等价整列操作
+   （`self._s.cumsum()` 等）；env `VF_DISABLE_GROUP_TRANSFORM_KERNEL` 供
+   电池 A/B 差分
+4. **电池抓到的接线 bug**：scalar by 分支 elif 未排除 Series → 长度不
+   匹配的 Series by 被误判为标量单组（返回整列 cumsum 而非回退）→ 排
+   除条件补 Series
+
+**性能**（同机同刻）：
+- 1M×1000 组（新路径绝对）：6 op 均 **~24ms**（cumsum 24.0 / cumprod
+  24.1 / cummax 24.4 / diff 23.8 / shift 24.1 / pct_change 24.0）
+- 20k×500 组 A/B（进程内切换 env）：cumsum **14.0x** / diff **42.9x** /
+  shift **16.1x** / pct_change **42.9x**
+- baseline workload：vf **0.350s** vs pandas 0.732s = **2.09x**（回归线
+  vf < 0.6s ✓）
+
+**回归（全绿）**：887 电池 `verify_887_sg_transform.py` **A/B 双模式
+34 PASS**（内核开/关等价；含 pandas 交叉核对 ×7、dropna True/False、
+float 键 NaN/-0.0、str 键、scalar by、自定义索引、回退路径）；全量回归
+链：round153 0 FAIL / 161 4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5 /
+smoke_round21 0 FAILS / perf_verify_write True / **run_all_probes 13 已
+知 / 0 NEW**（exit 0）/ verify×6 全 PASS / pytest×6 **993 passed + 10
+skipped**。
+
+**未改 / 后续项**：
+- SGB transform 带 args（periods≠1 / fill_value）走旧路径
+- groupby 聚合（agg 逐组 values 循环）仍走 Python——groupby 聚合内核候选
+- to_numpy 回退路径（str/混合/含 None 帧）仍是列表摄入（str fallback
+  643ms/1M×2）——str 列快速导出需 rsarray str dtype 缓冲摄入支持
+- 预存 D.insert 列序失同步（Python `_columns` 拼接 vs Rust set_column
+  追加序；旧按名路径不受影响，新按序内核须门控回退；修复 = Rust 按位置
+  插列内核）
+
+### 8.88 DGB._agg typed 单趟分组聚合内核（重建轮）（2026-12-03）
+
+**背景**：groupby 聚合剖析（1M×1000 组×2 值列）：五大聚合各 **~485-499ms**、
+单列 930ms（SGB 侧）。成本结构：既有 Rust `groupby_agg` 字符串键
+（`get_str_at` 字符串化 1M 键 + `HashMap<String, Vec<usize>>` + 聚合循环内
+每个值 `get_str_at→parse::<f64>` 字符串往返 = 双重 O(n) 字符串化）；Python
+端 `group_keys = list(self._groups.keys())` 每次调用触发 1M 组循环（惰性
+缓存按 DGB 实例计，每次 groupby() 新实例）+ 两次 1M 级物化（by 列 None 检
+查 + 源列 int 判定 all() 扫描）。
+
+**实施（重建轮）**：
+1. **`DataFrame::groupby_agg_typed(by, agg, dropna, sort) -> (键 Series, 聚合
+   帧)`**（merge.rs）：typed 键 → gid（`HashMap<GroupKeyValue, i64>`，
+   Int/Float/Bool/Str/Null 五变体；NaN 键各自成组镜像 Python dict；
+   **-0.0/0.0 同组**——Float 哈希清零符号位与 Eq 一致）；逐列单趟聚合
+   （int i128 累积、i64 溢出整列退 f64；count 排除 NaN；float sum/mean 含
+   NaN 传播；min/max NaN-safe）；内核直接输出最终序（首次出现/排序，排序
+   时 `perm` 重排聚合状态——**先排序键再聚合输出会错位**，电池抓到的 bug）
+2. **绑定复用 `ColumnData::to_py_list`** 构造 typed 键列表（弃用版本敏感的
+   PyBool/PyInt 对象构造 API——E0507 教训）；内核 Err → PyValueError →
+   Python 回退
+3. **DGB._agg 接线**：门控 = 单 by + **by 是真实列（排除
+   `__grouper_level__*` level 哨兵列）** + 统一 agg ∈ 五类 + 聚合列全
+   int64/float64（bool/str 走旧路径）+ by 不在聚合列；内核直接输出最终序
+   → Python 免 _groups 构建/重排，int 还原按 dtype 判定（替代 1M all() 扫
+   描）；env `VF_DISABLE_GROUP_AGG_KERNEL` 供电池 A/B；旧 `groupby_agg`
+   保留兼容
+4. **语义镜像旧字符串内核**（探针编码的基线）：count 排除 NaN / 全 None 组
+   sum=0 / 全 NaN 组 min·max→None
+
+**构建教训（4 轮，5 编译错误 + 13 clippy）**：f64 无 Hash → `to_bits()`
+（并暴露 -0.0/0.0 哈希归一 bug）；Copy 值免解引用（E0614）；PyValueError
+全限定路径；本 pyo3 版本无 `PyList::empty_bound` → 改 `to_py_list`；枚举
+私有化误删 `#[derive(Clone)]`；clippy `collapsible_if`×12 → **let-chain**
+（`if let X && cond`，edition 2024；单纯换 if/let 序仍被 lint）+
+`redundant_closure`。
+
+**round57 回归教训**：`groupby(level=[...])` 的 `_by` 是
+dataframe.py:7356/7385 物化的哨兵列 `'__grouper_level__'`（字符串列，存字
+符串化元组键）——被当普通 str 列走 typed 内核 → 返回 str 键绕过旧路径的
+`_unstringify_key`（还原真实元组/MultiIndex）→ index 形态与 pandas 不一致
+→ 门控排除 `startswith("__grouper_level__")`（纯 Python 修复，复验全绿）。
+
+**性能**（同机同刻，1M×1000 组×2 值列，进程内 A/B）：
+- sum **494.6→33.1ms（15.0x）** / mean 497.4→34.8（14.3x）/ min
+  485.0→34.7（14.0x）/ max 488.3→33.9（14.4x）/ count 479.5→34.8（13.8x）
+- baseline workload：vf **0.359s** vs pandas 0.725s = **2.02x**（回归线
+  vf < 0.6s ✓）
+
+**回归（全绿）**：888 电池 `verify_888_agg.py` **A/B 双模式 50×2 PASS**
+（内核开/关等价；含 5 聚合×int/float 值列手工期望、pandas 交叉核对
+×5 op×2 列+index、as_index T/F、sort T/F、int/float（含 -0.0/0.0）/str/
+bool 键、None 键 dropna T/F、全 None 键/全 None 值组、回退路径（str/bool
+值列、多键 by）、200k 规模）；全量回归链：round153 0 FAIL / 161
+4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5 / smoke_round21 0 FAILS /
+perf_verify_write True / **run_all_probes 13 已知 / 0 NEW**（exit 0）/
+88x 电池 8 个全 ALL PASS / pytest×6 **993 passed + 10 skipped**。
+
+**未改 / 后续项**：
+- SGB 单列聚合（`g['a'].sum()` ~930ms，1M×1000 组）——8.89 候选
+- DGB 五类外聚合（std/var/sem/prod/first/last/median/agg dict）走回退路径
+- 8.87 记录的其余后续项（to_numpy str fallback、D.insert 按位插列、
+  transform 带 args）不变
+
 ## 优先级排序
 
 ### P0 — 立即执行

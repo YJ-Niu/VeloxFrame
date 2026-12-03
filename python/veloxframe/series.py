@@ -1860,6 +1860,30 @@ class Series:
                     nano_vals.append(float("nan"))
             return rnp.array(nano_vals)
 
+        # 8.85: 纯 int64/float64 无 None → Rust 打包 + num_core.from_buffer_typed
+        # 零列表摄入（原 rnp.array(list) ≈123ms/1M；≈3ms）。NaN 为普通值
+        # （Some(NaN)），位模式原样保留。bool/str/含 None/dtype 参数/
+        # na_value/dt 缓存 → 下方原路径。
+        if (
+            dtype is None
+            and na_value is None
+            and not has_dt_cache
+            and self._dtype_str in ("int64", "float64")
+            and len(self) > 0
+            and self._inner.count() == len(self)
+        ):
+            try:
+                buf = self._inner.to_flat_buffer()
+            except ValueError:
+                buf = None
+            if buf is not None:
+                import rsarray.num_core as _rs_nc
+
+                ts = "<i8" if self._dtype_str == "int64" else "<f8"
+                raw = _rs_nc.from_buffer_typed(buf, ts, (len(self), 1))
+                arr = rnp.ndarray._wrap(raw, _dtype=self._dtype_str)
+                return arr.reshape(len(self))
+
         # 普通路径
         # rsarray 不支持 None 与数值混合，将 None 转为 nan (float 数组)
         vals = self.values

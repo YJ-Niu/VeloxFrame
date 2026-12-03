@@ -6,6 +6,8 @@
 //! - 所有方法均保留原列名；返回 ``Option<Series>`` 的方法在 dtype 不支持
 //!   或参数无法解析时返回 None，调用方回退到 Python。
 
+use std::collections::HashMap;
+
 use rayon::prelude::*;
 
 use crate::core::dtype::ColumnData;
@@ -1205,6 +1207,502 @@ impl Series {
             name: self.name.clone(),
             data,
         })
+    }
+
+    /// 8.86: 分组感知单趟 transform（语义 = 逐组应用 Series::cumsum/cumprod/
+    /// cummin/cummax/diff/shift/pct_change 默认参数后回填原始行序；逐字节
+    /// 镜像现有逐组 S 内核语义）。
+    ///
+    /// - key: 分组键 Series（与 self 行对齐）；支持 Int/Float/Bool/String
+    /// - Float 键：-0.0 归一为 0.0（Python 相等）；每个 NaN 键行独立成组
+    ///   （镜像 Python tuple(nan) 不等语义）
+    /// - None 键：dropna=true → 该行不属于任何组（输出 None）；dropna=false
+    ///   → 全部 None 键合成一组（镜像 Python None 相等）
+    /// - 目标列须 Int/Float；其他存储/未知 op 返回 Err（Python 回退旧路径）
+    /// - None 值：cum* → 输出 None 且累积继续（skipna）；diff/shift/
+    ///   pct_change → 镜像逐组 S 内核（组首/任一侧缺失 → None）
+    pub fn group_transform(&self, key: &Series, op: &str, dropna: bool) -> Result<Series, String> {
+        let n = self.len();
+        if key.len() != n {
+            return Err("group_transform: key length mismatch".into());
+        }
+        // ---- 逐行组 id（-1 = 无组）；gid 空间 = [0, ngroups) ----
+        let gids: Vec<i64> = match &key.data {
+            ColumnData::Int(k) => {
+                let mut map: HashMap<i64, i64> = HashMap::new();
+                let mut next: i64 = 0;
+                let mut null_gid: i64 = -1;
+                let mut g: Vec<i64> = vec![-1; n];
+                for (i, v) in k.iter().enumerate() {
+                    match v {
+                        Some(x) => {
+                            let gid = *map.entry(*x).or_insert_with(|| {
+                                let t = next;
+                                next += 1;
+                                t
+                            });
+                            g[i] = gid;
+                        }
+                        None if !dropna => {
+                            if null_gid < 0 {
+                                null_gid = next;
+                                next += 1;
+                            }
+                            g[i] = null_gid;
+                        }
+                        None => {}
+                    }
+                }
+                g
+            }
+            ColumnData::Float(k) => {
+                let mut map: HashMap<u64, i64> = HashMap::new();
+                let mut next: i64 = 0;
+                let mut null_gid: i64 = -1;
+                let mut g: Vec<i64> = vec![-1; n];
+                for (i, v) in k.iter().enumerate() {
+                    match v {
+                        Some(x) => {
+                            if x.is_nan() {
+                                // NaN 键：每行独立成组（镜像 Python 元组不等语义）
+                                g[i] = next;
+                                next += 1;
+                            } else {
+                                let bits = (if *x == 0.0 { 0.0 } else { *x }).to_bits();
+                                let gid = *map.entry(bits).or_insert_with(|| {
+                                    let t = next;
+                                    next += 1;
+                                    t
+                                });
+                                g[i] = gid;
+                            }
+                        }
+                        None if !dropna => {
+                            if null_gid < 0 {
+                                null_gid = next;
+                                next += 1;
+                            }
+                            g[i] = null_gid;
+                        }
+                        None => {}
+                    }
+                }
+                g
+            }
+            ColumnData::Bool(k) => {
+                let mut map: HashMap<i64, i64> = HashMap::new();
+                let mut next: i64 = 0;
+                let mut null_gid: i64 = -1;
+                let mut g: Vec<i64> = vec![-1; n];
+                for (i, v) in k.iter().enumerate() {
+                    match v {
+                        Some(x) => {
+                            let gid = *map.entry(*x as i64).or_insert_with(|| {
+                                let t = next;
+                                next += 1;
+                                t
+                            });
+                            g[i] = gid;
+                        }
+                        None if !dropna => {
+                            if null_gid < 0 {
+                                null_gid = next;
+                                next += 1;
+                            }
+                            g[i] = null_gid;
+                        }
+                        None => {}
+                    }
+                }
+                g
+            }
+            ColumnData::String(k) => {
+                let mut map: HashMap<&str, i64> = HashMap::new();
+                let mut next: i64 = 0;
+                let mut null_gid: i64 = -1;
+                let mut g: Vec<i64> = vec![-1; n];
+                for (i, v) in k.iter().enumerate() {
+                    match v {
+                        Some(x) => {
+                            let gid = *map.entry(x.as_str()).or_insert_with(|| {
+                                let t = next;
+                                next += 1;
+                                t
+                            });
+                            g[i] = gid;
+                        }
+                        None if !dropna => {
+                            if null_gid < 0 {
+                                null_gid = next;
+                                next += 1;
+                            }
+                            g[i] = null_gid;
+                        }
+                        None => {}
+                    }
+                }
+                g
+            }
+            _ => return Err("group_transform: unsupported key dtype".into()),
+        };
+        let ngroups = gids.iter().max().map(|m| *m + 1).unwrap_or(0) as usize;
+        // ---- 逐 op 状态机（镜像逐组 S 内核语义）----
+        match (op, &self.data) {
+            ("cumsum", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<i64>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.wrapping_add(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("cumsum", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<f64>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a + val,
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            ("cumprod", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<i64>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.wrapping_mul(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("cumprod", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<f64>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a * val,
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            ("cummin", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<i64>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.min(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("cummin", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<f64>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.min(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            ("cummax", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<i64>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.max(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("cummax", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<f64>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| match (gids[i], x) {
+                        (g, Some(val)) if g >= 0 => {
+                            let s = &mut state[g as usize];
+                            *s = Some(match *s {
+                                Some(a) => a.max(*val),
+                                None => *val,
+                            });
+                            *s
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            // diff：state[g] = Some(最后值) 表示该组已见行（组首/任一侧缺失 → None）
+            ("diff", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<Option<i64>>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cell = &mut state[g as usize];
+                        let out = match (cell.as_ref().copied(), *x) {
+                            (Some(Some(p)), Some(val)) => Some(val - p),
+                            _ => None,
+                        };
+                        *cell = Some(*x);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("diff", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<Option<f64>>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cell = &mut state[g as usize];
+                        let out = match (cell.as_ref().copied(), *x) {
+                            (Some(Some(p)), Some(val)) => Some(val - p),
+                            _ => None,
+                        };
+                        *cell = Some(*x);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            // shift：输出 = 组内前值（组首 → None；前值 None → None）
+            ("shift", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<Option<i64>>> = vec![None; ngroups];
+                let result: Vec<Option<i64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cell = &mut state[g as usize];
+                        let out = match cell {
+                            Some(prev_cell) => *prev_cell,
+                            None => None,
+                        };
+                        *cell = Some(*x);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Int(result),
+                })
+            }
+            ("shift", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<Option<f64>>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cell = &mut state[g as usize];
+                        let out = match cell {
+                            Some(prev_cell) => *prev_cell,
+                            None => None,
+                        };
+                        *cell = Some(*x);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            // pct_change：恒 float64；a/b - 1；prev==0 → None/±inf（镜像 S 内核）
+            ("pct_change", ColumnData::Int(v)) => {
+                let mut state: Vec<Option<Option<f64>>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cur_f: Option<f64> = x.as_ref().map(|c| *c as f64);
+                        let cell = &mut state[g as usize];
+                        let out = match (cell.as_ref().copied(), cur_f) {
+                            (Some(Some(p)), Some(c)) => {
+                                if p == 0.0 {
+                                    if c == 0.0 {
+                                        None
+                                    } else {
+                                        Some(if c > 0.0 {
+                                            f64::INFINITY
+                                        } else {
+                                            f64::NEG_INFINITY
+                                        })
+                                    }
+                                } else {
+                                    Some(c / p - 1.0)
+                                }
+                            }
+                            _ => None,
+                        };
+                        *cell = Some(cur_f);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            ("pct_change", ColumnData::Float(v)) => {
+                let mut state: Vec<Option<Option<f64>>> = vec![None; ngroups];
+                let result: Vec<Option<f64>> = v
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let g = gids[i];
+                        if g < 0 {
+                            return None;
+                        }
+                        let cur_f: Option<f64> = *x;
+                        let cell = &mut state[g as usize];
+                        let out = match (cell.as_ref().copied(), cur_f) {
+                            (Some(Some(p)), Some(c)) => {
+                                if p == 0.0 {
+                                    if c == 0.0 {
+                                        None
+                                    } else {
+                                        Some(if c > 0.0 {
+                                            f64::INFINITY
+                                        } else {
+                                            f64::NEG_INFINITY
+                                        })
+                                    }
+                                } else {
+                                    Some(c / p - 1.0)
+                                }
+                            }
+                            _ => None,
+                        };
+                        *cell = Some(cur_f);
+                        out
+                    })
+                    .collect();
+                Ok(Series {
+                    name: self.name.clone(),
+                    data: ColumnData::Float(result),
+                })
+            }
+            _ => Err("group_transform: unsupported op or dtype".into()),
+        }
     }
 }
 

@@ -2100,6 +2100,40 @@ class DataFrame:
         else:
             na_list = [na_position] * len(by)
 
+        # 8.84: 全列来源 + 无 key 函数 → Rust 多键排序内核（C 级比较 + rayon
+        # 行重排 + perm 返回；原 cmp_to_key 为 O(n log n) Python 级比较，
+        # 1M×4 多键 ≈476ms）。level 来源 / key 函数 → 下方原路径。
+        by_specs: Optional[List[Tuple[int, bool, bool]]] = None
+        if key is None:
+            specs: Optional[List[Tuple[int, bool, bool]]] = []
+            for j, (_, (kind, info)) in enumerate(src_by):
+                if kind != "col":
+                    specs = None
+                    break
+                ci = self._inner.column_index(info)
+                if ci is None:
+                    specs = None
+                    break
+                specs.append((ci, bool(asc_list[j]), na_list[j] == "first"))
+            by_specs = specs
+        if by_specs is not None:
+            sorted_inner, perm = self._inner.sort_values_multi(by_specs)
+            new_index = (
+                list(range(n)) if ignore_index else [self._index[i] for i in perm]
+            )
+            out = DataFrame._from_inner(sorted_inner, index=new_index)
+            if not ignore_index:
+                if self._index_names is not None:
+                    out._index_names = list(self._index_names)
+                if getattr(self, "_index_name_val", None) is not None:
+                    out._index_name_val = self._index_name_val
+            if inplace:
+                self.__dict__.update(out.__dict__)
+                if ignore_index:
+                    self._index_names = None
+                return self
+            return out
+
         # key 可为 callable 或 {列名: callable} 字典
         if key is None or callable(key):
             key_map = {c: key for c in by}
@@ -4586,9 +4620,48 @@ class DataFrame:
         # 混合类型列: Rust 层存 str, 从缓存还原原始值 (主流库 object dtype 语义)
         obj_vals = getattr(self, "_col_object_values", {})
         has_object = any(c in obj_vals for c in cols)
-        # 8.82 注: 曾试逐列 rnp.array + column_stack 快路径，实测 932ms 慢于
-        # 嵌套路径 ~570ms（column_stack 自身多一次 412ms 整拷，rsarray 无更优
-        # 2D 构造 API）→ 回退嵌套路径；真正改善需 Rust to_numpy 内核（见
+        # 8.85: 全 int64/float64/bool 列（非全 bool）且无 None 无 object →
+        # Rust 行主序打包 + num_core.from_buffer_typed 2D 直构（原嵌套列表
+        # + rnp.array ≈919ms/1M×4；≈35ms）。提升语义对齐主流库：含 float64
+        # 列 → float64，否则 int64（bool → 0/1）。str/dt 列（object 存储）/
+        # 含 None / dtype 参数 / na_value / 全 bool / 0 行 → 下方原路径。
+        if (
+            dtype is None
+            and na_value is None
+            and not has_object
+            and self._nrows > 0
+        ):
+            dts = [self._inner.get_column(c).dtype for c in cols]
+            if (
+                all(d in ("int64", "float64", "bool") for d in dts)
+                and not all(d == "bool" for d in dts)
+            ):
+                try:
+                    if all(
+                        self._inner.get_column(c).count() == self._nrows
+                        for c in cols
+                    ) and all(
+                        # Rust 内部列序须与 Python 列序一致（D.insert(loc) 只
+                        # 重排 Python 侧列名、Rust 数据为追加序——失同步时
+                        # 回退按名路径）
+                        self._inner.column_index(c) == i
+                        for i, c in enumerate(cols)
+                    ):
+                        buf = self._inner.to_flat_buffer_rowmajor()
+                        import rsarray.num_core as _rs_nc
+
+                        out_dtype = "float64" if "float64" in dts else "int64"
+                        raw = _rs_nc.from_buffer_typed(
+                            buf,
+                            "<f8" if out_dtype == "float64" else "<i8",
+                            (self._nrows, len(cols)),
+                        )
+                        return rnp.ndarray._wrap(raw, _dtype=out_dtype)
+                except ValueError:
+                    pass
+        # 8.82 注: 曾试逐列 rnp.array + column_stack 快路径，实测 932ms ≈ 嵌套
+        # 路径 934ms（column_stack 自身多一次 412ms 整拷，rsarray 无更优 2D
+        # 构造 API）→ 保留嵌套路径；真正改善需 Rust to_numpy 内核（见
         # OPTIMIZATION_LIST 8.82/8.83）
         if has_object:
             data = [
@@ -4604,7 +4677,12 @@ class DataFrame:
             data = [[na_value if v is None else v for v in row] for row in data]
         if dtype is not None:
             return rnp.array(data, dtype=dtype)
-        if has_object or not all(
+        # 8.82: 纯数值存储 (int64/float64/bool) 的值必为数值或 None，免
+        # O(n×k) isinstance 重扫（1M×4 ≈0.5s；131 探针 + 电池等价性验证）
+        if has_object or any(
+            self._inner.get_column(c).dtype not in ("int64", "float64", "bool")
+            for c in cols
+        ) or not all(
             v is None or isinstance(v, (int, float, bool))
             for row in data
             for v in row

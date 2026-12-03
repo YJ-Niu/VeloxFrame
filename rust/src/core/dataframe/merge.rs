@@ -7,7 +7,345 @@
 use std::collections::HashMap;
 
 use crate::core::dataframe::DataFrame;
+use crate::core::dtype::ColumnData;
 use crate::core::series::Series;
+
+// ---------- 8.88: typed 单趟分组聚合 ----------
+
+/// typed 分组键（免键字符串化；dropna=False 时 None 键合成一组 = Null）。
+#[derive(Clone)]
+enum GroupKeyValue {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Null,
+}
+
+impl PartialEq for GroupKeyValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a == b,
+            // NaN != NaN → false（每个 NaN 键行独立成组，镜像 Python dict 语义）
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Null, Self::Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for GroupKeyValue {}
+
+impl std::hash::Hash for GroupKeyValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Int(v) => v.hash(state),
+            Self::Float(v) => {
+                // -0.0 == 0.0 → 同哈希（清零符号位，与 Eq 一致）
+                let bits = v.to_bits();
+                (if bits == 0x8000_0000_0000_0000u64 {
+                    0u64
+                } else {
+                    bits
+                })
+                .hash(state)
+            }
+            Self::Bool(v) => v.hash(state),
+            Self::Str(v) => v.hash(state),
+            Self::Null => {}
+        }
+    }
+}
+
+impl GroupKeyValue {
+    /// 同 dtype 键比较（镜像 Python sorted；单键列恒同 dtype，跨变体不可达）。
+    fn less_than(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a < b,
+            (Self::Float(a), Self::Float(b)) => a < b,
+            (Self::Bool(a), Self::Bool(b)) => a < b,
+            (Self::Str(a), Self::Str(b)) => a < b,
+            _ => false,
+        }
+    }
+}
+
+/// 键 → gid（保留首次出现顺序）。
+fn group_gid(
+    map: &mut HashMap<GroupKeyValue, i64>,
+    order: &mut Vec<GroupKeyValue>,
+    k: GroupKeyValue,
+) -> i64 {
+    if let Some(&gid) = map.get(&k) {
+        gid
+    } else {
+        let gid = order.len() as i64;
+        map.insert(k.clone(), gid);
+        order.push(k);
+        gid
+    }
+}
+
+/// None 键合成组的 gid（dropna=False；首次出现时创建）。
+fn null_group_gid(
+    null_gid: &mut i64,
+    map: &mut HashMap<GroupKeyValue, i64>,
+    order: &mut Vec<GroupKeyValue>,
+) -> i64 {
+    if *null_gid < 0 {
+        *null_gid = order.len() as i64;
+        map.insert(GroupKeyValue::Null, *null_gid);
+        order.push(GroupKeyValue::Null);
+    }
+    *null_gid
+}
+
+/// 8.88: int 列单趟聚合（sum 用 i128 累积；i64 溢出时整列退化为 Float）。
+fn agg_int_column(
+    name: &str,
+    vals: &[Option<i64>],
+    gids: &[i64],
+    agg: &str,
+    ngroups: usize,
+    perm: &[usize],
+) -> Series {
+    let n = vals.len();
+    match agg {
+        "count" => {
+            let mut cnt = vec![0i64; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if g >= 0 && vals[i].is_some() {
+                    cnt[g as usize] += 1;
+                }
+            }
+            Series::new_int(
+                Some(name.to_string()),
+                (0..ngroups).map(|p| Some(cnt[perm[p]])).collect(),
+            )
+        }
+        "sum" => {
+            let mut acc = vec![0i128; ngroups];
+            let mut any = vec![false; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    acc[g as usize] += v as i128;
+                    any[g as usize] = true;
+                }
+            }
+            let overflow = acc
+                .iter()
+                .zip(any.iter())
+                .any(|(a, has)| *has && (*a < i64::MIN as i128 || *a > i64::MAX as i128));
+            if overflow {
+                let out: Vec<Option<f64>> = (0..ngroups)
+                    .map(|p| {
+                        let g = perm[p];
+                        if any[g] {
+                            Some(acc[g] as f64)
+                        } else {
+                            Some(0.0)
+                        }
+                    })
+                    .collect();
+                Series::new_float(Some(name.to_string()), out)
+            } else {
+                let out: Vec<Option<i64>> = (0..ngroups)
+                    .map(|p| {
+                        let g = perm[p];
+                        if any[g] { Some(acc[g] as i64) } else { Some(0) }
+                    })
+                    .collect();
+                Series::new_int(Some(name.to_string()), out)
+            }
+        }
+        "mean" => {
+            let mut sum = vec![0f64; ngroups];
+            let mut cnt = vec![0i64; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    sum[g as usize] += v as f64;
+                    cnt[g as usize] += 1;
+                }
+            }
+            let out: Vec<Option<f64>> = (0..ngroups)
+                .map(|p| {
+                    let g = perm[p];
+                    if cnt[g] > 0 {
+                        Some(sum[g] / cnt[g] as f64)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Series::new_float(Some(name.to_string()), out)
+        }
+        "min" => {
+            let mut out: Vec<Option<i64>> = vec![None; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    out[g as usize] = Some(match out[g as usize] {
+                        Some(m) => m.min(v),
+                        None => v,
+                    });
+                }
+            }
+            Series::new_int(
+                Some(name.to_string()),
+                (0..ngroups).map(|p| out[perm[p]]).collect(),
+            )
+        }
+        "max" => {
+            let mut out: Vec<Option<i64>> = vec![None; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    out[g as usize] = Some(match out[g as usize] {
+                        Some(m) => m.max(v),
+                        None => v,
+                    });
+                }
+            }
+            Series::new_int(
+                Some(name.to_string()),
+                (0..ngroups).map(|p| out[perm[p]]).collect(),
+            )
+        }
+        _ => unreachable!("agg pre-validated"),
+    }
+}
+
+/// 8.88: float 列单趟聚合（语义镜像旧字符串内核：count 排除 NaN；sum/mean 含
+/// NaN（NaN 传播）；min/max NaN-safe（跳过 NaN，全 NaN 组 → None））。
+fn agg_float_column(
+    name: &str,
+    vals: &[Option<f64>],
+    gids: &[i64],
+    agg: &str,
+    ngroups: usize,
+    perm: &[usize],
+) -> Series {
+    let n = vals.len();
+    match agg {
+        "count" => {
+            let mut cnt = vec![0i64; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                    && !v.is_nan()
+                {
+                    cnt[g as usize] += 1;
+                }
+            }
+            Series::new_int(
+                Some(name.to_string()),
+                (0..ngroups).map(|p| Some(cnt[perm[p]])).collect(),
+            )
+        }
+        "sum" => {
+            let mut acc = vec![0f64; ngroups];
+            let mut any = vec![false; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    acc[g as usize] += v;
+                    any[g as usize] = true;
+                }
+            }
+            let out: Vec<Option<f64>> = (0..ngroups)
+                .map(|p| {
+                    let g = perm[p];
+                    if any[g] { Some(acc[g]) } else { Some(0.0) }
+                })
+                .collect();
+            Series::new_float(Some(name.to_string()), out)
+        }
+        "mean" => {
+            let mut sum = vec![0f64; ngroups];
+            let mut cnt = vec![0i64; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                {
+                    sum[g as usize] += v;
+                    cnt[g as usize] += 1;
+                }
+            }
+            let out: Vec<Option<f64>> = (0..ngroups)
+                .map(|p| {
+                    let g = perm[p];
+                    if cnt[g] > 0 {
+                        Some(sum[g] / cnt[g] as f64)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Series::new_float(Some(name.to_string()), out)
+        }
+        "min" => {
+            let mut acc = vec![f64::INFINITY; ngroups];
+            let mut has_real = vec![false; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                    && !v.is_nan()
+                {
+                    acc[g as usize] = f64::min(acc[g as usize], v);
+                    has_real[g as usize] = true;
+                }
+            }
+            let out: Vec<Option<f64>> = (0..ngroups)
+                .map(|p| {
+                    let g = perm[p];
+                    if has_real[g] { Some(acc[g]) } else { None }
+                })
+                .collect();
+            Series::new_float(Some(name.to_string()), out)
+        }
+        "max" => {
+            let mut acc = vec![f64::NEG_INFINITY; ngroups];
+            let mut has_real = vec![false; ngroups];
+            for i in 0..n {
+                let g = gids[i];
+                if let Some(v) = vals[i]
+                    && g >= 0
+                    && !v.is_nan()
+                {
+                    acc[g as usize] = f64::max(acc[g as usize], v);
+                    has_real[g as usize] = true;
+                }
+            }
+            let out: Vec<Option<f64>> = (0..ngroups)
+                .map(|p| {
+                    let g = perm[p];
+                    if has_real[g] { Some(acc[g]) } else { None }
+                })
+                .collect();
+            Series::new_float(Some(name.to_string()), out)
+        }
+        _ => unreachable!("agg pre-validated"),
+    }
+}
 
 impl DataFrame {
     /// 基于键列的哈希连接
@@ -310,6 +648,222 @@ impl DataFrame {
                 data: result_data,
             },
         )
+    }
+
+    // ---------- 8.88: typed 单趟分组聚合 ----------
+
+    /// 8.88: typed 单趟分组聚合（免键/值字符串化；旧 groupby_agg 保留兼容）。
+    /// by: 分组键列索引（Int/Float/Bool/String；其他 dtype → Err）；
+    /// agg: "sum"/"mean"/"count"/"min"/"max"；
+    /// dropna: None 键 → 不属于任何组 (True) / 合成一组 (False)；
+    /// sort: 是否按键排序（镜像 Python sorted；sort + float NaN 键或
+    /// sort + None 键 → Err，Python 回退）。
+    /// 返回 (typed 键 Series, 聚合结果帧)——键序即最终输出序，Python 端免
+    /// _groups 构建与重排。
+    pub fn groupby_agg_typed(
+        &self,
+        by: usize,
+        agg: &str,
+        dropna: bool,
+        sort: bool,
+    ) -> Result<(Series, DataFrame), String> {
+        if !matches!(agg, "sum" | "mean" | "count" | "min" | "max") {
+            return Err(format!("unsupported agg: {agg}"));
+        }
+        let n = self.data.first().map(|s| s.len()).unwrap_or(0);
+        if by >= self.data.len() {
+            return Err(format!("column index {by} out of range"));
+        }
+
+        let mut map: HashMap<GroupKeyValue, i64> = HashMap::new();
+        let mut order: Vec<GroupKeyValue> = Vec::new();
+        let mut gids: Vec<i64> = Vec::with_capacity(n);
+        let mut null_gid: i64 = -1;
+        let mut has_none = false;
+        let mut has_nan = false;
+
+        match &self.data[by].data {
+            ColumnData::Int(v) => {
+                for x in v.iter() {
+                    match x {
+                        Some(val) => {
+                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Int(*val)));
+                        }
+                        None => {
+                            has_none = true;
+                            if dropna {
+                                gids.push(-1);
+                            } else {
+                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                            }
+                        }
+                    }
+                }
+            }
+            ColumnData::Float(v) => {
+                for x in v.iter() {
+                    match x {
+                        Some(val) => {
+                            if val.is_nan() {
+                                has_nan = true;
+                            }
+                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Float(*val)));
+                        }
+                        None => {
+                            has_none = true;
+                            if dropna {
+                                gids.push(-1);
+                            } else {
+                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                            }
+                        }
+                    }
+                }
+            }
+            ColumnData::Bool(v) => {
+                for x in v.iter() {
+                    match x {
+                        Some(val) => {
+                            gids.push(group_gid(&mut map, &mut order, GroupKeyValue::Bool(*val)));
+                        }
+                        None => {
+                            has_none = true;
+                            if dropna {
+                                gids.push(-1);
+                            } else {
+                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                            }
+                        }
+                    }
+                }
+            }
+            ColumnData::String(v) => {
+                for x in v.iter() {
+                    match x {
+                        Some(val) => {
+                            gids.push(group_gid(
+                                &mut map,
+                                &mut order,
+                                GroupKeyValue::Str(val.clone()),
+                            ));
+                        }
+                        None => {
+                            has_none = true;
+                            if dropna {
+                                gids.push(-1);
+                            } else {
+                                gids.push(null_group_gid(&mut null_gid, &mut map, &mut order));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return Err("unsupported key dtype for groupby_agg_typed".to_string()),
+        }
+
+        if sort && (has_nan || has_none) {
+            return Err("sort=True with NaN/None keys: typed kernel unsupported".to_string());
+        }
+        if sort {
+            order.sort_by(|a, b| {
+                let lt = a.less_than(b);
+                let gt = b.less_than(a);
+                if lt && !gt {
+                    std::cmp::Ordering::Less
+                } else if gt && !lt {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            });
+        }
+
+        let ngroups = order.len();
+        // perm: 输出位置 → 原 gid（sort=True 时聚合状态按排序键序重排对齐；
+        // sort=False 时恒等）
+        let perm: Vec<usize> = if sort {
+            order
+                .iter()
+                .map(|k| map.get(k).copied().unwrap() as usize)
+                .collect()
+        } else {
+            (0..ngroups).collect()
+        };
+        let mut result_columns: Vec<String> = Vec::new();
+        let mut result_data: Vec<Series> = Vec::new();
+
+        for (col_idx, col_name) in self.columns.iter().enumerate() {
+            if col_idx == by {
+                continue;
+            }
+            let series = &self.data[col_idx];
+            let out: Series = match &series.data {
+                ColumnData::Int(vals) => agg_int_column(col_name, vals, &gids, agg, ngroups, &perm),
+                ColumnData::Float(vals) => {
+                    agg_float_column(col_name, vals, &gids, agg, ngroups, &perm)
+                }
+                _ => {
+                    return Err(format!(
+                        "column {col_name} dtype unsupported by groupby_agg_typed"
+                    ));
+                }
+            };
+            result_columns.push(col_name.clone());
+            result_data.push(out);
+        }
+
+        // 键 Series（typed；Null 组 → None）
+        let key_name = self.columns[by].clone();
+        let key_series: Series = match &self.data[by].data {
+            ColumnData::Int(_) => Series::new_int(
+                Some(key_name),
+                order
+                    .iter()
+                    .map(|k| match k {
+                        GroupKeyValue::Int(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            ColumnData::Float(_) => Series::new_float(
+                Some(key_name),
+                order
+                    .iter()
+                    .map(|k| match k {
+                        GroupKeyValue::Float(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            ColumnData::Bool(_) => Series::new_bool(
+                Some(key_name),
+                order
+                    .iter()
+                    .map(|k| match k {
+                        GroupKeyValue::Bool(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => Series::new_string(
+                Some(key_name),
+                order
+                    .iter()
+                    .map(|k| match k {
+                        GroupKeyValue::Str(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        };
+
+        Ok((
+            key_series,
+            DataFrame {
+                columns: result_columns,
+                data: result_data,
+            },
+        ))
     }
 
     // ---------- 简单查询（query 简化版） ----------

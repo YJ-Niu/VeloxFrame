@@ -74,6 +74,133 @@ impl DataFrame {
         Ok(Self { columns, data })
     }
 
+    /// 8.83: concat 快路径——所有帧须同列列表（顺序）+ 同列 dtype
+    /// （int64/float64/bool/object）；逐列 C 级 extend，列间 rayon 并行。
+    /// 校验失败返回 Err（Python 侧回退原路径）。
+    pub fn concat_frames(frames: &[DataFrame]) -> PyResult<DataFrame> {
+        if frames.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "concat_frames requires at least one frame",
+            ));
+        }
+        let first = &frames[0];
+        for f in frames.iter().skip(1) {
+            if f.columns != first.columns {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "concat_frames schema mismatch",
+                ));
+            }
+        }
+        let ncols = first.data.len();
+        let data: Vec<Series> = (0..ncols)
+            .into_par_iter()
+            .map(|i| {
+                let col: Vec<&Series> = frames.iter().map(|f| &f.data[i]).collect();
+                let d0 = col[0].dtype();
+                if !matches!(
+                    d0,
+                    DType::Int64 | DType::Float64 | DType::Bool | DType::Object
+                ) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "concat_frames unsupported dtype",
+                    ));
+                }
+                for s in col.iter().skip(1) {
+                    if s.dtype() != d0 {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "concat_frames dtype mismatch",
+                        ));
+                    }
+                }
+                Ok(Series::concat_all(&col))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(DataFrame {
+            columns: first.columns.clone(),
+            data,
+        })
+    }
+
+    /// 8.85: 行主序打包为小端字节缓冲。列 ∈ {int64, float64, bool} 且全列
+    /// 无 None 时：含任一 float64 列 → f64 提升打包（int/bool 转 f64），
+    /// 否则 i64 打包（bool → 0/1）。其他情形返回 Err，由 Python 侧回退。
+    pub fn to_flat_buffer_rowmajor(&self) -> Result<Vec<u8>, String> {
+        let n = self.nrows();
+        let k = self.data.len();
+        if n == 0 || k == 0 {
+            return Err("to_flat_buffer_rowmajor: empty frame".into());
+        }
+        let any_float = self
+            .data
+            .iter()
+            .any(|s| matches!(s.data, ColumnData::Float(_)));
+        for s in &self.data {
+            let has_none = match &s.data {
+                ColumnData::Int(v) => v.iter().any(|x| x.is_none()),
+                ColumnData::Float(v) => v.iter().any(|x| x.is_none()),
+                ColumnData::Bool(v) => v.iter().any(|x| x.is_none()),
+                _ => return Err("to_flat_buffer_rowmajor: unsupported column dtype".into()),
+            };
+            if has_none {
+                return Err("to_flat_buffer_rowmajor: None present".into());
+            }
+        }
+        let rows: Vec<Vec<u8>> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let mut row = vec![0u8; k * 8];
+                for (c, s) in self.data.iter().enumerate() {
+                    let off = c * 8;
+                    let bits: u64 = if any_float {
+                        match &s.data {
+                            ColumnData::Int(v) => (v[i].unwrap() as f64).to_bits(),
+                            ColumnData::Float(v) => v[i].unwrap().to_bits(),
+                            ColumnData::Bool(v) => f64::from(v[i].unwrap()).to_bits(),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match &s.data {
+                            ColumnData::Int(v) => v[i].unwrap() as u64,
+                            ColumnData::Bool(v) => v[i].unwrap() as u64,
+                            _ => unreachable!(),
+                        }
+                    };
+                    row[off..off + 8].copy_from_slice(&bits.to_le_bytes());
+                }
+                row
+            })
+            .collect();
+        let mut flat = Vec::with_capacity(n * k * 8);
+        for r in rows {
+            flat.extend(r);
+        }
+        Ok(flat)
+    }
+
+    /// 8.86: 分组 transform 多列（逐列调 Series::group_transform；输出帧列
+    /// 按 cols 顺序）。门控不满足时 Err，Python 侧回退逐组路径。
+    pub fn group_transform(
+        &self,
+        key: &Series,
+        cols: &[String],
+        op: &str,
+        dropna: bool,
+    ) -> Result<DataFrame, String> {
+        let mut data = Vec::with_capacity(cols.len());
+        for c in cols {
+            let i = self
+                .columns
+                .iter()
+                .position(|x| x == c)
+                .ok_or_else(|| format!("group_transform: missing column {}", c))?;
+            data.push(self.data[i].group_transform(key, op, dropna)?);
+        }
+        Ok(DataFrame {
+            columns: cols.to_vec(),
+            data,
+        })
+    }
+
     pub fn nrows(&self) -> usize {
         self.data.first().map(|s| s.len()).unwrap_or(0)
     }
@@ -259,6 +386,81 @@ pub(crate) fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, ascending: bool) -> st
 /// &str 比较器
 pub(crate) fn cmp_opt_str(a: Option<&str>, b: Option<&str>, ascending: bool) -> std::cmp::Ordering {
     cmp_opt_ord(a, b, ascending)
+}
+
+/// 8.84: None 位置由 na_first 独立决定（与 ascending 解耦，pandas na_position 语义）
+pub(crate) fn cmp_key_opt_ord<T: Ord + ?Sized>(
+    a: Option<&T>,
+    b: Option<&T>,
+    ascending: bool,
+    na_first: bool,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if ascending {
+                x.cmp(y)
+            } else {
+                y.cmp(x)
+            }
+        }
+        (Some(_), None) => {
+            if na_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (None, Some(_)) => {
+            if na_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// 8.84: NaN 视为普通值（partial_cmp → Equal，稳定排序保持相对顺序，与 Python 路径一致）
+pub(crate) fn cmp_key_opt_f64(
+    a: Option<f64>,
+    b: Option<f64>,
+    ascending: bool,
+    na_first: bool,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if ascending {
+                x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal)
+            }
+        }
+        (Some(_), None) => {
+            if na_first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (None, Some(_)) => {
+            if na_first {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+pub(crate) fn cmp_key_opt_str(
+    a: Option<&str>,
+    b: Option<&str>,
+    ascending: bool,
+    na_first: bool,
+) -> std::cmp::Ordering {
+    cmp_key_opt_ord(a, b, ascending, na_first)
 }
 
 /// 按索引列表收集 Series 中的元素，返回新的 Series

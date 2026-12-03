@@ -11,7 +11,7 @@ use pyo3::Py;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3::types::PyAnyMethods;
-use pyo3::types::{PyBool, PyBoolMethods, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBoolMethods, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 use rayon::prelude::*;
 
 use crate::core::dtype::{CategoricalData, ColumnData, DType};
@@ -718,6 +718,58 @@ impl PySeries {
     fn unique(&self, py: Python<'_>) -> Self {
         let inner = py.detach(|| self.inner.unique());
         PySeries { inner }
+    }
+
+    /// 8.83: concat 快路径（C 级 extend，无物化）。所有 series 须同 dtype
+    /// （int64/float64/bool；object 存储的混合原始值由 Python 侧走原路径）；
+    /// 结果 name 为 None（与 Python concat 语义一致）。
+    #[staticmethod]
+    fn concat_series(series_list: Vec<PySeries>) -> PyResult<Self> {
+        let ss: Vec<Series> = series_list.into_iter().map(|s| s.inner).collect();
+        if ss.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "concat_series requires at least one series",
+            ));
+        }
+        let d0 = ss[0].dtype();
+        if !matches!(
+            d0,
+            crate::core::dtype::DType::Int64
+                | crate::core::dtype::DType::Float64
+                | crate::core::dtype::DType::Bool
+        ) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "concat_series unsupported dtype",
+            ));
+        }
+        for s in ss.iter().skip(1) {
+            if s.dtype() != d0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "concat_series dtype mismatch",
+                ));
+            }
+        }
+        let refs: Vec<&Series> = ss.iter().collect();
+        Ok(PySeries {
+            inner: Series::concat_all(&refs),
+        })
+    }
+
+    /// 8.85: 打包为小端字节缓冲（int64/float64 无 None）；否则 Err 由 Python 回退。
+    fn to_flat_buffer<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py
+            .detach(|| self.inner.to_flat_buffer())
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// 8.86: 分组感知单趟 transform（key 为等长 Series）；门控不满足 Err 由 Python 回退。
+    fn group_transform(&self, key: &PySeries, op: &str, dropna: bool) -> PyResult<Self> {
+        let r = self
+            .inner
+            .group_transform(&key.inner, op, dropna)
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PySeries { inner: r })
     }
 
     fn nunique(&self, py: Python<'_>) -> usize {

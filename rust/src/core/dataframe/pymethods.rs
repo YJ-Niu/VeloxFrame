@@ -9,7 +9,7 @@
 use pyo3::IntoPyObject;
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rayon::prelude::*;
 
 use crate::core::dataframe::{DataFrame, FillValue, PyDataFrame};
@@ -138,6 +138,40 @@ impl PyDataFrame {
         let inner = py.detach(|| self.inner.tail(n));
         PyDataFrame { inner }
     }
+
+    /// 8.83: concat 快路径（C 级逐列 extend，无物化）。所有帧须同 schema +
+    /// 同列类型（Python 侧门控；校验失败返回 ValueError 供回退原路径）。
+    #[staticmethod]
+    fn concat_frames(frames: Vec<PyDataFrame>) -> PyResult<Self> {
+        let dfs: Vec<DataFrame> = frames.into_iter().map(|f| f.inner).collect();
+        Ok(PyDataFrame {
+            inner: DataFrame::concat_frames(&dfs)?,
+        })
+    }
+
+    /// 8.85: 行主序打包为小端字节缓冲（全数值列无 None）；否则 Err 由 Python 回退。
+    fn to_flat_buffer_rowmajor<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py
+            .detach(|| self.inner.to_flat_buffer_rowmajor())
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// 8.86: 分组感知 transform 多列；门控不满足 Err 由 Python 回退。
+    fn group_transform(
+        &self,
+        key: &PySeries,
+        cols: Vec<String>,
+        op: &str,
+        dropna: bool,
+    ) -> PyResult<Self> {
+        let r = self
+            .inner
+            .group_transform(&key.inner, &cols, op, dropna)
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PyDataFrame { inner: r })
+    }
+
     fn filter_rows(&self, py: Python<'_>, mask: Vec<bool>) -> PyResult<Self> {
         let inner = py.detach(|| self.inner.filter_rows(&mask))?;
         Ok(PyDataFrame { inner })
@@ -208,6 +242,22 @@ impl PyDataFrame {
     fn sort_values(&self, py: Python<'_>, by: Vec<usize>, ascending: bool) -> Self {
         let inner = py.detach(|| self.inner.sort_values(&by, ascending));
         PyDataFrame { inner }
+    }
+
+    /// 8.84: 多键排序，返回 (排序帧, 置换 perm)。by 项 = (列索引, ascending, na_first)。
+    fn sort_values_multi<'py>(
+        &self,
+        py: Python<'py>,
+        by: Vec<(usize, bool, bool)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (df, perm) = py.detach(|| self.inner.sort_values_multi(&by));
+        let df_obj = Py::new(py, PyDataFrame { inner: df })?;
+        let perm_list = PyList::new(py, perm)?;
+        let tuple = PyTuple::new(
+            py,
+            [df_obj.bind(py).clone().into_any(), perm_list.into_any()],
+        )?;
+        Ok(tuple.into_any())
     }
 
     /// 按索引排序 (ascending=true 保持原顺序，false 反转)
@@ -555,6 +605,24 @@ impl PyDataFrame {
     fn groupby_agg(&self, py: Python<'_>, by: usize, agg: &str) -> (Vec<String>, PyDataFrame) {
         let (keys, df) = py.detach(|| self.inner.groupby_agg(by, agg));
         (keys, PyDataFrame { inner: df })
+    }
+
+    /// 8.88: typed 单趟分组聚合（免键/值字符串化）。
+    /// agg: "sum"/"mean"/"count"/"min"/"max"；dropna/sort 镜像 Python 层语义。
+    /// 返回 (typed 键列表, 聚合帧)——键序即最终输出序；Err → Python 回退。
+    fn groupby_agg_typed<'py>(
+        &self,
+        py: Python<'py>,
+        by: usize,
+        agg: &str,
+        dropna: bool,
+        sort: bool,
+    ) -> PyResult<(Bound<'py, PyList>, PyDataFrame)> {
+        let (keys, df) = py
+            .detach(|| self.inner.groupby_agg_typed(by, agg, dropna, sort))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let list = keys.data.to_py_list(py);
+        Ok((list, PyDataFrame { inner: df }))
     }
 
     // ---------- 透视与逆透视 ----------

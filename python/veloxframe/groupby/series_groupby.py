@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict
 # 懒加载代理：避免循环导入
 # ---------------------------------------------------------------------------
 import importlib as _importlib
+import os
 
 
 if TYPE_CHECKING:
@@ -57,12 +58,32 @@ class SeriesGroupBy:
         self._squeeze = squeeze
         self._observed = observed
         self._dropna = dropna
-        self._groups = self._compute_groups()
+        # 8.87: _groups 惰性构造（首次访问构造并缓存；transform 快路径等
+        # 免 _by_key 循环）
+        self.__dict__["_groups_cache"] = None
 
     def _compute_groups(self) -> dict:
         """计算分组（列表推导式优化版）。"""
         values = self._s.values
-        keys = [self._by_key(i, v) for i, v in enumerate(values)]
+        # 8.87: by Series / 多 Series 模式提升 .values 物化（原 _by_key 每行
+        # 调 .values → O(n²) 物化）；其他模式仍走 _by_key
+        by = self._by
+        n = len(values)
+        if isinstance(by, Series):
+            by_values = by.values
+            keys = [by_values[i] if i < len(by_values) else None for i in range(n)]
+        elif isinstance(by, list) and all(isinstance(x, Series) for x in by):
+            bys_values = [x.values for x in by]
+            if len(bys_values) == 1:
+                bv = bys_values[0]
+                keys = [bv[i] if i < len(bv) else None for i in range(n)]
+            else:
+                keys = [
+                    tuple(bv[i] if i < len(bv) else None for bv in bys_values)
+                    for i in range(n)
+                ]
+        else:
+            keys = [self._by_key(i, v) for i, v in enumerate(values)]
         # 使用 dict.setdefault + enumerate 一步构建分组，避免 if/else 嵌套
         groups: dict = {}
         for i, (v, key) in enumerate(zip(values, keys)):
@@ -70,6 +91,15 @@ class SeriesGroupBy:
                 continue
             groups.setdefault(key, []).append((i, v))
         return groups
+
+    @property
+    def _groups(self) -> dict:
+        """8.87: 惰性分组映射（首次访问构造并缓存）。"""
+        g = self.__dict__.get("_groups_cache")
+        if g is None:
+            g = self._compute_groups()
+            self.__dict__["_groups_cache"] = g
+        return g
 
     def _by_key(self, i: int, v) -> Any:
         """获取分组键。"""
@@ -1211,6 +1241,55 @@ class SeriesGroupBy:
                         result[pos] = j
                 return Series(result, name=self._s.name, index=self._s._index)
             if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
+                # 8.87: Rust 单趟分组状态内核（8.86 DGB 同内核；语义镜像逐组
+                # S 内核）。门控：无 args/kwargs（periods=1）+ 目标 Series
+                # int64/float64 + by Series（或 scalar by 单组）；不满足回退
+                # 下方逐组路径；env VF_DISABLE_GROUP_TRANSFORM_KERNEL 供电池
+                # A/B 差分
+                if (
+                    not args
+                    and not kwargs
+                    and self._s._dtype_str in ("int64", "float64")
+                    and not os.environ.get("VF_DISABLE_GROUP_TRANSFORM_KERNEL")
+                ):
+                    r = None
+                    if (
+                        isinstance(self._by, Series)
+                        and len(self._by) == len(self._s)
+                    ):
+                        try:
+                            r = self._s._inner.group_transform(
+                                self._by._inner, func, self._dropna
+                            )
+                        except ValueError:
+                            r = None
+                    elif (
+                        self._by is not None
+                        and not callable(self._by)
+                        and not isinstance(self._by, (list, tuple, Series))
+                    ):
+                        # scalar by = 单组 → 与整列操作等价
+                        if func == "cumsum":
+                            r = self._s.cumsum()._inner
+                        elif func == "cumprod":
+                            r = self._s.cumprod()._inner
+                        elif func == "cummin":
+                            r = self._s.cummin()._inner
+                        elif func == "cummax":
+                            r = self._s.cummax()._inner
+                        elif func == "diff":
+                            r = self._s.diff()._inner
+                        elif func == "shift":
+                            r = self._s.shift()._inner
+                        else:  # pct_change
+                            r = self._s.pct_change()._inner
+                    if r is not None:
+                        dtype_str = (
+                            "float64" if func == "pct_change" else self._s._dtype_str
+                        )
+                        return Series._from_inner(
+                            r, self._s._index, dtype_str=dtype_str
+                        )
                 # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 result = [None] * len(self._s)
                 for key, items in self._groups.items():
