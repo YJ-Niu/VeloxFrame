@@ -530,114 +530,10 @@ pub(crate) fn agg_float_column(
 }
 
 impl DataFrame {
-    /// 基于键列的哈希连接
-    /// left_on/right_on: 左右表的键列索引
-    /// how: "inner"=内连接, "left"=左连接, "right"=右连接, "outer"=外连接
-    pub fn merge(
-        &self,
-        right: &DataFrame,
-        left_on: usize,
-        right_on: usize,
-        how: &str,
-    ) -> DataFrame {
-        let n_left = self.data.first().map(|s| s.len()).unwrap_or(0);
-        let n_right = right.data.first().map(|s| s.len()).unwrap_or(0);
-
-        // 构建 right 表的键到行索引的映射
-        let mut right_map: HashMap<String, Vec<usize>> = HashMap::new();
-        if let Some(right_key_col) = right.data.get(right_on) {
-            for i in 0..n_right {
-                let key = right_key_col.get_str_at(i);
-                right_map.entry(key).or_default().push(i);
-            }
-        }
-
-        // 左表键列
-        let left_key_col = self.data.get(left_on);
-
-        // 收集匹配的行对 (左行索引, 右行索引)
-        // 左表无匹配时右索引为 None；右表无匹配时左索引为 usize::MAX
-        let mut matched: Vec<(usize, Option<usize>)> = Vec::new();
-        let mut right_matched: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-        if let Some(lkc) = left_key_col {
-            for i in 0..n_left {
-                let key = lkc.get_str_at(i);
-                if let Some(right_indices) = right_map.get(&key) {
-                    for &j in right_indices {
-                        matched.push((i, Some(j)));
-                        right_matched.insert(j);
-                    }
-                } else if how == "left" || how == "outer" {
-                    matched.push((i, None));
-                }
-            }
-        }
-
-        // 右连接/外连接：补充未匹配的右表行
-        if how == "right" || how == "outer" {
-            for j in 0..n_right {
-                if !right_matched.contains(&j) {
-                    // usize::MAX 表示左表无匹配
-                    matched.push((usize::MAX, Some(j)));
-                }
-            }
-        }
-
-        // 构建结果列
-        let mut result_columns: Vec<String> = Vec::new();
-        let mut result_data: Vec<Series> = Vec::new();
-
-        // 左表所有列（保留全部列，主流库 风格）
-        for (col_idx, col_name) in self.columns.iter().enumerate() {
-            result_columns.push(col_name.clone());
-            let series = &self.data[col_idx];
-            let mut values: Vec<Option<String>> = Vec::with_capacity(matched.len());
-            for &(li, _) in &matched {
-                if li != usize::MAX && li < n_left {
-                    let val = series.get_str_at(li);
-                    values.push(if val.is_empty() { None } else { Some(val) });
-                } else {
-                    values.push(None);
-                }
-            }
-            // 统一转为 String 列（保持原列名）
-            result_data.push(Series::from_options_string(col_name.clone(), &values));
-        }
-
-        // 右表列（跳过键列以避免重复）
-        for (col_idx, col_name) in right.columns.iter().enumerate() {
-            if col_idx == right_on {
-                continue;
-            }
-            result_columns.push(col_name.clone());
-            let series = &right.data[col_idx];
-            let mut values: Vec<Option<String>> = Vec::with_capacity(matched.len());
-            for &(_, rj) in &matched {
-                if let Some(j) = rj {
-                    if j < n_right {
-                        let val = series.get_str_at(j);
-                        values.push(if val.is_empty() { None } else { Some(val) });
-                    } else {
-                        values.push(None);
-                    }
-                } else {
-                    values.push(None);
-                }
-            }
-            result_data.push(Series::from_options_string(col_name.clone(), &values));
-        }
-
-        DataFrame {
-            columns: result_columns,
-            data: result_data,
-        }
-    }
-
     /// 基于键列的哈希连接（保类型版）
     ///
-    /// 与 [Self::merge] 的匹配逻辑相同，但输出列直接从源 Series 按行索引
-    /// gather（保留 Int/Float/Bool/String/Categorical 原始类型），
+    /// 输出列直接从源 Series 按行索引 gather（保留
+    /// Int/Float/Bool/String/Categorical 原始类型），
     /// 避免字符串中转导致的类型丢失。
     pub fn merge_typed(
         &self,
@@ -892,21 +788,6 @@ impl DataFrame {
             },
         ))
     }
-
-    // ---------- 简单查询（query 简化版） ----------
-
-    /// 按列比较标量过滤行
-    /// col_idx: 列索引
-    /// op: ">" / "<" / ">=" / "<=" / "==" / "!="
-    /// value: 比较值
-    pub fn query_filter(&self, col_idx: usize, op: &str, value: f64) -> DataFrame {
-        if col_idx >= self.data.len() {
-            return DataFrame::new_empty();
-        }
-        let mask = self.data[col_idx].compare_scalar(op, value);
-        self.filter_rows(&mask)
-            .unwrap_or_else(|_| DataFrame::new_empty())
-    }
 }
 
 // ---------- 8.90: SGB 单列 typed 分组聚合 ----------
@@ -1050,7 +931,9 @@ pub fn value_counts_typed(
 ) -> Result<(Series, Series), String> {
     let (order, counts) = match &col.data {
         ColumnData::Int(vals) => int_value_counts(vals, dropna, col)?,
-        ColumnData::Float(_) | ColumnData::Bool(_) => {
+        ColumnData::Float(_) | ColumnData::Bool(_) | ColumnData::String(_) => {
+            // 8.92: str 列走共享键趟（None 缺失值原生支持；dropna=False → 单个
+            // Null 组置末）
             let (gids, order, _perm) = groupby_key_gids(col, dropna, false)?;
             let ngroups = order.len();
             let mut cnt = vec![0i64; ngroups];
@@ -1082,7 +965,9 @@ pub fn value_counts_typed(
     let out_counts: Vec<Option<i64>> = pairs.iter().map(|&(_, c)| Some(c)).collect();
     Ok((
         groupby_key_series(col, &sorted_order),
-        Series::new_int(Some("count".to_string()), out_counts),
+        // 8.92: 结果 name 从源列传播（pandas value_counts 语义；原写死
+        // "count" 需 Python 层覆盖，零穿越后由 inner 直接携带）
+        Series::new_int(col.name().map(|s| s.to_string()), out_counts),
     ))
 }
 

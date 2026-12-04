@@ -982,11 +982,9 @@ class SeriesGroupBy:
                 rust_keys, rust_vals = self._s._inner.groupby_agg_series_typed(
                     self._by._inner, func, self._dropna, True
                 )
-                # typed 内核输出已是正确类型（int 列 sum/min/max/count → int，
-                # mean → float），免旧字符串内核的 f64→int 还原扫描
-                return Series(
-                    list(rust_vals), index=list(rust_keys), name=self._s.name
-                )
+                # 8.92: 值列 Rust 侧构造 typed Series（零穿越：name/dtype
+                # 由 inner 携带），免 list 往返 + dtype 重检测
+                return Series._from_inner(rust_vals, index=list(rust_keys))
             except Exception:
                 pass
 
@@ -1020,49 +1018,35 @@ class SeriesGroupBy:
                             True,
                         )
                     )
-                    return Series(
-                        list(rust_vals), index=list(rust_keys), name=self._s.name
-                    )
+                    return Series._from_inner(rust_vals, index=list(rust_keys))
                 except Exception:
                     pass
 
         # 快路径②：其他 by 模式（callable/level/list/标量）→ 旧字符串内核
         # （仅支持内置聚合名，不支持 callable）。键构造走 _all_keys O(n)
-        # （原逐行 _by_key 在 by=Series 模式下每行物化整列 = O(n²)）
-        if isinstance(func, str) and func not in ("quantile", "all", "any") and not args and not kwargs and self._sort:
+        # （原逐行 _by_key 在 by=Series 模式下每行物化整列 = O(n²)）。
+        # 8.92: 门控收窄为内核支持的 11 类聚合（size/nunique/idxmin/idxmax/
+        # nth/sem 等 → 下方 Python 路径——旧内核对这些返回全缺失，修复该
+        # 潜在 bug）；内核输出 typed Series（int 列 + int 保持聚合 → int64，
+        # dtype 对齐快路径①），免旧 f64→int 还原扫描（该代码为死代码：
+        # 内核此前只返回 f64，all_int 恒 False）。
+        if (
+            isinstance(func, str)
+            and func in (
+                "sum", "mean", "count", "min", "max", "median", "std",
+                "var", "prod", "first", "last",
+            )
+            and not args
+            and not kwargs
+            and self._sort
+        ):
             try:
-                values = self._s.values
                 keys_list = self._all_keys()
                 if all(k is not None for k in keys_list):
                     rust_keys, rust_vals = self._s._inner.groupby_agg_series(
                         list(keys_list), func
                     )
-                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 主流库 dtype）
-                    all_int = all(
-                        isinstance(v, int) and not isinstance(v, bool)
-                        for v in values
-                        if v is not None
-                    )
-                    keep_int = func in (
-                        "sum", "min", "max", "first", "last", "count", "prod", "size",
-                    )
-                    rust_keys_list = list(rust_keys)
-                    rust_vals_list = []
-                    for v in rust_vals:
-                        if v is None:
-                            rust_vals_list.append(None)
-                        elif (
-                            all_int
-                            and keep_int
-                            and isinstance(v, float)
-                            and v == int(v)
-                        ):
-                            rust_vals_list.append(int(v))
-                        else:
-                            rust_vals_list.append(v)
-                    return Series(
-                        rust_vals_list, index=rust_keys_list, name=self._s.name
-                    )
+                    return Series._from_inner(rust_vals, index=list(rust_keys))
             except Exception:
                 pass
 

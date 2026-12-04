@@ -302,57 +302,6 @@ impl Series {
 
     // ---------- 去重 ----------
 
-    /// 去重：依据 ``keep`` 策略保留重复值的代表行。
-    ///
-    /// - ``keep="first"``：保留每个值首次出现的位置（None 视为同一值，仅保留首个）。
-    /// - ``keep="last"``：保留每个值末次出现的位置。
-    /// - ``keep=False``（任意大小写形式或字面量 "False"）：删除所有重复值，
-    ///   仅保留在整列中出现次数恰好为 1 的行。
-    ///
-    /// 实现细节：
-    /// - Int64：使用 :struct:`HashSet<Option<i64>>`。
-    /// - Float64：使用 :struct:`HashSet<Option<u64>>`（基于 f64::to_bits，确保
-    ///   ``-0.0 == +0.0`` 且 NaN 视作同一值）。
-    /// - Bool：使用 :struct:`HashSet<Option<bool>>`。
-    /// - String：使用 :struct:`HashSet<Option<String>>`（按字符串内容比较）。
-    /// - Categorical：基于 codes 去重，categories 保持原样。
-    ///
-    /// 不支持的 ``keep`` 值将默认按 ``"first"`` 处理。
-    pub fn drop_duplicates(&self, keep: &str) -> Series {
-        let n = self.len();
-        if n == 0 {
-            return self.clone();
-        }
-
-        // 解析 keep 参数（大小写不敏感）
-        let keep_lower = keep.to_ascii_lowercase();
-        // 0 = first, 1 = last, 2 = False（全部删除重复值）
-        let mode: u8 = match keep_lower.as_str() {
-            "first" => 0,
-            "last" => 1,
-            "false" => 2,
-            _ => 0,
-        };
-
-        let mask: Vec<bool> = match &self.data {
-            ColumnData::Int(v) => dup_mask(v, mode, |x| *x),
-            ColumnData::Float(v) => {
-                // 用 to_bits 将 f64 转为 u64，确保 -0.0/+0.0 与 NaN 行为一致
-                dup_mask(v, mode, |x| x.map(|f| f.to_bits()))
-            }
-            ColumnData::Bool(v) => dup_mask(v, mode, |x| *x),
-            ColumnData::String(v) => {
-                // String 需要克隆才能放入 HashSet；这里用 Option<String> 作为 key
-                let owned: Vec<Option<String>> = v.to_vec();
-                dup_mask(&owned, mode, |x| x.clone())
-            }
-            ColumnData::Categorical(c) => dup_mask(&c.codes, mode, |x| *x),
-        };
-
-        // 用 mask 过滤原 Series
-        self.filter(&mask)
-    }
-
     /// 重复值标记：返回与 self 等长的 ``Vec<bool>``，``true`` 表示该位置为重复。
     ///
     /// 与 :meth:`drop_duplicates` 互补：``duplicated`` 标记的是 *被丢弃* 的行。
@@ -407,7 +356,7 @@ impl Series {
         }
     }
 
-    /// 与 :meth:`drop_duplicates` 等价，但额外返回被保留行的原始位置索引。
+    /// 去重并额外返回被保留行的原始位置索引。
     ///
     /// 用于让 Python 层跳过二次 mask 计算，直接通过 indices 构建新索引，
     /// 消除 Python 循环重建 mask 的开销（drop_duplicates 的主要瓶颈）。
@@ -963,114 +912,6 @@ mod tests {
         if let ColumnData::Int(v) = &r.data {
             assert_eq!(v[0], None);
             assert_eq!(v[1], None);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_first() {
-        let s = Series::new_int(None, vec![Some(1), Some(2), Some(1), Some(3), Some(2)]);
-        let r = s.drop_duplicates("first");
-        if let ColumnData::Int(v) = &r.data {
-            // 保留首次出现：1, 2, 3
-            assert_eq!(v, &vec![Some(1), Some(2), Some(3)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_last() {
-        let s = Series::new_int(None, vec![Some(1), Some(2), Some(1), Some(3), Some(2)]);
-        let r = s.drop_duplicates("last");
-        if let ColumnData::Int(v) = &r.data {
-            // 保留末次出现：1, 3, 2
-            assert_eq!(v, &vec![Some(1), Some(3), Some(2)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_false() {
-        let s = Series::new_int(None, vec![Some(1), Some(2), Some(1), Some(3), Some(2)]);
-        let r = s.drop_duplicates("False");
-        if let ColumnData::Int(v) = &r.data {
-            // 仅保留出现一次的：3
-            assert_eq!(v, &vec![Some(3)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_with_none_first() {
-        let s = Series::new_int(None, vec![Some(1), None, Some(2), None, Some(1)]);
-        let r = s.drop_duplicates("first");
-        if let ColumnData::Int(v) = &r.data {
-            // None 视为同一值，仅保留首个：1, None, 2
-            assert_eq!(v, &vec![Some(1), None, Some(2)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_float() {
-        let s = Series::new_float(None, vec![Some(1.5), Some(2.0), Some(1.5), Some(3.0)]);
-        let r = s.drop_duplicates("first");
-        if let ColumnData::Float(v) = &r.data {
-            assert_eq!(v, &vec![Some(1.5), Some(2.0), Some(3.0)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_bool() {
-        let s = Series::new_bool(None, vec![Some(true), Some(false), Some(true)]);
-        let r = s.drop_duplicates("first");
-        if let ColumnData::Bool(v) = &r.data {
-            assert_eq!(v, &vec![Some(true), Some(false)]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_string() {
-        let s = Series::new_string(
-            None,
-            vec![
-                Some("a".to_string()),
-                Some("b".to_string()),
-                Some("a".to_string()),
-            ],
-        );
-        let r = s.drop_duplicates("first");
-        if let ColumnData::String(v) = &r.data {
-            assert_eq!(v, &vec![Some("a".to_string()), Some("b".to_string())]);
-        } else {
-            panic!("dtype 错误");
-        }
-    }
-
-    #[test]
-    fn test_drop_duplicates_categorical() {
-        let s = Series::new_categorical(
-            None,
-            vec!["low".to_string(), "mid".to_string(), "high".to_string()],
-            vec![Some(0), Some(1), Some(0), Some(2), Some(1)],
-            false,
-        );
-        let r = s.drop_duplicates("first");
-        // codes 0, 1, 2 各保留首个 → 长度 3
-        assert_eq!(r.len(), 3);
-        if let ColumnData::Categorical(c) = &r.data {
-            assert_eq!(c.codes[0], Some(0));
-            assert_eq!(c.codes[1], Some(1));
-            assert_eq!(c.codes[2], Some(2));
         } else {
             panic!("dtype 错误");
         }

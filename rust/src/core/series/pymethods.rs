@@ -772,10 +772,6 @@ impl PySeries {
         Ok(PySeries { inner: r })
     }
 
-    fn nunique(&self, py: Python<'_>) -> usize {
-        py.detach(|| self.inner.nunique())
-    }
-
     // ---------- Categorical 访问器 ----------
 
     fn cat_categories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1114,6 +1110,7 @@ impl PySeries {
     }
 
     /// 值计数: 返回 ([values], [counts])，Python 层再转 Series
+    #[pyo3(signature = (sort=true, ascending=false))]
     fn value_counts<'py>(
         &self,
         py: Python<'py>,
@@ -1181,33 +1178,6 @@ impl PySeries {
             inner: Series::new_string(self.inner.name.clone(), reprs),
         };
         Ok((inner, objs))
-    }
-
-    /// 单次遍历同时完成 ``apply(type)`` + ``type`` 名计数。
-    ///
-    /// 返回 ``(inner, out_list, names_list, counts_list)``：
-    /// - ``inner``：``_Series``（Rust PySeries），与 :meth:`apply_type` 返回的 inner 一致，
-    ///   存储为类型 repr 字符串（``"<class 'int'>"`` 等），供 Python 层快速构造返回 Series
-    ///   而无需二次推断 dtype；
-    /// - ``out_list``：list，每个元素是对应的 Python type 对象（None 处为 ``None``），
-    ///   与 :meth:`apply_type` 返回的 out 一致；
-    /// - ``names_list``：``list[str]``，按 count 降序、名字升序排好（仅非 None 的类型）；
-    /// - ``counts_list``：``list[int]``，与 ``names_list`` 等长，对应计数。
-    #[allow(clippy::type_complexity)] // Python 暴露层需要四元组，不适合再拆分
-    fn apply_type_with_counts<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
-        let (inner_any, out_any, type_names, counts) = self.inner.apply_type_with_counts(py)?;
-        let names_list = pyo3::types::PyList::new(py, type_names.iter().map(|s| s.as_str()))?;
-        let counts_list = pyo3::types::PyList::new(py, counts.iter().copied())?;
-        // Bound<'_, T> → Py<PyAny>：into_any().unbind()
-        Ok((
-            inner_any,
-            out_any,
-            names_list.into_any().unbind(),
-            counts_list.into_any().unbind(),
-        ))
     }
 
     /// 仅统计各元素的 Python type 名称计数（不生成任何 PyObject），
@@ -1386,24 +1356,6 @@ impl PySeries {
         Ok(list)
     }
 
-    fn rolling_quantile<'py>(
-        &self,
-        py: Python<'py>,
-        window: usize,
-        min_periods: Option<usize>,
-        q: f64,
-    ) -> PyResult<Bound<'py, PyList>> {
-        let result = py.detach(|| self.inner.rolling_quantile(window, min_periods, q));
-        let list = PyList::empty(py);
-        for v in result {
-            match v {
-                Some(val) => list.append(val)?,
-                None => list.append(py.None())?,
-            }
-        }
-        Ok(list)
-    }
-
     fn expanding_quantile<'py>(
         &self,
         py: Python<'py>,
@@ -1411,23 +1363,6 @@ impl PySeries {
         q: f64,
     ) -> PyResult<Bound<'py, PyList>> {
         let result = py.detach(|| self.inner.expanding_quantile(min_periods, q));
-        let list = PyList::empty(py);
-        for v in result {
-            match v {
-                Some(val) => list.append(val)?,
-                None => list.append(py.None())?,
-            }
-        }
-        Ok(list)
-    }
-
-    fn rolling_sem<'py>(
-        &self,
-        py: Python<'py>,
-        window: usize,
-        min_periods: Option<usize>,
-    ) -> PyResult<Bound<'py, PyList>> {
-        let result = py.detach(|| self.inner.rolling_sem(window, min_periods));
         let list = PyList::empty(py);
         for v in result {
             match v {
@@ -1488,42 +1423,6 @@ impl PySeries {
         Ok(list)
     }
 
-    // ---------- 指数加权 ----------
-
-    fn ewm_mean<'py>(
-        &self,
-        py: Python<'py>,
-        alpha: f64,
-        min_periods: Option<usize>,
-    ) -> PyResult<Bound<'py, PyList>> {
-        let result = py.detach(|| self.inner.ewm_mean(alpha, min_periods));
-        let list = PyList::empty(py);
-        for v in result {
-            match v {
-                Some(val) => list.append(val)?,
-                None => list.append(py.None())?,
-            }
-        }
-        Ok(list)
-    }
-
-    fn ewm_sum<'py>(
-        &self,
-        py: Python<'py>,
-        alpha: f64,
-        min_periods: Option<usize>,
-    ) -> PyResult<Bound<'py, PyList>> {
-        let result = py.detach(|| self.inner.ewm_sum(alpha, min_periods));
-        let list = PyList::empty(py);
-        for v in result {
-            match v {
-                Some(val) => list.append(val)?,
-                None => list.append(py.None())?,
-            }
-        }
-        Ok(list)
-    }
-
     fn rolling_min<'py>(
         &self,
         py: Python<'py>,
@@ -1558,62 +1457,12 @@ impl PySeries {
         Ok(list)
     }
 
-    // ---------- 日期时间方法 ----------
-
-    fn dt_year(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_year());
-        PySeries { inner }
-    }
-
-    fn dt_month(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_month());
-        PySeries { inner }
-    }
-
-    fn dt_day(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_day());
-        PySeries { inner }
-    }
-
-    fn dt_hour(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_hour());
-        PySeries { inner }
-    }
-
-    fn dt_minute(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_minute());
-        PySeries { inner }
-    }
-
-    fn dt_second(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_second());
-        PySeries { inner }
-    }
-
-    fn dt_dayofweek(&self, py: Python<'_>) -> Self {
-        let inner = py.detach(|| self.inner.dt_dayofweek());
-        PySeries { inner }
-    }
-
     // ---------- 插值 / 采样 / 重采样 ----------
 
     /// 线性插值填充 None
     fn interpolate(&self, py: Python<'_>, method: &str, limit: Option<usize>) -> Self {
         let method_owned = method.to_string();
         let inner = py.detach(|| self.inner.interpolate(&method_owned, limit));
-        PySeries { inner }
-    }
-
-    /// 随机采样
-    fn sample(
-        &self,
-        py: Python<'_>,
-        n: Option<usize>,
-        frac: Option<f64>,
-        replace: bool,
-        seed: Option<u64>,
-    ) -> Self {
-        let inner = py.detach(|| self.inner.sample(n, frac, replace, seed));
         PySeries { inner }
     }
 
@@ -1637,25 +1486,26 @@ impl PySeries {
     // ---------- SeriesGroupBy 聚合 ----------
 
     /// 按字符串列表分组聚合
-    /// 返回 (group_keys, agg_values)
+    /// 返回 (group_keys, typed 聚合值 Series) — 8.92: 值列 Rust 侧构造
+    /// （零穿越，dtype/name 由 inner 携带）
     fn groupby_agg_series<'py>(
         &self,
         py: Python<'py>,
         by: Vec<String>,
         agg: &str,
-    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    ) -> PyResult<(Bound<'py, PyList>, Py<PySeries>)> {
         let agg_owned = agg.to_string();
         let (keys, vals) = py.detach(|| self.inner.groupby_agg_series(&by, &agg_owned));
         let keys_list = PyList::new(py, keys.iter().map(|s| s.as_str()))?;
-        let vals_list = PyList::new(py, vals.iter().map(|v| v.into_pyobject(py).ok()))?;
-        Ok((keys_list, vals_list))
+        let vals_series = Py::new(py, PySeries { inner: vals })?;
+        Ok((keys_list, vals_series))
     }
 
     /// 8.90: typed 单趟单列分组聚合（共享 8.88 DGB 内核路径，免键/值字符串化）。
     /// agg: "sum"/"mean"/"count"/"min"/"max"；self 为值列、keys 为键列。
     /// None/NaN 键：dropna → 不入组 / 否则合成一组（排序置末）。
-    /// 返回 (typed 键列表, typed 值列表)；Err（键/值 dtype 不支持、长度
-    /// 不等）→ Python 回退。
+    /// 返回 (typed 键列表, typed 值 Series) — 8.92: 值列零穿越（name/dtype
+    /// 由 inner 携带）；Err（键/值 dtype 不支持、长度不等）→ Python 回退。
     fn groupby_agg_series_typed<'py>(
         &self,
         py: Python<'py>,
@@ -1663,7 +1513,7 @@ impl PySeries {
         agg: &str,
         dropna: bool,
         sort: bool,
-    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    ) -> PyResult<(Bound<'py, PyList>, Py<PySeries>)> {
         let (ks, vs) = py
             .detach(|| {
                 crate::core::dataframe::merge::groupby_agg_series_typed(
@@ -1676,15 +1526,15 @@ impl PySeries {
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let keys_list = ks.data.to_py_list(py);
-        let vals_list = vs.data.to_py_list(py);
-        Ok((keys_list, vals_list))
+        let vals_series = Py::new(py, PySeries { inner: vs })?;
+        Ok((keys_list, vals_series))
     }
 
     /// 8.91: typed 单趟分组 std/var（Welford 单趟，共享 8.90 键趟；
     /// 数值稳定，精度等级对齐 numpy/pandas）。
     /// kind: "std"/"var"；ddof >= 0；skipna=False → 含缺失值的组 → 缺失。
-    /// self 为值列、keys 为键列。返回 (typed 键列表, typed 值列表)；Err
-    /// （键/值 dtype 不支持、长度不等）→ Python 回退。
+    /// self 为值列、keys 为键列。返回 (typed 键列表, typed 值 Series)
+    /// — 8.92: 值列零穿越；Err（键/值 dtype 不支持、长度不等）→ Python 回退。
     #[allow(clippy::too_many_arguments)]
     fn groupby_agg_series_std_var<'py>(
         &self,
@@ -1695,7 +1545,7 @@ impl PySeries {
         skipna: bool,
         dropna: bool,
         sort: bool,
-    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    ) -> PyResult<(Bound<'py, PyList>, Py<PySeries>)> {
         let (ks, vs) = py
             .detach(|| {
                 crate::core::dataframe::merge::groupby_agg_series_std_var(
@@ -1710,20 +1560,21 @@ impl PySeries {
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let keys_list = ks.data.to_py_list(py);
-        let vals_list = vs.data.to_py_list(py);
-        Ok((keys_list, vals_list))
+        let vals_series = Py::new(py, PySeries { inner: vs })?;
+        Ok((keys_list, vals_series))
     }
 
-    /// 8.91: typed value_counts（单趟计数 + 按计数稳定排序；dropna=True
-    /// 排除 None/NaN 对齐 pandas；并列保持首现顺序）。
-    /// 返回 (typed 值列表, count i64 列表)；Err（dtype 不支持）→ Python 回退。
+    /// 8.91/8.92: typed value_counts（单趟计数 + 按计数稳定排序；dropna=True
+    /// 排除缺失值对齐 pandas；并列保持首现顺序；8.92: str 列支持）。
+    /// 返回 (typed 值列表, count typed Series) — 计数列零穿越（name 从源列
+    /// 传播）；Err（dtype 不支持）→ Python 回退。
     fn value_counts_typed<'py>(
         &self,
         py: Python<'py>,
         sort: bool,
         ascending: bool,
         dropna: bool,
-    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+    ) -> PyResult<(Bound<'py, PyList>, Py<PySeries>)> {
         let (vs, cs) = py
             .detach(|| {
                 crate::core::dataframe::merge::value_counts_typed(
@@ -1735,8 +1586,8 @@ impl PySeries {
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let vals_list = vs.data.to_py_list(py);
-        let counts_list = cs.data.to_py_list(py);
-        Ok((vals_list, counts_list))
+        let counts_series = Py::new(py, PySeries { inner: cs })?;
+        Ok((vals_list, counts_series))
     }
 
     // ---------- 批量聚合（一次遍历多聚合） ----------
@@ -1747,21 +1598,6 @@ impl PySeries {
         let result = py.detach(|| self.inner.batch_agg(&aggs));
         let list = PyList::new(py, result.iter().map(|v| v.into_pyobject(py).ok()))?;
         Ok(list)
-    }
-
-    // ---------- 简单表达式过滤（query 简化版） ----------
-
-    /// 简单比较过滤：列 op 标量
-    /// op: ">" / "<" / ">=" / "<=" / "==" / "!="
-    fn compare_scalar<'py>(
-        &self,
-        py: Python<'py>,
-        op: &str,
-        value: f64,
-    ) -> PyResult<Bound<'py, PyList>> {
-        let op_owned = op.to_string();
-        let mask = py.detach(|| self.inner.compare_scalar(&op_owned, value));
-        PyList::new(py, mask.iter().copied())
     }
 
     // ---------- 替换 / 差分 / 去重 / 合并（ops_extra） ----------
@@ -1793,29 +1629,12 @@ impl PySeries {
         PySeries { inner }
     }
 
-    /// 去重：依据 ``keep`` 策略保留重复值的代表行。
-    /// - keep="first"：保留首次出现（默认）
-    /// - keep="last"：保留末次出现
-    /// - keep=False：删除所有重复值，仅保留唯一值
-    fn drop_duplicates(&self, py: Python<'_>, keep: &str) -> Self {
-        let keep_owned = keep.to_string();
-        let inner = py.detach(|| self.inner.drop_duplicates(&keep_owned));
-        PySeries { inner }
-    }
-
     /// 与 drop_duplicates 等价，但额外返回被保留行的原始位置索引，
     /// 让 Python 层跳过二次 mask 计算与循环重建索引。
     fn drop_duplicates_with_index(&self, py: Python<'_>, keep: &str) -> (Self, Vec<usize>) {
         let keep_owned = keep.to_string();
         let (inner, indices) = py.detach(|| self.inner.drop_duplicates_with_index(&keep_owned));
         (PySeries { inner }, indices)
-    }
-
-    /// 重复值标记：返回与 self 等长的 bool Vec，``true`` 表示该位置为重复行。
-    /// 与 :meth:`drop_duplicates` 互补（标记的是被丢弃的行）。
-    fn duplicated_mask(&self, py: Python<'_>, keep: &str) -> Vec<bool> {
-        let keep_owned = keep.to_string();
-        py.detach(|| self.inner.duplicated_mask(&keep_owned))
     }
 
     /// 与 :meth:`duplicated_mask` 等价，但直接返回 PySeries（Bool 列），
@@ -1876,14 +1695,6 @@ impl PySeries {
         result.map(|inner| PySeries { inner })
     }
 
-    /// 逐元素判断是否在 ``[lower, upper]`` 区间（返回 Bool Series）。
-    /// inclusive: 'both' / 'left' / 'right' / 'neither'。
-    fn between(&self, py: Python<'_>, lower: f64, upper: f64, inclusive: &str) -> Option<Self> {
-        let inc_owned = inclusive.to_string();
-        let result = py.detach(|| self.inner.between(lower, upper, &inc_owned));
-        result.map(|inner| PySeries { inner })
-    }
-
     /// 累积求和。仅 Int64/Float64 加速；其他列返回 None。
     fn cumsum(&self, py: Python<'_>) -> Option<Self> {
         let result = py.detach(|| self.inner.cumsum());
@@ -1918,13 +1729,6 @@ impl PySeries {
     fn repeat(&self, py: Python<'_>, repeats: Vec<usize>) -> Self {
         let result = py.detach(|| self.inner.repeat(&repeats));
         PySeries { inner: result }
-    }
-
-    /// 三元条件选择：cond[i] 为 true 取 self[i]，否则取 other[i]。
-    /// 仅同 dtype 同长度的 Int64/Float64/Bool/String 加速；其他返回 None。
-    fn where_cond(&self, py: Python<'_>, cond: Vec<bool>, other: &Self) -> Option<Self> {
-        let result = py.detach(|| self.inner.where_cond(&cond, &other.inner));
-        result.map(|inner| PySeries { inner })
     }
 
     /// 零边界穿越 where：cond/other 直接以 Rust Series 传入（避免 500k list 穿越）。
@@ -2135,15 +1939,6 @@ impl PySeries {
         py.detach(|| self.inner.corr(&other.inner))
     }
 
-    fn kurt<'py>(&self, py: Python<'py>, bias: bool, fisher: bool) -> PyResult<Bound<'py, PyAny>> {
-        let result = py.detach(|| self.inner.kurt(bias, fisher).map(AggResult::Float));
-        match result {
-            Some(AggResult::Float(v)) => Ok(v.into_pyobject(py)?.into_any()),
-            None => Ok(py.None().into_bound(py)),
-            _ => Ok(py.None().into_bound(py)),
-        }
-    }
-
     /// 平均绝对偏差：mean(|x - mean(x)|)。
     fn mad<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let result = py.detach(|| self.inner.mad().map(AggResult::Float));
@@ -2198,12 +1993,6 @@ impl PySeries {
     fn pct_change(&self, py: Python<'_>, periods: i32) -> Option<Self> {
         let result = py.detach(|| self.inner.pct_change(periods));
         result.map(|inner| PySeries { inner })
-    }
-
-    /// 点积：``sum(self[i] * other[i])``，跳过任一侧为 None / NaN 的位置。
-    /// 长度不匹配或 dtype 不支持返回 None（Python 层抛 ValueError 或回退）。
-    fn dot_f64(&self, py: Python<'_>, other: Vec<Option<f64>>) -> Option<f64> {
-        py.detach(|| self.inner.dot_f64(&other))
     }
 
     // ---------- argsort ----------

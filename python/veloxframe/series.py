@@ -4666,21 +4666,21 @@ class Series:
 
         if bins is not None:
             raise NotImplementedError("bins parameter is not supported yet")
-        # 8.91: int/float/bool 列 → Rust typed 内核（单趟计数 + 按计数稳定
-        # 排序；dropna=True 排除 None/NaN 对齐主流库；其他 dtype → Err
-        # → 回退下方路径）
-        if self._dtype_str in ("int64", "float64", "bool"):
+        # 8.91/8.92: int/float/bool/str 列 → Rust typed 内核（单趟计数
+        # + 按计数稳定排序；dropna=True 排除缺失值对齐 pandas；8.92: str
+        # 列也走内核、计数列 Rust 侧构造零穿越、name 经 inner 传播）
+        if self._dtype_str in ("int64", "float64", "bool", "str"):
             try:
-                rust_vals, rust_cnts = self._inner.value_counts_typed(
+                rust_keys, rust_cnts = self._inner.value_counts_typed(
                     sort, ascending, dropna
                 )
-                vals = list(rust_vals)
-                cnts = list(rust_cnts)
                 if normalize:
+                    cnts = list(rust_cnts.values)
                     total = sum(cnts)
                     if total:
                         cnts = [c / total for c in cnts]
-                return Series(cnts, index=vals, name=self.name)
+                    return Series(cnts, index=list(rust_keys), name=self.name)
+                return Series._from_inner(rust_cnts, index=list(rust_keys))
             except Exception:
                 pass
         if not dropna:

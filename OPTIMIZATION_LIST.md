@@ -5358,6 +5358,103 @@ smoke_round21 0 FAILS；perf_verify_write True；run_all_probes 13
 - 8.89 其余后续项（to_numpy str fallback、D.insert 按位插列、transform
   带 args）不变。
 
+### 8.92 零穿越边界 + value_counts str 分支 + 旧内核 typed 化 + 死绑定清理（重建轮）（2026-12-04）
+
+**背景**：8.91 后三个方向：① 用 NaN 替代 None 能否提升性能/减少 Python
+层 workaround；② Python↔Rust 边界穿越效率；③ Rust 死代码审计。调研结论：
+- **不切 NaN 内部表示**：to_py_list 输出边界 None = `py.None()` 指针拷贝
+  ~2ns，NaN 需 PyFloat 分配 ~10-12ns；int+缺失列会降 float64；None 约定
+  被探针锁定 → 保留 None。
+- **边界双重穿越量化**：SGB/vc 结果构造
+  `Series(list(rust_vals), index=list(rust_keys))` 1M ≈ 5.8ms（list 拷贝
+  1.7 + 构造回转换 4.1）→ 零穿越：绑定返回 Rust 侧构造的 PySeries
+  （values 零穿越）+ `Series._from_inner`（name 读穿 inner、dtype 取
+  inner.dtype）。
+- **死绑定审计**：初扫 49 项 → 复审 12 项误判为死（初扫只匹配
+  `self._inner.X` 字面量，漏 `inner = s._inner; inner.x()` 局部变量形）
+  → **37 真死删除、12 活恢复**。
+
+**实施**：
+1. **value_counts str 分支**（`merge.rs value_counts_typed` 加
+   `ColumnData::String` 臂，复用共享键趟 + 计数列 name 传播入 inner）；
+   Python `Series.value_counts` 门控加 "str"。
+2. **旧字符串内核 typed 化**（`groupby.rs groupby_agg_series` int 值
+   快路径）：sum/min/max/count/first/last → int64（sum 用 i128 累加、
+   任一组溢出 → 整列降 f64）；返回 `(Vec<String>, Series)`。
+3. **4 个 SGB/vc 绑定改零穿越**（series/pymethods.rs）：
+   `groupby_agg_series_typed` / `groupby_agg_series_std_var` /
+   `groupby_agg_series` / `value_counts_typed` 返回
+   `(Bound<PyList>, Py<PySeries>)`；`series_groupby.py` 快路径①/②/std-var
+   全走 `Series._from_inner`——1M 结果构造边界 5.8ms → ~1.7ms（仅剩
+   keys list 拷贝）。
+4. **快路径②门控收窄为内核支持的 11 类聚合**（sum/mean/count/min/max/
+   median/std/var/prod/first/last）：修复潜在 bug（str 键 +
+   size/nunique/idxmin/idxmax 原进旧内核返回全缺失）；str 键字典序 =
+   pandas 语义。
+5. **清理 37 死绑定**（series 20：nunique/apply_type_with_counts/
+   rolling_quantile/rolling_sem/ewm_mean/ewm_sum/dt_*×7/sample/
+   compare_scalar/drop_duplicates/duplicated_mask/between/where_cond/
+   kurt/dot_f64；df 16：ncols/get_column_at/isnull_rows/fillna_all_*×3/
+   par_batch_agg/to_rows/columns_to_string/dtypes_dict/merge/pivot/melt/
+   stack/unstack/query_filter）+ 连带死 impl 函数 + 其 Rust
+   `#[cfg(test)]` 测试 + `dataframe/reshape.rs` 整文件 + pyi 8 死行
+   （66→58）。豁免（绑定删、impl 留）：duplicated_mask（duplicated_series
+   用）/ ncols（shape 用）/ Series::filter（df 用）/ nunique
+   （par_nunique_all 用）。
+
+**误判恢复（12 活）**：filter / cat_*×8 / to_string_vec /
+rebuild_object / value_counts / DataFrame.columns getter（调用方：
+`_series_helpers.py`、`accessors/cat.py`、DataFrame 显示、`io/csv.py`
+typed 快路径、`_from_inner`、顶层 `value_counts(list)`）。后者暴露一条
+预存坏路径：旧绑定参数必填（sort/ascending）而 Python 无参调用 → 加
+`#[pyo3(signature = (sort=true, ascending=false))]` 默认值修复。
+
+**性能**（同机同刻）：
+- baseline workload：vf **0.317s**（8.91 亦 0.317s；workload 不含 SGB/vc
+  主路径，零穿越收益不在此体现，热态波动）
+- 4 个 SGB/vc 入口：1M 结果构造边界 5.8ms → ~1.7ms（结构性；仅剩 keys
+  list 拷贝）
+
+**A/B 等价性电池（55 用例全过，`testing/verify/verify_892_zero_crossing.py`，build 内置）**：
+- A1-A10 value_counts str 分支（计数/index/顺序/name 传播/dtype、dropna
+  T/F、并列首现序、ascending、normalize、int 列回归）
+- B1-B14 旧内核 typed 化（str 键+int 值：sum/min/max/count/first/last →
+  int64、mean → float64、pandas 交叉核对、int None、None 键组丢弃、i128
+  溢出 → f64、float 值回归、prod 值对齐）
+- C1-C6 门控收窄（size/nunique/idxmin/idxmax/median/std 回退值正确）
+- D1-D11 恢复绑定回归（顶层 vc list / cat 访问器回退 / 显示 NaN /
+  filter_rows / df[bool] / read_csv object 列）
+
+**回归（全绿）**：build 内置（smoke + verify×16 + 按文件 pytest×6
+**993 passed + 10 skipped**，"all post-build tests passed."）；
+round161 4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5；smoke_round21 0
+FAILS；perf_verify_write True；run_all_probes 13 已知 / **0 NEW**。
+
+**坑**：
+- **死代码审计模式必须用 `\.<name>\b`**（捕获局部变量 `inner.x()`），
+  不能只 `_inner\.<name>` 字面——本轮 12 活绑定误判为死，首次构建崩
+  （dataframe.py `_from_inner` → AttributeError 'columns'）；恢复后重审
+  才删。
+- PyO3 0.30：`Py::new(py, PySeries {..})?` 直接返回 `Py<T>`，`.unbind()`
+  只属于 `Bound<T>`——新代码 4 处写 `.unbind()` 编译错。
+- clippy collapsible_if（edition 2024）：`if matches!(…) { if let … }`
+  应直接合为 let-chains `if matches!(…) && let …`。
+- build_wheel.sh 不跑 cargo test——引用已删 impl 的 Rust `#[cfg(test)]`
+  块构建不报错，必须手工删除。
+- build 输出的 "864 passed" 只是最后一个测试文件的计数（脚本按
+  test_*.py 逐文件跑），全量 = 48+19+17+20+25+864 = 993。
+
+**未改 / 后续项**：
+- 既有行为（未改，电池 D3/D4 锁定）：astype categorical 不产生 Rust
+  Categorical 存储（`cat.codes` → [] 回退、`cat.add_categories` no-op）
+  ——将来启用 cat 绑定需 astype/构造走 `new_categorical`（read_csv
+  Categorical 推断路径已活）；
+- 已知差距（记录不改）：SGB prod 大整数溢出、callable by 语义差、
+  transform/groupby/value_counts 三入口 NaN 约定不一致、object 列
+  value_counts None/NaN 分两组；
+- 8.89 其余后续项（to_numpy str fallback、D.insert 按位插列、transform
+  带 args）不变。
+
 ## 优先级排序
 
 ### P0 — 立即执行

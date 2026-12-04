@@ -4,8 +4,7 @@
 //! - :mod:`.sort`：排序（sort_values / sort_index）
 //! - :mod:`.missing`：缺失值检测、全列填充、前后向填充
 //! - :mod:`.aggregate`：所有列并行的聚合（sum/mean/std/min/max/count/quantile/any/all/nunique/isnull/notnull）
-//! - :mod:`.merge`：哈希连接、分组聚合、简单查询过滤
-//! - :mod:`.reshape`：透视/逆透视、melt、stack/unstack
+//! - :mod:`.merge`：哈希连接、分组聚合
 //! - :mod:`.pymethods`：PyO3 绑定（`#[pymethods] impl PyDataFrame`）
 //!
 //! 本模块（:mod:`.dataframe`）保留：结构体定义、构造器、基本属性与切片方法、
@@ -15,7 +14,6 @@ pub mod aggregate;
 pub mod merge;
 pub mod missing;
 pub mod pymethods;
-pub mod reshape;
 pub mod sort;
 
 use pyo3::prelude::*;
@@ -749,7 +747,6 @@ mod tests {
     fn test_dataframe_isnull() {
         // 列 a: [1, None, 3]
         // 列 b: ["x", "y", None]
-        // isnull_rows: [false, true, true] (任意列为 None)
         // notnull_rows: [true, false, false] (所有列非 None)
         let s1 = Series::new_int(None, vec![Some(1), None, Some(3)]);
         let s2 = Series::new_string(
@@ -759,23 +756,18 @@ mod tests {
         let df = DataFrame::from_series(vec!["a".to_string(), "b".to_string()], vec![s1, s2])
             .expect("DataFrame 构建失败");
 
-        let isnull = df.isnull_rows();
-        assert_eq!(isnull, vec![false, true, true]);
-
         let notnull = df.notnull_rows();
         assert_eq!(notnull, vec![true, false, false]);
 
-        // 全非空: isnull 全 false, notnull 全 true
+        // 全非空: notnull 全 true
         let s3 = Series::new_int(None, vec![Some(1), Some(2)]);
         let s4 = Series::new_float(None, vec![Some(1.5), Some(2.5)]);
         let df2 = DataFrame::from_series(vec!["a".to_string(), "b".to_string()], vec![s3, s4])
             .expect("DataFrame 构建失败");
-        assert_eq!(df2.isnull_rows(), vec![false, false]);
         assert_eq!(df2.notnull_rows(), vec![true, true]);
 
-        // 空 DataFrame: isnull/notnull 返回空 Vec
+        // 空 DataFrame: notnull 返回空 Vec
         let empty = DataFrame::new_empty();
-        assert!(empty.isnull_rows().is_empty());
         assert!(empty.notnull_rows().is_empty());
     }
 
@@ -783,48 +775,6 @@ mod tests {
     #[test]
     fn test_dtype_compile() {
         let _ = DType::Int64;
-    }
-
-    #[test]
-    fn test_dataframe_merge() {
-        // 构建左表: id, name
-        let left = DataFrame {
-            columns: vec!["id".to_string(), "name".to_string()],
-            data: vec![
-                Series::from_options_i64("id".to_string(), &[Some(1), Some(2), Some(3)]),
-                Series::from_options_string(
-                    "name".to_string(),
-                    &[
-                        Some("a".to_string()),
-                        Some("b".to_string()),
-                        Some("c".to_string()),
-                    ],
-                ),
-            ],
-        };
-
-        // 构建右表: id, value
-        let right = DataFrame {
-            columns: vec!["id".to_string(), "value".to_string()],
-            data: vec![
-                Series::from_options_i64("id".to_string(), &[Some(1), Some(2), Some(4)]),
-                Series::from_options_string(
-                    "value".to_string(),
-                    &[
-                        Some("x".to_string()),
-                        Some("y".to_string()),
-                        Some("z".to_string()),
-                    ],
-                ),
-            ],
-        };
-
-        // 内连接
-        let merged = left.merge(&right, 0, 0, "inner");
-        // 列: id(左), name, value(右表 id 被跳过)
-        assert_eq!(merged.columns.len(), 3);
-        // 应匹配 id=1 和 id=2 两行
-        assert_eq!(merged.data[0].len(), 2);
     }
 
     #[test]
@@ -860,70 +810,5 @@ mod tests {
         } else {
             panic!("应为 Float 类型");
         }
-    }
-
-    #[test]
-    fn test_dataframe_pivot() {
-        // 构建表: id, category, value
-        let df = DataFrame {
-            columns: vec![
-                "id".to_string(),
-                "category".to_string(),
-                "value".to_string(),
-            ],
-            data: vec![
-                Series::from_options_string(
-                    "id".to_string(),
-                    &[
-                        Some("a".to_string()),
-                        Some("a".to_string()),
-                        Some("b".to_string()),
-                    ],
-                ),
-                Series::from_options_string(
-                    "category".to_string(),
-                    &[
-                        Some("X".to_string()),
-                        Some("Y".to_string()),
-                        Some("X".to_string()),
-                    ],
-                ),
-                Series::from_options_f64("value".to_string(), &[Some(1.0), Some(2.0), Some(3.0)]),
-            ],
-        };
-
-        let pivoted = df.pivot(0, 1, 2, "sum");
-        // 列: id, X, Y
-        assert_eq!(pivoted.columns.len(), 3);
-        assert_eq!(pivoted.data[0].len(), 2); // a, b 两行
-        if let ColumnData::Float(v) = &pivoted.data[1].data {
-            // a 的 X 列 = 1.0, b 的 X 列 = 3.0
-            assert!((v[0].unwrap() - 1.0).abs() < 1e-10);
-            assert!((v[1].unwrap() - 3.0).abs() < 1e-10);
-        } else {
-            panic!("应为 Float 类型");
-        }
-    }
-
-    #[test]
-    fn test_dataframe_melt() {
-        // 构建表: id, A, B
-        let df = DataFrame {
-            columns: vec!["id".to_string(), "A".to_string(), "B".to_string()],
-            data: vec![
-                Series::from_options_string(
-                    "id".to_string(),
-                    &[Some("x".to_string()), Some("y".to_string())],
-                ),
-                Series::from_options_f64("A".to_string(), &[Some(1.0), Some(2.0)]),
-                Series::from_options_f64("B".to_string(), &[Some(3.0), Some(4.0)]),
-            ],
-        };
-
-        let melted = df.melt(&[0], &[1, 2]);
-        // 列: id, variable, value
-        assert_eq!(melted.columns.len(), 3);
-        // 行数 = 2 * 2 = 4
-        assert_eq!(melted.data[0].len(), 4);
     }
 }

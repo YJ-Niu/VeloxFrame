@@ -380,60 +380,6 @@ impl Series {
         }
     }
 
-    /// 随机采样
-    /// n: 采样数量（None 时使用 frac）
-    /// frac: 采样比例
-    /// replace: 是否有放回
-    /// seed: 随机种子
-    pub fn sample(
-        &self,
-        n: Option<usize>,
-        frac: Option<f64>,
-        replace: bool,
-        seed: Option<u64>,
-    ) -> Series {
-        let len = self.len();
-        if len == 0 {
-            return self.clone();
-        }
-        let sample_n = if let Some(f) = frac {
-            ((len as f64) * f).round() as usize
-        } else {
-            n.unwrap_or(1)
-        };
-        // 简单 LCG 伪随机数生成器（可重现）
-        let mut state = seed.unwrap_or(0xC0FFEE);
-        let next_rand = |state: &mut u64| {
-            *state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (*state >> 33) as usize
-        };
-        let indices: Vec<usize> = if replace {
-            (0..sample_n).map(|_| next_rand(&mut state) % len).collect()
-        } else {
-            let take_n = sample_n.min(len);
-            // Fisher-Yates 洗牌
-            let mut idx: Vec<usize> = (0..len).collect();
-            for k in 0..take_n {
-                let r = k + next_rand(&mut state) % (len - k);
-                idx.swap(k, r);
-            }
-            idx.truncate(take_n);
-            idx
-        };
-        // 按采样索引构造新 Series
-        let mut sampled: Vec<Option<f64>> = Vec::with_capacity(indices.len());
-        let f64_vec = self.as_f64_vec();
-        for idx in &indices {
-            sampled.push(f64_vec[*idx]);
-        }
-        Series {
-            name: self.name.clone(),
-            data: ColumnData::Float(sampled),
-        }
-    }
-
     /// 时间序列重采样聚合
     /// timestamps: 每行对应的 epoch 秒
     /// freq_seconds: 桶宽度（秒）

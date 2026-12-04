@@ -249,49 +249,6 @@ impl Series {
         })
     }
 
-    // ---------- 范围判断 ----------
-
-    /// 逐元素判断是否在 ``[lower, upper]`` 区间（含端点）。
-    /// - 仅 Int64/Float64 列加速；其他列返回 None。
-    /// - 返回 Bool Series（None 位置保持 None）。
-    /// - ``inclusive``：'both' / 'left' / 'right' / 'neither'。
-    pub fn between(&self, lower: f64, upper: f64, inclusive: &str) -> Option<Series> {
-        // 0 = both, 1 = left, 2 = right, 3 = neither
-        let mode: u8 = match inclusive {
-            "both" => 0,
-            "left" => 1,
-            "right" => 2,
-            "neither" => 3,
-            _ => 0,
-        };
-        // 内联判断，避免函数指针元组（clippy type_complexity 警告）
-        let check = |v: f64| -> bool {
-            match mode {
-                0 => v >= lower && v <= upper,
-                1 => v >= lower && v < upper,
-                2 => v > lower && v <= upper,
-                _ => v > lower && v < upper,
-            }
-        };
-
-        let mask: Vec<Option<bool>> = match &self.data {
-            ColumnData::Int(v) => v
-                .par_iter()
-                .map(|x| Some(x.map(|val| check(val as f64)).unwrap_or(false)))
-                .collect(),
-            ColumnData::Float(v) => v
-                .par_iter()
-                .map(|x| Some(x.map(&check).unwrap_or(false)))
-                .collect(),
-            _ => return None,
-        };
-
-        Some(Series {
-            name: self.name.clone(),
-            data: ColumnData::Bool(mask),
-        })
-    }
-
     // ---------- 累积运算 ----------
 
     /// 累积求和。仅 Int64/Float64 列加速；其他列返回 None。
@@ -552,57 +509,6 @@ impl Series {
                     r.extend(std::iter::repeat_n(None, p));
                     r
                 };
-                ColumnData::String(result)
-            }
-            _ => return None,
-        };
-        Some(Series {
-            name: self.name.clone(),
-            data,
-        })
-    }
-
-    // ---------- 条件选择 ----------
-
-    /// 三元条件选择：``cond[i]`` 为 true 取 ``self[i]``，否则取 ``other[i]``。
-    /// - 仅同 dtype 同长度的 Int64/Float64/Bool/String 列加速；其他返回 None。
-    /// - ``other`` 长度不同或 dtype 不匹配 → 返回 None。
-    /// - ``cond`` 长度不同 → 返回 None。
-    pub fn where_cond(&self, cond: &[bool], other: &Series) -> Option<Series> {
-        if cond.len() != self.len() || other.len() != self.len() {
-            return None;
-        }
-        if self.dtype() != other.dtype() {
-            return None;
-        }
-        let n = self.len();
-        let data = match (&self.data, &other.data) {
-            (ColumnData::Int(a), ColumnData::Int(b)) => {
-                let result: Vec<Option<i64>> = (0..n)
-                    .into_par_iter()
-                    .map(|i| if cond[i] { a[i] } else { b[i] })
-                    .collect();
-                ColumnData::Int(result)
-            }
-            (ColumnData::Float(a), ColumnData::Float(b)) => {
-                let result: Vec<Option<f64>> = (0..n)
-                    .into_par_iter()
-                    .map(|i| if cond[i] { a[i] } else { b[i] })
-                    .collect();
-                ColumnData::Float(result)
-            }
-            (ColumnData::Bool(a), ColumnData::Bool(b)) => {
-                let result: Vec<Option<bool>> = (0..n)
-                    .into_par_iter()
-                    .map(|i| if cond[i] { a[i] } else { b[i] })
-                    .collect();
-                ColumnData::Bool(result)
-            }
-            (ColumnData::String(a), ColumnData::String(b)) => {
-                let result: Vec<Option<String>> = (0..n)
-                    .into_par_iter()
-                    .map(|i| if cond[i] { a[i].clone() } else { b[i].clone() })
-                    .collect();
                 ColumnData::String(result)
             }
             _ => return None,
@@ -936,55 +842,6 @@ impl Series {
     }
 
     // ---------- 点积 (dot) ----------
-
-    /// 计算点积：``sum(self[i] * other[i])``，跳过任一侧为 None / NaN 的位置。
-    ///
-    /// - 仅 Int64/Float64/Bool 列加速；String/Categorical 列返回 None。
-    /// - 长度不匹配返回 None（由 Python 层抛 ValueError）。
-    /// - 返回 :enum:`AggResult::Float`（统一为 f64，与 Python ``sum`` 语义一致）。
-    pub fn dot_f64(&self, other: &[Option<f64>]) -> Option<f64> {
-        if self.len() != other.len() {
-            return None;
-        }
-        let n = self.len();
-        if n == 0 {
-            return Some(0.0);
-        }
-        // NaN 传播 (主流库 dot: 任一侧含 NaN 结果为 NaN)
-        let self_has_nan = matches!(&self.data, ColumnData::Float(v)
-            if (0..n).into_par_iter().any(|i| matches!(v[i], Some(x) if x.is_nan())));
-        let other_has_nan = (0..n)
-            .into_par_iter()
-            .any(|i| matches!(other[i], Some(y) if y.is_nan()));
-        if self_has_nan || other_has_nan {
-            return Some(f64::NAN);
-        }
-        let result = match &self.data {
-            ColumnData::Int(v) => (0..n)
-                .into_par_iter()
-                .map(|i| match (v[i], other[i]) {
-                    (Some(x), Some(y)) => x as f64 * y,
-                    _ => 0.0,
-                })
-                .sum(),
-            ColumnData::Float(v) => (0..n)
-                .into_par_iter()
-                .map(|i| match (v[i], other[i]) {
-                    (Some(x), Some(y)) => x * y,
-                    _ => 0.0,
-                })
-                .sum(),
-            ColumnData::Bool(v) => (0..n)
-                .into_par_iter()
-                .map(|i| match (v[i], other[i]) {
-                    (Some(x), Some(y)) => (if x { 1.0 } else { 0.0 }) * y,
-                    _ => 0.0,
-                })
-                .sum(),
-            _ => return None,
-        };
-        Some(result)
-    }
 
     /// 点积（Series 版）：``sum(self[i] * other[i])``，跳过任一侧为 None 的位置。
     ///
@@ -1709,7 +1566,6 @@ impl Series {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::dtype::DType;
 
     #[test]
     fn test_abs() {
@@ -1764,23 +1620,6 @@ mod tests {
             assert_eq!(v[0], Some(0.0));
             assert_eq!(v[1], Some(0.5));
             assert_eq!(v[2], Some(2.0));
-        }
-    }
-
-    #[test]
-    fn test_between() {
-        let s = Series::new_int(None, vec![Some(1), Some(2), Some(3), Some(4)]);
-        let r = s.between(2.0, 4.0, "both").expect("between 应成功");
-        assert_eq!(r.dtype(), DType::Bool);
-        if let ColumnData::Bool(v) = &r.data {
-            assert_eq!(v, &vec![Some(false), Some(true), Some(true), Some(true)]);
-        }
-
-        let r2 = s
-            .between(2.0, 4.0, "neither")
-            .expect("between neither 应成功");
-        if let ColumnData::Bool(v) = &r2.data {
-            assert_eq!(v, &vec![Some(false), Some(false), Some(true), Some(false)]);
         }
     }
 
@@ -1875,25 +1714,6 @@ mod tests {
             assert_eq!(v[0], None);
             assert_eq!(v[1], None);
         }
-    }
-
-    #[test]
-    fn test_where_cond() {
-        let a = Series::new_int(None, vec![Some(1), Some(2), Some(3)]);
-        let b = Series::new_int(None, vec![Some(10), Some(20), Some(30)]);
-        let cond = vec![true, false, true];
-        let r = a.where_cond(&cond, &b).expect("where 应成功");
-        if let ColumnData::Int(v) = &r.data {
-            assert_eq!(v, &vec![Some(1), Some(20), Some(3)]);
-        }
-    }
-
-    #[test]
-    fn test_where_dtype_mismatch() {
-        let a = Series::new_int(None, vec![Some(1)]);
-        let b = Series::new_float(None, vec![Some(1.0)]);
-        let cond = vec![true];
-        assert!(a.where_cond(&cond, &b).is_none());
     }
 
     #[test]

@@ -6,12 +6,12 @@
 //! - :mod:`.stats`：聚合统计（count/sum/mean/min/max/std/var/median/any/all）
 //! - :mod:`.missing`：缺失值、ffill/bfill、插值/采样/重采样
 //! - :mod:`.ops`：Series vs Series 逐元素算术/比较运算（Rust 加速路径）
-//! - :mod:`.ops_extra`：替换/差分/去重/合并非空值等扩展运算（replace/diff/drop_duplicates/combine_first）
+//! - :mod:`.ops_extra`：替换/差分/去重/合并非空值等扩展运算（replace/diff/combine_first）
 //! - :mod:`.accessors`：Categorical 操作与日期时间访问器
-//! - :mod:`.window`：分位数 / 排名 / 值计数 / 滚动 / 扩展 / 指数加权窗口
+//! - :mod:`.window`：分位数 / 排名 / 滚动 / 扩展窗口
 //! - :mod:`.sort`：排序、searchsorted、arg_top_n
 //! - :mod:`.string_ops`：字符串方法
-//! - :mod:`.groupby`：分组聚合、批量聚合、表达式过滤
+//! - :mod:`.groupby`：分组聚合、批量聚合
 //! - :mod:`.pymethods`：PyO3 绑定（`#[pymethods] impl PySeries`）
 //!
 //! PyO3 0.29 API: PyAnyMethods trait 提供 downcast/is_instance_of 等。
@@ -578,62 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn test_series_categorical_basic() {
-        // 构造一个 categorical Series
-        let s = Series::new_categorical(
-            Some("cat".to_string()),
-            vec!["low".to_string(), "mid".to_string(), "high".to_string()],
-            vec![Some(0), Some(2), Some(1), Some(0), None],
-            false,
-        );
-        assert_eq!(s.dtype(), DType::Categorical);
-        assert_eq!(s.dtype_name(), "category");
-        assert_eq!(s.len(), 5);
-        assert_eq!(s.count(), 4); // 5 个中 1 个 None
-
-        // 验证 categories
-        let cats = s.cat_categories().expect("应有 categories");
-        assert_eq!(cats.len(), 3);
-        assert_eq!(cats[0], "low");
-        assert_eq!(cats[1], "mid");
-        assert_eq!(cats[2], "high");
-
-        // 验证 codes
-        let codes = s.cat_codes().expect("应有 codes");
-        assert_eq!(codes.len(), 5);
-        assert_eq!(codes[0], Some(0));
-        assert_eq!(codes[1], Some(2));
-        assert_eq!(codes[2], Some(1));
-        assert_eq!(codes[3], Some(0));
-        assert_eq!(codes[4], None);
-
-        // 验证 ordered 标志
-        assert!(!s.cat_ordered().unwrap());
-
-        // 添加新 categories
-        let s_add = s
-            .cat_add_categories(&["extra".to_string()])
-            .expect("应能添加 categories");
-        let cats2 = s_add.cat_categories().expect("应有 categories");
-        assert_eq!(cats2.len(), 4);
-        assert_eq!(cats2[3], "extra");
-
-        // 重命名 categories
-        let s_rename = s
-            .cat_rename_categories(&["L".to_string(), "M".to_string(), "H".to_string()])
-            .expect("应能重命名 categories");
-        let cats3 = s_rename.cat_categories().expect("应有 categories");
-        assert_eq!(cats3[0], "L");
-        assert_eq!(cats3[1], "M");
-        assert_eq!(cats3[2], "H");
-
-        // 移除未使用 categories：原 categories 都被使用，所以保持不变
-        let s_unused = s.cat_remove_unused_categories().expect("应能移除未使用");
-        let cats4 = s_unused.cat_categories().expect("应有 categories");
-        assert_eq!(cats4.len(), 3);
-    }
-
-    #[test]
     fn test_series_quantile() {
         let s = Series::new_float(
             None,
@@ -692,76 +636,5 @@ mod tests {
         assert!((means[0].unwrap() - 1.0).abs() < 1e-10);
         assert!((means[1].unwrap() - 1.5).abs() < 1e-10);
         assert!((means[2].unwrap() - 2.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_series_ewm() {
-        let s = Series::new_float(None, vec![Some(1.0), Some(2.0), Some(3.0)]);
-        let ema = s.ewm_mean(0.5, Some(0));
-        assert!((ema[0].unwrap() - 1.0).abs() < 1e-10);
-        assert!((ema[1].unwrap() - 1.5).abs() < 1e-10);
-        assert!((ema[2].unwrap() - 2.25).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_series_dt_year() {
-        // 2020-01-01 00:00:00 UTC = 1577836800
-        let s = Series::new_float(None, vec![Some(1577836800.0), Some(1609459200.0)]); // 2020, 2021
-        let years = s.dt_year();
-        if let ColumnData::Int(v) = &years.data {
-            assert_eq!(v[0], Some(2020));
-            assert_eq!(v[1], Some(2021));
-        } else {
-            panic!("应为 Int 类型");
-        }
-    }
-
-    #[test]
-    fn test_series_dt_month_day() {
-        // 2020-03-15 12:30:45 UTC
-        let ts = 1584275445.0;
-        let s = Series::new_float(None, vec![Some(ts)]);
-        let month = s.dt_month();
-        let day = s.dt_day();
-        let hour = s.dt_hour();
-        let minute = s.dt_minute();
-        let second = s.dt_second();
-        if let ColumnData::Int(v) = &month.data {
-            assert_eq!(v[0], Some(3));
-        } else {
-            panic!("月份应为3");
-        }
-        if let ColumnData::Int(v) = &day.data {
-            assert_eq!(v[0], Some(15));
-        } else {
-            panic!("日应为15");
-        }
-        if let ColumnData::Int(v) = &hour.data {
-            assert_eq!(v[0], Some(12));
-        } else {
-            panic!("小时应为12");
-        }
-        if let ColumnData::Int(v) = &minute.data {
-            assert_eq!(v[0], Some(30));
-        } else {
-            panic!("分钟应为30");
-        }
-        if let ColumnData::Int(v) = &second.data {
-            assert_eq!(v[0], Some(45));
-        } else {
-            panic!("秒应为45");
-        }
-    }
-
-    #[test]
-    fn test_series_dt_dayofweek() {
-        // 1970-01-01 = 周四 = 3
-        let s = Series::new_float(None, vec![Some(0.0)]);
-        let dow = s.dt_dayofweek();
-        if let ColumnData::Int(v) = &dow.data {
-            assert_eq!(v[0], Some(3));
-        } else {
-            panic!("dayofweek 应为3（周四）");
-        }
     }
 }

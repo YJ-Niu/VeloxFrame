@@ -66,7 +66,7 @@ rolling win_type 与 spearman corr（scipy）等。
 | 门禁 | `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` | 无输出错误 |
 | 构建 | maturin release → wheel → `uv pip install --force-reinstall` | wheel 安装成功 |
 | 冒烟 | `testing/smoke_test.py` | 输出 `All smoke tests passed!` |
-| verify×6 | `testing/verify/verify_{argmax_skew_pct_change, astype_isin, dot, duplicated_mode_where_mask, rust_ops, typed_read}.py`（独立进程，正确性硬断言 + 提速打印） | 每个输出 `全部测试通过 ✓` / `done` |
+| verify×16 | `testing/verify/verify_*.py`（8.81-8.88/8.91/8.92 语义电池 + argmax_skew_pct_change/astype_isin/compare_cross_dtype/dot/duplicated_mode_where_mask/rust_ops/typed_read；独立进程，正确性硬断言 + 提速打印） | 每个退出码 0（PASS/ALL PASS/done） |
 | pytest×6 | `pytest testing/test_{pandas3_parity, api_parity, api_gaps, api_gaps2, api_gaps3, api_gaps4}.py -q`（按文件逐个、新进程） | **993 passed + 10 skipped** |
 
 **构建判读注意**：判成败看输出文本（`all post-build tests passed.` /
@@ -154,6 +154,7 @@ NEW FAIL 即真实回归，退出码 1**。
 → 0.301s（8.90 轮，SGB 单列 typed 内核 + NaN/None 键统一）
 → 0.317s（8.91 轮，std/var Welford + typed value_counts；workload
    不变，热态波动）
+→ 0.317s（8.92 轮，零穿越边界 + 死绑定清理；workload 不变，热态波动）
 ```
 
 累计 **-97.0%**（0.317s vs 10.535s）。后续轮次只做「持平或更快」的变更；
@@ -167,7 +168,8 @@ NEW FAIL 即真实回归，退出码 1**。
 | `testing/test_pandas3_parity.py` | pandas 3.1.1 主对照（864+10sk） | pytest 新进程 | 全过 |
 | `testing/test_api_parity.py` | API 签名/行为对照（25） | pytest 新进程 | 全过 |
 | `testing/test_api_gaps{,2,3,4}.py` | API 缺口覆盖（48/19/17/20） | pytest 新进程 | 全过 |
-| `testing/verify/verify_*.py`（6） | Rust 内核正确性 + 提速打印 | 脚本（build 内置） | `全部测试通过 ✓` |
+| `testing/verify/verify_*.py`（16） | Rust 内核正确性 + 提速打印 + 8.8x-8.9x 语义电池 | 脚本（build 内置） | 每个退出码 0 |
+| `testing/verify/verify_892_zero_crossing.py` | 8.92 语义电池（55 用例：value_counts str 分支 / 旧内核 typed 化 / 门控收窄 / 恢复绑定回归） | 脚本（build 内置） | `55 PASS / 0 FAIL` |
 | `testing/verify/behavior_probe_round153.py` | 最新行为探针（round153 起为现行探针） | 脚本 | `TOTAL FAILS: 0` |
 | `testing/verify/run_all_probes.py` | **深度回归**：批量运行全部历史探针（131 文件 / 2611 项，独立进程 4 路并行，~10s）+ 已知 FAIL 基线比对 | 脚本 | `TOTAL FAILS: 13`（已知基线全命中）+ `NEW FAILS: 0` |
 | `testing/verify/behavior_probe_round{23..152}.py`、`_gen_round*.py` | 历史探针 = 深度回归库（vf vs pandas 实时对照，非静态归档）/ 生成器 | 经 `run_all_probes.py` 批量 | 见上行 |
