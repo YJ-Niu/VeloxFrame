@@ -77,6 +77,91 @@ impl Series {
         }
     }
 
+    /// 8.83: concat 快路径——`frames` 中各 Series dtype 必须一致（int64/float64/bool/
+    /// object，调用方已校验门控），C 级拼接；结果 name 为 None（与 Python concat
+    /// 丢弃 name 的行为一致）。
+    pub fn concat_all(frames: &[&Series]) -> Series {
+        assert!(!frames.is_empty(), "concat_all requires at least one frame");
+        let combined = match &frames[0].data {
+            ColumnData::Int(v) => {
+                let mut out: Vec<Option<i64>> = v.clone();
+                for f in frames.iter().skip(1) {
+                    match &f.data {
+                        ColumnData::Int(ov) => out.extend(ov.iter().cloned()),
+                        _ => unreachable!("concat_all dtype mismatch"),
+                    }
+                }
+                ColumnData::Int(out)
+            }
+            ColumnData::Float(v) => {
+                let mut out: Vec<Option<f64>> = v.clone();
+                for f in frames.iter().skip(1) {
+                    match &f.data {
+                        ColumnData::Float(ov) => out.extend(ov.iter().cloned()),
+                        _ => unreachable!("concat_all dtype mismatch"),
+                    }
+                }
+                ColumnData::Float(out)
+            }
+            ColumnData::Bool(v) => {
+                let mut out: Vec<Option<bool>> = v.clone();
+                for f in frames.iter().skip(1) {
+                    match &f.data {
+                        ColumnData::Bool(ov) => out.extend(ov.iter().cloned()),
+                        _ => unreachable!("concat_all dtype mismatch"),
+                    }
+                }
+                ColumnData::Bool(out)
+            }
+            ColumnData::String(v) => {
+                let mut out: Vec<Option<String>> = v.clone();
+                for f in frames.iter().skip(1) {
+                    match &f.data {
+                        ColumnData::String(ov) => out.extend(ov.iter().cloned()),
+                        _ => unreachable!("concat_all dtype mismatch"),
+                    }
+                }
+                ColumnData::String(out)
+            }
+            ColumnData::Categorical(_) => {
+                unreachable!("concat_all called on Categorical column")
+            }
+        };
+        Series {
+            name: None,
+            data: combined,
+        }
+    }
+
+    /// 8.85: 打包为小端字节缓冲（int64 → i64 LE、float64 → f64 LE，NaN 位
+    /// 模式原样保留）。含 None 或非 int64/float64 存储返回 Err，由 Python
+    /// 侧回退列表路径。
+    pub fn to_flat_buffer(&self) -> Result<Vec<u8>, String> {
+        match &self.data {
+            ColumnData::Int(v) => {
+                if v.iter().any(|x| x.is_none()) {
+                    return Err("to_flat_buffer: None present".into());
+                }
+                let mut out = Vec::with_capacity(v.len() * 8);
+                for x in v {
+                    out.extend_from_slice(&x.unwrap().to_le_bytes());
+                }
+                Ok(out)
+            }
+            ColumnData::Float(v) => {
+                if v.iter().any(|x| x.is_none()) {
+                    return Err("to_flat_buffer: None present".into());
+                }
+                let mut out = Vec::with_capacity(v.len() * 8);
+                for x in v {
+                    out.extend_from_slice(&x.unwrap().to_le_bytes());
+                }
+                Ok(out)
+            }
+            _ => Err("to_flat_buffer: unsupported storage".into()),
+        }
+    }
+
     /// 获取索引位置的字符串表示 (用于 CSV 写出)
     pub fn get_str_at(&self, i: usize) -> String {
         match &self.data {

@@ -1,8 +1,8 @@
 //! DataFrame 缺失值方法：行级缺失检测、全列填充、前后向填充。
 //!
-//! - isnull_rows / notnull_rows：返回每行是否有缺失值
+//! - notnull_rows：返回每行是否全部非缺失
 //! - dropna：删除包含缺失值的行
-//! - fillna_all_f64 / fillna_all_i64 / fillna_all_string：全列填充
+//! - fillna_scalar：标量全列填充（按列 dtype 自动选择）
 //! - par_ffill_all / par_bfill_all：全列前后向填充
 
 use rayon::prelude::*;
@@ -12,23 +12,6 @@ use crate::core::dtype::ColumnData;
 use crate::core::series::Series;
 
 impl DataFrame {
-    /// 返回每行是否有缺失值
-    pub fn isnull_rows(&self) -> Vec<bool> {
-        let nrows = self.nrows();
-        (0..nrows)
-            .into_par_iter()
-            .map(|i| {
-                self.data.iter().any(|s| match &s.data {
-                    ColumnData::Int(v) => v[i].is_none(),
-                    ColumnData::Float(v) => v[i].is_none(),
-                    ColumnData::Bool(v) => v[i].is_none(),
-                    ColumnData::String(v) => v[i].is_none(),
-                    ColumnData::Categorical(c) => c.codes[i].is_none(),
-                })
-            })
-            .collect()
-    }
-
     /// 返回每行是否全部非缺失
     pub fn notnull_rows(&self) -> Vec<bool> {
         let nrows = self.nrows();
@@ -51,36 +34,9 @@ impl DataFrame {
         self.dropna_rows()
     }
 
-    /// 填充所有列的缺失值 (f64，仅对 Float64 列生效)
-    pub fn fillna_all_f64(&self, v: f64) -> DataFrame {
-        let n_data: Vec<Series> = self.data.par_iter().map(|s| s.fillna_f64(v)).collect();
-        DataFrame {
-            columns: self.columns.clone(),
-            data: n_data,
-        }
-    }
-
-    /// 填充所有列的缺失值 (i64，仅对 Int64 列生效)
-    pub fn fillna_all_i64(&self, v: i64) -> DataFrame {
-        let n_data: Vec<Series> = self.data.par_iter().map(|s| s.fillna_i64(v)).collect();
-        DataFrame {
-            columns: self.columns.clone(),
-            data: n_data,
-        }
-    }
-
-    /// 填充所有列的缺失值 (string，仅对 Object 列生效)
-    pub fn fillna_all_string(&self, v: &str) -> DataFrame {
-        let n_data: Vec<Series> = self.data.par_iter().map(|s| s.fillna_string(v)).collect();
-        DataFrame {
-            columns: self.columns.clone(),
-            data: n_data,
-        }
-    }
-
     /// 标量填充所有列：依据每列 dtype 自动选择 fillna_xxx，单次并行遍历。
     ///
-    /// 与连续调用 fillna_all_i64 / fillna_all_f64 / fillna_all_string 不同，
+    /// 与逐列分别调用 fillna 不同，
     /// 本方法只遍历 columns 一次，且每列按自身 dtype 选择填充策略。
     /// 标量值预先 extract 为 4 个候选类型（i64/f64/bool/str），
     /// 每列只取与自身 dtype 匹配的候选，避免每列重复 extract Python 对象。

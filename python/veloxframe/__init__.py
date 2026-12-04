@@ -492,7 +492,23 @@ def concat(
         return _Series([])
 
     if all(isinstance(o, _Series) for o in objs):
-        all_values = list(chain.from_iterable(list(s.values) for s in objs))
+        # 8.83: 同类型数值 Series（int64/float64/bool）→ Rust concat 内核
+        # （C 级 extend，无物化）；str 存储（object）/ dtype 不一致走原路径
+        first = objs[0]
+        d0 = first._inner.dtype
+        if (
+            d0 in ("int64", "float64", "bool")
+            and all(o._inner.dtype == d0 for o in objs[1:])
+        ):
+            inner = first._inner.concat_series([o._inner for o in objs])
+            if ignore_index:
+                return _Series._from_inner(inner, None)
+            all_index = []
+            for s in objs:
+                all_index.extend(s._index if s._index else range(len(s)))
+            return _Series._from_inner(inner, all_index)
+        # 8.82: s.values 已是 list（原多一次 list() 拷贝）
+        all_values = list(chain.from_iterable(s.values for s in objs))
         if ignore_index:
             return _Series(all_values)
         all_index = list(
@@ -504,6 +520,35 @@ def concat(
 
     if all(isinstance(o, DataFrame) for o in objs):
         if axis == 0:
+            # 8.83: 同 schema + 纯类型化列（int64/float64/bool/object 存储）+
+            # 无缺失值记账 → Rust concat 内核（C 级逐列 extend，无物化）；
+            # 缺列（outer/inner）、dt/td 列、混合原始值、0 行帧走原路径
+            first = objs[0]
+            if (
+                len(first._columns) > 0
+                and all(df._nrows > 0 for df in objs)
+                and all(df._columns == first._columns for df in objs[1:])
+                and all(not df._col_dtypes for df in objs)
+                and all(not getattr(df, "_col_object_values", None) for df in objs)
+            ):
+                dts = first._inner.dtypes
+                if all(
+                    d in ("int64", "float64", "bool", "object")
+                    for d in dts.values()
+                ) and all(df._inner.dtypes == dts for df in objs[1:]):
+                    inner = first._inner.concat_frames([df._inner for df in objs])
+                    out = DataFrame._from_inner(inner, index=None)
+                    if ignore_index:
+                        return out
+                    all_index = []
+                    for df in objs:
+                        all_index.extend(
+                            df._index
+                            if df._index is not None
+                            else range(df._nrows)
+                        )
+                    out._index = all_index
+                    return out
             # 收集列名：join="inner" 仅保留所有表共有列（按首表顺序），
             # 否则取并集（保留首次出现顺序），与主流库默认 join='outer' 一致
             if join == "inner":
@@ -514,11 +559,12 @@ def concat(
                 all_columns = list(
                     dict.fromkeys(c for df in objs for c in df._columns)
                 )
+            # 8.82: 去掉冗余 list() 拷贝（values 本身是 list）
             all_data = {
                 col: list(
                     chain.from_iterable(
                         (
-                            list(df._inner.get_column(col).values)
+                            df._inner.get_column(col).values
                             if col in df._columns
                             else [None] * df._nrows
                         )
@@ -534,7 +580,7 @@ def concat(
             all_index = list(
                 chain.from_iterable(
                     (
-                        list(df._index)
+                        df._index
                         if df._index is not None
                         else list(range(df._nrows))
                         for df in objs

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict
 # 懒加载代理：避免循环导入
 # ---------------------------------------------------------------------------
 import importlib as _importlib
+import os
 
 
 if TYPE_CHECKING:
@@ -57,12 +58,38 @@ class SeriesGroupBy:
         self._squeeze = squeeze
         self._observed = observed
         self._dropna = dropna
-        self._groups = self._compute_groups()
+        # 8.87: _groups 惰性构造（首次访问构造并缓存；transform 快路径等
+        # 免 _by_key 循环）
+        self.__dict__["_groups_cache"] = None
 
     def _compute_groups(self) -> dict:
         """计算分组（列表推导式优化版）。"""
         values = self._s.values
-        keys = [self._by_key(i, v) for i, v in enumerate(values)]
+        # 8.87: by Series / 多 Series 模式提升 .values 物化（原 _by_key 每行
+        # 调 .values → O(n²) 物化）；其他模式仍走 _by_key
+        by = self._by
+        n = len(values)
+        if isinstance(by, Series):
+            by_values = by.values
+            keys = [by_values[i] if i < len(by_values) else None for i in range(n)]
+        elif isinstance(by, list) and all(isinstance(x, Series) for x in by):
+            bys_values = [x.values for x in by]
+            if len(bys_values) == 1:
+                bv = bys_values[0]
+                keys = [bv[i] if i < len(bv) else None for i in range(n)]
+            else:
+                keys = [
+                    tuple(bv[i] if i < len(bv) else None for bv in bys_values)
+                    for i in range(n)
+                ]
+        else:
+            keys = [self._by_key(i, v) for i, v in enumerate(values)]
+        # 8.90: NaN 键 → 统一为 None（对齐 pandas 缺失值/dropna 语义；
+        # 内核路径已原生处理，此归一覆盖回退路径）
+        keys = [
+            None if k is not None and isinstance(k, float) and k != k else k
+            for k in keys
+        ]
         # 使用 dict.setdefault + enumerate 一步构建分组，避免 if/else 嵌套
         groups: dict = {}
         for i, (v, key) in enumerate(zip(values, keys)):
@@ -70,6 +97,15 @@ class SeriesGroupBy:
                 continue
             groups.setdefault(key, []).append((i, v))
         return groups
+
+    @property
+    def _groups(self) -> dict:
+        """8.87: 惰性分组映射（首次访问构造并缓存）。"""
+        g = self.__dict__.get("_groups_cache")
+        if g is None:
+            g = self._compute_groups()
+            self.__dict__["_groups_cache"] = g
+        return g
 
     def _by_key(self, i: int, v) -> Any:
         """获取分组键。"""
@@ -93,6 +129,33 @@ class SeriesGroupBy:
             return self._by[i] if i < len(self._by) else None
         else:
             return self._by
+
+    def _all_keys(self) -> list:
+        """8.90: 一次生成全部键列表（O(n)；每个 by Series 只物化一次）。
+
+        与 ``_compute_groups`` 的键构造逐分支等价；替代"逐行调 _by_key"
+        （by=Series 模式下 _by_key 每行取 .values → O(n²) 物化）。
+        """
+        by = self._by
+        n = len(self._s)
+        if isinstance(by, Series):
+            bv = by.values
+            return [bv[i] if i < len(bv) else None for i in range(n)]
+        if isinstance(by, list) and all(isinstance(x, Series) for x in by):
+            bys_values = [x.values for x in by]
+            if len(bys_values) == 1:
+                bv = bys_values[0]
+                return [bv[i] if i < len(bv) else None for i in range(n)]
+            return [
+                tuple(bv[i] if i < len(bv) else None for bv in bys_values)
+                for i in range(n)
+            ]
+        if isinstance(by, list):
+            return [by[i] if i < len(by) else None for i in range(n)]
+        if self._level is not None or callable(by):
+            values = self._s.values
+            return [self._by_key(i, v) for i, v in enumerate(values)]
+        return [by] * n
 
     def std(self, ddof: int = 1, skipna: bool = True) -> Series:
         """分组标准差。
@@ -904,44 +967,86 @@ class SeriesGroupBy:
         """单函数聚合（原始 agg 逻辑）。"""
         import math
 
-        # 优先调用 Rust 层 groupby_agg_series（仅支持内置聚合名，不支持 callable）
-        # 限制：Rust 路径按排序键返回且不过滤 None 键，仅在 sort=True 且键全非 None 时使用
-        if isinstance(func, str) and func not in ("quantile", "all", "any") and not args and not kwargs and self._sort:
+        # 8.90 快路径①：by=Series + 五类聚合 → Rust typed 单列内核
+        # （免键/值字符串化；None/NaN 键内核原生处理：dropna → 不入组 /
+        # 否则合成一组且排序置末；值列仅 int64/float64，其他 dtype → Err 回退）
+        if (
+            isinstance(func, str)
+            and func in ("sum", "mean", "count", "min", "max")
+            and not args
+            and not kwargs
+            and self._sort
+            and isinstance(self._by, Series)
+        ):
             try:
-                # 构造分组键字符串列表（按原 Series 顺序）
-                values = self._s.values
-                keys_list = [self._by_key(i, v) for i, v in enumerate(values)]
+                rust_keys, rust_vals = self._s._inner.groupby_agg_series_typed(
+                    self._by._inner, func, self._dropna, True
+                )
+                # 8.92: 值列 Rust 侧构造 typed Series（零穿越：name/dtype
+                # 由 inner 携带），免 list 往返 + dtype 重检测
+                return Series._from_inner(rust_vals, index=list(rust_keys))
+            except Exception:
+                pass
+
+        # 8.91: std/var → Rust typed Welford 内核（快路径① 同款门控；
+        # ddof/skipna 语义对齐主流库 3.1.1；非 int ddof / 负 ddof /
+        # 额外 kwargs → Python 回退）
+        if (
+            isinstance(func, str)
+            and func in ("std", "var")
+            and not args
+            and self._sort
+            and isinstance(self._by, Series)
+        ):
+            ddof = kwargs.get("ddof", 1)
+            skipna = kwargs.get("skipna", True)
+            if (
+                set(kwargs) <= {"ddof", "skipna"}
+                and isinstance(ddof, int)
+                and not isinstance(ddof, bool)
+                and ddof >= 0
+                and isinstance(skipna, bool)
+            ):
+                try:
+                    rust_keys, rust_vals = (
+                        self._s._inner.groupby_agg_series_std_var(
+                            self._by._inner,
+                            func,
+                            ddof,
+                            skipna,
+                            self._dropna,
+                            True,
+                        )
+                    )
+                    return Series._from_inner(rust_vals, index=list(rust_keys))
+                except Exception:
+                    pass
+
+        # 快路径②：其他 by 模式（callable/level/list/标量）→ 旧字符串内核
+        # （仅支持内置聚合名，不支持 callable）。键构造走 _all_keys O(n)
+        # （原逐行 _by_key 在 by=Series 模式下每行物化整列 = O(n²)）。
+        # 8.92: 门控收窄为内核支持的 11 类聚合（size/nunique/idxmin/idxmax/
+        # nth/sem 等 → 下方 Python 路径——旧内核对这些返回全缺失，修复该
+        # 潜在 bug）；内核输出 typed Series（int 列 + int 保持聚合 → int64，
+        # dtype 对齐快路径①），免旧 f64→int 还原扫描（该代码为死代码：
+        # 内核此前只返回 f64，all_int 恒 False）。
+        if (
+            isinstance(func, str)
+            and func in (
+                "sum", "mean", "count", "min", "max", "median", "std",
+                "var", "prod", "first", "last",
+            )
+            and not args
+            and not kwargs
+            and self._sort
+        ):
+            try:
+                keys_list = self._all_keys()
                 if all(k is not None for k in keys_list):
-                    by_str = list(keys_list)
                     rust_keys, rust_vals = self._s._inner.groupby_agg_series(
-                        by_str, func
+                        list(keys_list), func
                     )
-                    # Rust 返回 f64：输入全 int 且聚合保持 int 时还原 int（对齐 主流库 dtype）
-                    all_int = all(
-                        isinstance(v, int) and not isinstance(v, bool)
-                        for v in values
-                        if v is not None
-                    )
-                    keep_int = func in (
-                        "sum", "min", "max", "first", "last", "count", "prod", "size",
-                    )
-                    rust_keys_list = list(rust_keys)
-                    rust_vals_list = []
-                    for v in rust_vals:
-                        if v is None:
-                            rust_vals_list.append(None)
-                        elif (
-                            all_int
-                            and keep_int
-                            and isinstance(v, float)
-                            and v == int(v)
-                        ):
-                            rust_vals_list.append(int(v))
-                        else:
-                            rust_vals_list.append(v)
-                    return Series(
-                        rust_vals_list, index=rust_keys_list, name=self._s.name
-                    )
+                    return Series._from_inner(rust_vals, index=list(rust_keys))
             except Exception:
                 pass
 
@@ -1211,6 +1316,55 @@ class SeriesGroupBy:
                         result[pos] = j
                 return Series(result, name=self._s.name, index=self._s._index)
             if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
+                # 8.87: Rust 单趟分组状态内核（8.86 DGB 同内核；语义镜像逐组
+                # S 内核）。门控：无 args/kwargs（periods=1）+ 目标 Series
+                # int64/float64 + by Series（或 scalar by 单组）；不满足回退
+                # 下方逐组路径；env VF_DISABLE_GROUP_TRANSFORM_KERNEL 供电池
+                # A/B 差分
+                if (
+                    not args
+                    and not kwargs
+                    and self._s._dtype_str in ("int64", "float64")
+                    and not os.environ.get("VF_DISABLE_GROUP_TRANSFORM_KERNEL")
+                ):
+                    r = None
+                    if (
+                        isinstance(self._by, Series)
+                        and len(self._by) == len(self._s)
+                    ):
+                        try:
+                            r = self._s._inner.group_transform(
+                                self._by._inner, func, self._dropna
+                            )
+                        except ValueError:
+                            r = None
+                    elif (
+                        self._by is not None
+                        and not callable(self._by)
+                        and not isinstance(self._by, (list, tuple, Series))
+                    ):
+                        # scalar by = 单组 → 与整列操作等价
+                        if func == "cumsum":
+                            r = self._s.cumsum()._inner
+                        elif func == "cumprod":
+                            r = self._s.cumprod()._inner
+                        elif func == "cummin":
+                            r = self._s.cummin()._inner
+                        elif func == "cummax":
+                            r = self._s.cummax()._inner
+                        elif func == "diff":
+                            r = self._s.diff()._inner
+                        elif func == "shift":
+                            r = self._s.shift()._inner
+                        else:  # pct_change
+                            r = self._s.pct_change()._inner
+                    if r is not None:
+                        dtype_str = (
+                            "float64" if func == "pct_change" else self._s._dtype_str
+                        )
+                        return Series._from_inner(
+                            r, self._s._index, dtype_str=dtype_str
+                        )
                 # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
                 result = [None] * len(self._s)
                 for key, items in self._groups.items():
@@ -1428,7 +1582,7 @@ class SeriesGroupBy:
         会被转成字符串）。
         """
         sr = self._agg_single(f, *args, **kwargs)
-        vals = list(sr.values)
+        vals = sr.values
         sr_index = list(sr._index or [])
         if sr_index == list(keys):
             return vals

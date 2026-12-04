@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Dict
 # 懒加载代理：避免循环导入
 # ---------------------------------------------------------------------------
 import importlib as _importlib
+import os
 
 if TYPE_CHECKING:
     from ..dataframe import DataFrame
@@ -140,29 +141,41 @@ class DataFrameGroupBy:
         self._dropna = dropna
         self._observed = observed
 
-        # 分组: { key_tuple: [row_indices] } （优化：预取列 + 列表推导式提取 key）
-        self._groups: Dict[tuple, list] = {}
+        # 8.86: _groups 惰性构造 —— 键列校验/物化保留在构造时（错误时机与
+        # 快照语义不变），组映射首次访问才建（transform 快路径等不需要
+        # _groups 的调用方免 1M Python 循环）
         n = df._nrows
         # 键数组模式: self._by[0] 是键数组（单分组维度）；否则为列名
         if self._by and isinstance(self._by[0], (list, tuple)):
-            by_cols = [self._by[0]]
+            self._by_cols = [self._by[0]]
         else:
-            by_cols = [df._inner.get_column(c).values for c in self._by]
+            self._by_cols = [df._inner.get_column(c).values for c in self._by]
+        self._groups_n = n
+        self.__dict__["_groups_cache"] = None
 
-        for i in range(n):
-            key = tuple(col[i] for col in by_cols)
-            # dropna=True 时丢弃含 None 的键；dropna=False 保留所有键
-            if dropna and any(v is None for v in key):
-                continue
-            self._groups.setdefault(key, []).append(i)
-
-        # 排序组
-        if sort:
-            try:
-                self._groups = dict(sorted(self._groups.items()))
-            except TypeError:
-                # 不可排序键类型（含 None/混合类型）保持原顺序
-                pass
+    @property
+    def _groups(self) -> Dict[tuple, list]:
+        """惰性分组映射 { key_tuple: [row_indices] }（首次访问构造并缓存）。"""
+        g = self.__dict__.get("_groups_cache")
+        if g is None:
+            by_cols = self._by_cols
+            groups: Dict[tuple, list] = {}
+            for i in range(self._groups_n):
+                key = tuple(col[i] for col in by_cols)
+                # dropna=True 时丢弃含 None 的键；dropna=False 保留所有键
+                if self._dropna and any(v is None for v in key):
+                    continue
+                groups.setdefault(key, []).append(i)
+            # 排序组
+            if self._sort:
+                try:
+                    groups = dict(sorted(groups.items()))
+                except TypeError:
+                    # 不可排序键类型（含 None/混合类型）保持原顺序
+                    pass
+            self.__dict__["_groups_cache"] = groups
+            g = groups
+        return g
 
     def __getitem__(self, key):
         """按列名或列名列表选择分组后的列。"""
@@ -229,6 +242,65 @@ class DataFrameGroupBy:
         分组键作为 index 输出
         """
         agg_cols = list(agg_funcs.keys())
+
+        # 8.88: typed 单趟分组聚合内核（免键/值字符串化；内核直接输出最终
+        # 序，Python 端免 _groups 构建与重排）。门控：单 str 列 by + 全列同
+        # agg + agg ∈ 五类 + 聚合列全数值（int64/float64；bool/str 列走旧
+        # 路径）+ by 不在聚合列。env VF_DISABLE_GROUP_AGG_KERNEL 供电池 A/B
+        # 差分。
+        if (
+            agg_cols
+            and len(self._by) == 1
+            and not isinstance(self._by[0], (list, tuple))
+            and len(set(agg_funcs.values())) == 1
+            and not os.environ.get("VF_DISABLE_GROUP_AGG_KERNEL")
+        ):
+            single_agg = agg_funcs[agg_cols[0]]
+            if single_agg in ("sum", "mean", "count", "min", "max"):
+                by_col = self._by[0]
+                # level 分组物化的哨兵列（__grouper_level__*，存字符串化元组
+                # 键）不走 typed 内核——旧路径的 _unstringify_key 负责还原真实
+                # 元组/MultiIndex，内核返回的 str 键会绕过还原（round57 教训）。
+                if (
+                    not by_col.startswith("__grouper_level__")
+                    and by_col not in agg_funcs
+                    and all(
+                        self._df[c]._dtype_str in ("int64", "float64") for c in agg_cols
+                    )
+                ):
+                    by_idx = self._df._columns.index(by_col)
+                    try:
+                        rust_keys, rust_df = self._df._inner.groupby_agg_typed(
+                            by_idx, single_agg, self._dropna, self._sort
+                        )
+                    except (ValueError, RuntimeError):
+                        rust_keys = None
+                    if rust_keys is not None:
+                        new_data = {c: [] for c in agg_cols}
+                        for c in agg_cols:
+                            col_vals = rust_df.get_column(c).values
+                            # int 还原（镜像旧逻辑；int 列内核输出已是 int）
+                            src_int = self._df[c]._dtype_str == "int64"
+                            keep_int = single_agg == "count" or (
+                                single_agg in ("sum", "min", "max") and src_int
+                            )
+                            new_data[c] = [
+                                (
+                                    int(v)
+                                    if keep_int and isinstance(v, float) and v == int(v)
+                                    else v
+                                )
+                                for v in col_vals
+                            ]
+                        if self._as_index:
+                            out = DataFrame(new_data)
+                            out._index = list(rust_keys)
+                            return out
+                        # 主流库 3.1.1: as_index=False → 组键为常规列（前置）+ 索引重置
+                        data = {by_col: list(rust_keys)}
+                        data.update(new_data)
+                        return DataFrame(data)
+
         group_keys = list(self._groups.keys())
         # 优先调用 Rust 层（仅支持单列 by、所有列同一 agg 且在 Rust 支持列表中）
         # 键数组模式（self._by[0] 为 list/tuple）非列名，不能走 Rust 单列快路径
@@ -310,6 +382,10 @@ class DataFrameGroupBy:
             for i, by_col in enumerate(self._by):
                 result[by_col] = []
 
+        # 8.82: 每列只包装+物化一次（原逐组 self._df[c] 克隆 + ser.iloc 整列
+        # 物化 = O(n_groups×n)）；逐组从物化列表构造子 Series
+        col_meta = {c: self._df[c] for c in agg_cols}
+        col_vals = {c: col_meta[c].values for c in agg_cols}
         for key in group_keys:
             idxs = self._groups[key]
             if not self._as_index:
@@ -319,8 +395,12 @@ class DataFrameGroupBy:
                 else:
                     result[self._by[0]].append(key)
             for c in agg_cols:
-                ser = self._df[c]
-                sub = ser.iloc[idxs]
+                cv = col_vals[c]
+                sub = Series(
+                    [cv[i] for i in idxs],
+                    name=col_meta[c].name,
+                    dtype=col_meta[c]._dtype_str,
+                )
                 func = agg_funcs[c]
                 if func == "sum":
                     result[c].append(sub.sum())
@@ -482,7 +562,7 @@ class DataFrameGroupBy:
                 src, f = spec
                 sr = self[src].agg(f, *args)
                 sr_index = list(sr._index or [])
-                sr_vals = list(sr.values)
+                sr_vals = sr.values
                 pos = {k: i for i, k in enumerate(sr_index)}
                 result[str(new_name)] = [
                     sr_vals[pos[_key_label(k)]] if _key_label(k) in pos else None
@@ -1275,7 +1355,7 @@ class DataFrameGroupBy:
                 for f in func:
                     sr = self[c].agg(f, *args, **kwargs)
                     sr_index = list(sr._index) if sr._index is not None else []
-                    key_map = dict(zip(sr_index, list(sr.values)))
+                    key_map = dict(zip(sr_index, sr.values))
                     col_vals = [None] * self._df._nrows
                     for key, idxs in self._groups.items():
                         val = key_map.get(_key_label(key))
@@ -1294,7 +1374,7 @@ class DataFrameGroupBy:
             for c, f in func.items():
                 sr = self[c].agg(f)
                 sr_index = list(sr._index) if sr._index is not None else []
-                key_map = dict(zip(sr_index, list(sr.values)))
+                key_map = dict(zip(sr_index, sr.values))
                 for key, idxs in self._groups.items():
                     val = key_map.get(_key_label(key))
                     for i in idxs:
@@ -1320,10 +1400,40 @@ class DataFrameGroupBy:
                 c: [None] * self._df._nrows for c in other_cols
             }
             if func in ("cumsum", "cumprod", "cummin", "cummax", "diff", "shift", "pct_change"):
+                # 8.86: Rust 单趟分组状态内核（语义镜像逐组 S 内核；门控：无
+                # args/kwargs（periods=1）+ 单 str 列键 + 目标列全
+                # int64/float64；不满足回退下方逐组路径；env
+                # VF_DISABLE_GROUP_TRANSFORM_KERNEL 供电池 A/B 差分）
+                if (
+                    not args
+                    and not kwargs
+                    and len(self._by) == 1
+                    and isinstance(self._by[0], str)
+                    and all(
+                        self._df._inner.get_column(c).dtype in ("int64", "float64")
+                        for c in other_cols
+                    )
+                    and not os.environ.get("VF_DISABLE_GROUP_TRANSFORM_KERNEL")
+                ):
+                    try:
+                        r = self._df._inner.group_transform(
+                            self._df._inner.get_column(self._by[0]),
+                            other_cols,
+                            func,
+                            self._dropna,
+                        )
+                    except ValueError:
+                        r = None
+                    if r is not None:
+                        return DataFrame._from_inner(r, index=list(self._df._index))
                 # 主流库 3.1.1: transformation_kernel（per-row 变换、结果长度=组长度、非 reduce+广播）
+                # 8.82: 每列物化一次、逐组从列表建子 Series（原逐组 df.iloc 每次
+                # 重新物化全部列 = O(n_groups×n×k)，1M×1000 组曾 109s）
+                col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
                 for c in other_cols:
+                    cv = col_vals[c]
                     for key, idxs in self._groups.items():
-                        sub_s = self._df.iloc[idxs][c]
+                        sub_s = Series([cv[i] for i in idxs], name=c)
                         if func == "cumsum":
                             rvals = sub_s.cumsum().values
                         elif func == "cumprod":
@@ -1345,7 +1455,7 @@ class DataFrameGroupBy:
                 for c in other_cols:
                     sr = self[c].agg(func, *args, **kwargs)
                     sr_index = list(sr._index) if sr._index is not None else []
-                    key_map = dict(zip(sr_index, list(sr.values)))
+                    key_map = dict(zip(sr_index, sr.values))
                     for key, idxs in self._groups.items():
                         val = key_map.get(_key_label(key))
                         for i in idxs:
@@ -1357,8 +1467,15 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in all_cols
         }
+        # 8.82: 每列物化一次、逐组从列表建子 DataFrame（原逐组 df.iloc 每次
+        # 重新物化全部列 = O(n_groups×n×k)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in all_cols}
+        df_index = self._df._index
         for key, idxs in self._groups.items():
-            sub_df = self._df.iloc[idxs]
+            sub_df = DataFrame(
+                {c: [col_vals[c][i] for i in idxs] for c in all_cols},
+                index=[df_index[i] for i in idxs] if df_index is not None else None,
+            )
             transformed = func(sub_df, *args, **kwargs)
             if isinstance(transformed, DataFrame):
                 for c in self._df._columns:
@@ -1377,8 +1494,15 @@ class DataFrameGroupBy:
         :param func: 接收 DataFrame 返回 bool 的函数
         """
         keep_indices = []
+        # 8.82: 每列物化一次、逐组从列表建子 DataFrame（原逐组 df.iloc 每次
+        # 重新物化全部列 = O(n_groups×n×k)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in self._df._columns}
+        df_index = self._df._index
         for key, idxs in self._groups.items():
-            sub_df = self._df.iloc[idxs]
+            sub_df = DataFrame(
+                {c: [col_vals[c][i] for i in idxs] for c in self._df._columns},
+                index=[df_index[i] for i in idxs] if df_index is not None else None,
+            )
             if func(sub_df, *args, **kwargs):
                 keep_indices.extend(idxs)
         return self._df.iloc[keep_indices]
@@ -1389,9 +1513,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 cum = 0
                 for j, idx in enumerate(idxs):
                     if vals[j] is not None:
@@ -1407,9 +1534,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 cum = 1
                 for j, idx in enumerate(idxs):
                     if vals[j] is not None:
@@ -1425,9 +1555,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 cur_max = None
                 for j, idx in enumerate(idxs):
                     if vals[j] is not None:
@@ -1443,9 +1576,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 cur_min = None
                 for j, idx in enumerate(idxs):
                     if vals[j] is not None:
@@ -1464,9 +1600,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 for j, idx in enumerate(idxs):
                     if (
                         j >= periods
@@ -1488,9 +1627,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 for j, idx in enumerate(idxs):
                     if j >= periods:
                         result[c][idx] = vals[j - periods]
@@ -1511,9 +1653,12 @@ class DataFrameGroupBy:
         result: Dict[str, list] = {
             c: [None] * self._df._nrows for c in other_cols
         }
+        # 8.82: 每列物化一次（原逐组 get_column 深拷贝+整列物化 = O(n_groups×n)）
+        col_vals = {c: self._df._inner.get_column(c).values for c in other_cols}
         for idxs in self._groups.values():
             for c in other_cols:
-                vals = [self._df._inner.get_column(c).values[i] for i in idxs]
+                cv = col_vals[c]
+                vals = [cv[i] for i in idxs]
                 if method == "ffill":
                     last_valid = None
                     fill_count = 0

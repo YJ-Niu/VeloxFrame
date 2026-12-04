@@ -285,35 +285,6 @@ impl Series {
         Some(result)
     }
 
-    /// 样本峰度（4 阶中心矩）。
-    /// - skipna=True：跳过 None 和 NaN
-    /// - n < 4 时返回 None
-    /// - bias=false 时进行无偏修正
-    /// - fisher=false 时返回 Pearson 峰度（Fisher 峰度 + 3）
-    pub fn kurt(&self, bias: bool, fisher: bool) -> Option<f64> {
-        let filtered = self.collect_non_null_f64()?;
-        let n = filtered.len();
-        if n < 4 {
-            return None;
-        }
-        let m = filtered.iter().sum::<f64>() / n as f64;
-        let var = filtered.iter().map(|x| (x - m).powi(2)).sum::<f64>() / n as f64;
-        if var == 0.0 {
-            return Some(0.0);
-        }
-        let std = var.sqrt();
-        let mut g2 =
-            filtered.iter().map(|x| (x - m).powi(4)).sum::<f64>() / (n as f64 * std.powi(4)) - 3.0;
-        if !bias && n > 3 {
-            let factor = ((n - 1) * (n + 1)) as f64 / ((n - 2) * (n - 3)) as f64;
-            g2 = factor * (g2 + 6.0 / (n as f64 + 1.0));
-        }
-        if !fisher {
-            g2 += 3.0;
-        }
-        Some(g2)
-    }
-
     // ---------- 平均绝对偏差 ----------
 
     /// 平均绝对偏差：mean(|x - mean(x)|)
@@ -646,23 +617,6 @@ mod tests {
     fn test_skew_too_few() {
         let s = Series::new_float(None, vec![Some(1.0), Some(2.0)]);
         assert_eq!(s.skew(true), None);
-    }
-
-    #[test]
-    fn test_kurt_basic() {
-        // 均匀分布峰度 < 0（Fisher）
-        let s = Series::new_float(None, (1..=7).map(|i| Some(i as f64)).collect::<Vec<_>>());
-        let v = s.kurt(true, true).expect("kurt 应返回值");
-        assert!(v < 0.0, "均匀分布 Fisher 峰度 < 0, got {v}");
-    }
-
-    #[test]
-    fn test_kurt_pearson() {
-        // Pearson 峰度 = Fisher + 3
-        let s = Series::new_float(None, (1..=10).map(|i| Some(i as f64)).collect::<Vec<_>>());
-        let f = s.kurt(true, true).unwrap();
-        let p = s.kurt(true, false).unwrap();
-        assert!((p - f - 3.0).abs() < 1e-9);
     }
 
     #[test]

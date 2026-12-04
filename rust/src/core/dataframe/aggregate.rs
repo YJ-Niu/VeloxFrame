@@ -12,13 +12,6 @@ use crate::core::series::Series;
 impl DataFrame {
     // ---------- 列并行批量方法（Python 层变薄：一次性 R 调用） ----------
 
-    /// 所有列并行执行批量聚合（每个 Series 调用 batch_agg）
-    /// aggs: 聚合名列表如 ["count","sum","mean","std","min","max"]
-    /// 返回: 按列顺序，每列对应一个聚合结果 Vec<Option<f64>>（长度 = aggs.len()）
-    pub fn par_batch_agg(&self, aggs: &[String]) -> Vec<Vec<Option<f64>>> {
-        self.data.par_iter().map(|s| s.batch_agg(aggs)).collect()
-    }
-
     /// 所有列并行计算 sum（跳过 None / NaN）
     /// 返回按列顺序的结果: f64 列返回值，非数值列返回 None
     pub fn par_sum_all(&self) -> Vec<Option<f64>> {

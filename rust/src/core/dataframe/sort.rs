@@ -5,7 +5,10 @@
 
 use rayon::prelude::*;
 
-use crate::core::dataframe::{DataFrame, cmp_opt_f64, cmp_opt_ord, cmp_opt_str, gather_series};
+use crate::core::dataframe::{
+    DataFrame, cmp_key_opt_f64, cmp_key_opt_ord, cmp_key_opt_str, cmp_opt_f64, cmp_opt_ord,
+    cmp_opt_str, gather_series,
+};
 use crate::core::dtype::ColumnData;
 use crate::core::series::Series;
 
@@ -94,6 +97,80 @@ impl DataFrame {
             columns: self.columns.clone(),
             data: n_data,
         }
+    }
+
+    /// 8.84: 多键排序。by = (列索引, ascending, na_first) 列表，按序比较，
+    /// 相等继续下一键（稳定排序保持原序）。None 位置由 na_first 独立决定
+    /// （pandas na_position 语义）；NaN 视为普通值（与 Python 路径一致）。
+    /// 返回 (排序后帧, 置换 perm：perm[i] = 排序后第 i 位对应的原行号)。
+    pub fn sort_values_multi(&self, by: &[(usize, bool, bool)]) -> (DataFrame, Vec<usize>) {
+        let nrows = self.nrows();
+        if by.is_empty() || nrows == 0 || self.data.is_empty() {
+            return (self.clone(), (0..nrows).collect());
+        }
+        let mut perm: Vec<usize> = (0..nrows).collect();
+        perm.sort_by(|&a, &b| {
+            for &(col_idx, ascending, na_first) in by {
+                let ord = match self.data.get(col_idx) {
+                    Some(s) => match &s.data {
+                        ColumnData::Int(v) => cmp_key_opt_ord(
+                            v.get(a).and_then(|x| x.as_ref()),
+                            v.get(b).and_then(|x| x.as_ref()),
+                            ascending,
+                            na_first,
+                        ),
+                        ColumnData::Float(v) => cmp_key_opt_f64(
+                            v.get(a).and_then(|x| *x),
+                            v.get(b).and_then(|x| *x),
+                            ascending,
+                            na_first,
+                        ),
+                        ColumnData::Bool(v) => cmp_key_opt_ord(
+                            v.get(a).and_then(|x| x.as_ref()),
+                            v.get(b).and_then(|x| x.as_ref()),
+                            ascending,
+                            na_first,
+                        ),
+                        ColumnData::String(v) => cmp_key_opt_str(
+                            v.get(a).and_then(|x| x.as_deref()),
+                            v.get(b).and_then(|x| x.as_deref()),
+                            ascending,
+                            na_first,
+                        ),
+                        ColumnData::Categorical(c) => {
+                            let sa = c.codes.get(a).and_then(|code| {
+                                code.as_ref()
+                                    .and_then(|&idx| c.categories.get(idx as usize))
+                                    .map(|s| s.as_str())
+                            });
+                            let sb = c.codes.get(b).and_then(|code| {
+                                code.as_ref()
+                                    .and_then(|&idx| c.categories.get(idx as usize))
+                                    .map(|s| s.as_str())
+                            });
+                            cmp_key_opt_str(sa, sb, ascending, na_first)
+                        }
+                    },
+                    None => std::cmp::Ordering::Equal,
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        let n_data: Vec<Series> = self
+            .data
+            .par_iter()
+            .map(|s| gather_series(s, &perm))
+            .collect();
+        (
+            DataFrame {
+                columns: self.columns.clone(),
+                data: n_data,
+            },
+            perm,
+        )
     }
 
     /// 按索引排序

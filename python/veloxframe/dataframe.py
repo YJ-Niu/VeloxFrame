@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from itertools import compress
 
 import rsarray as rnp
 
@@ -23,6 +24,7 @@ from ._internal._sentinels import (  # noqa: F401
     no_default_false,
     no_default_true,
 )
+from ._internal._series_helpers import shared_default_index
 from ._internal._dataframe_helpers import (
     _convert_list_to_basic,
     _is_ndarray,
@@ -102,7 +104,7 @@ class DataFrame:
                 col_name = columns[0] if len(columns) > 0 else col_name
             if index is None:
                 index = list(data._index) if data._index is not None else None
-            data = {col_name: list(data.values)}
+            data = {col_name: data.values}
 
         # 如果输入是 DataFrame，直接复制
         if isinstance(data, DataFrame):
@@ -113,7 +115,7 @@ class DataFrame:
             col_dict = {}
             for c in columns:
                 if c in data._columns:
-                    col_dict[c] = list(data._inner.get_column(c).values)
+                    col_dict[c] = data._inner.get_column(c).values
                 else:
                     col_dict[c] = [None] * data._nrows
         else:
@@ -392,7 +394,8 @@ class DataFrame:
         elif index is not None:
             self._index = list(index)
         else:
-            self._index = list(range(n))
+            # 默认 0..n-1 索引：同长度共享列表（免重复物化 1M PyLong）
+            self._index = shared_default_index(n)
         self._index_explicit = index is not None
         # MultiIndex 元数据缓存（供 sub(level=...) 等使用）
         self._index_names: Optional[list] = (
@@ -449,7 +452,7 @@ class DataFrame:
         str_value = [str(c) if not isinstance(c, str) else c for c in value]
         # 更新 Rust 端 column 名称 - 通过重命名每个 series
         # MVP 简化: 用 values 重建
-        old_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        old_data = {c: self._inner.get_column(c).values for c in self._columns}
         new_series = [
             _PySeries(old_data[c], str_value[i]) for i, c in enumerate(self._columns)
         ]
@@ -468,7 +471,7 @@ class DataFrame:
                 dt = ser.dtype
                 # 映射 Rust 层 dtype
                 if dt == "object":
-                    vals = list(ser.values)
+                    vals = ser.values
                     non_null = [v for v in vals if v is not None]
                     if non_null:
                         if all(isinstance(v, str) for v in non_null):
@@ -549,14 +552,14 @@ class DataFrame:
             # 保存 Index 对象引用，用于共享
             self._cached_index_ref = value
         if isinstance(value, MultiIndex):
-            values = list(value.values)
+            values = value.values
             names = getattr(value, "names", None)
         elif isinstance(value, Index):
-            values = list(value.values)
+            values = value.values
             names = getattr(value, "name", None)
             freq = getattr(value, "_freq", None)
         elif isinstance(value, RangeIndex):
-            values = list(value.values)
+            values = value.values
         elif isinstance(value, list):
             values = list(value)
         elif isinstance(value, dict):
@@ -732,11 +735,11 @@ class DataFrame:
 
         for c in self._columns:
             ser = self._inner.get_column(c)
-            values = list(ser.values)
+            values = ser.values
             if isinstance(other, DataFrame):
                 if c in other._columns:
                     other_ser = other._inner.get_column(c)
-                    other_values = list(other_ser.values)
+                    other_values = other_ser.values
                     if len(values) == len(other_values) and union_index == self_index:
                         # 长度相同且索引一致：直接逐元素比较
                         new_data[c] = [
@@ -767,7 +770,7 @@ class DataFrame:
                         if other._index is not None
                         else list(range(len(other)))
                     )
-                    other_values = list(other.values)
+                    other_values = other.values
                     other_map = dict(zip(other_idx, other_values))
                     # level 处理
                     if (
@@ -811,7 +814,7 @@ class DataFrame:
             for c in other._columns:
                 if c not in self._columns:
                     other_ser = other._inner.get_column(c)
-                    other_values = list(other_ser.values)
+                    other_values = other_ser.values
                     other_map = dict(zip(other_index, other_values))
                     new_data[c] = [
                         _compare_pair(None, other_map.get(idx)) for idx in union_index
@@ -1083,11 +1086,11 @@ class DataFrame:
 
         for c in self._columns:
             ser = self._inner.get_column(c)
-            values = list(ser.values)
+            values = ser.values
             if isinstance(other, DataFrame):
                 if c in other._columns:
                     other_ser = other._inner.get_column(c)
-                    other_values = list(other_ser.values)
+                    other_values = other_ser.values
                     if len(values) == len(other_values):
                         # 长度相同：直接逐元素运算
                         new_data[c] = [
@@ -1118,7 +1121,7 @@ class DataFrame:
                         if other._index is not None
                         else list(range(len(other)))
                     )
-                    other_values = list(other.values)
+                    other_values = other.values
                     other_map = dict(zip(other_index, other_values))
                     # level 处理：当 self._index 是 MultiIndex (tuple list) 时，
                     # 按指定层级的标签与 other 的索引对齐
@@ -1168,7 +1171,7 @@ class DataFrame:
             for c in other._columns:
                 if c not in self._columns:
                     other_ser = other._inner.get_column(c)
-                    other_values = list(other_ser.values)
+                    other_values = other_ser.values
                     other_map = dict(zip(other_index, other_values))
                     new_data[c] = [
                         _apply_op(None, other_map.get(idx)) for idx in union_index
@@ -1390,10 +1393,12 @@ class DataFrame:
             or all(x in self._columns or str(x) in self._columns for x in key)
         ):
             col_key = {c: c if c in self._columns else str(c) for c in key}
-            new_data = {
-                c: list(self._inner.get_column(col_key[c]).values) for c in key
-            }
-            new_df = DataFrame(new_data, index=self._index)
+            # 8.82: get_column 深拷贝 + _from_inner 零穿越（原整列物化 + 构造器重解析）
+            names = [c if isinstance(c, str) else str(c) for c in key]
+            new_df = DataFrame._from_inner(
+                _PyDataFrame(names, [self._inner.get_column(col_key[c]) for c in key]),
+                index=list(self._index) if self._index is not None else None,
+            )
             stored = set(col_key.values())
             new_df._col_dtypes = {
                 k: v for k, v in self._col_dtypes.items() if k in stored
@@ -1512,9 +1517,9 @@ class DataFrame:
         for c in cols:
             ser = self._inner.get_column(c)
             if mask_inner is not None:
-                new_data[c] = list(ser.filter_series(mask_inner).values)
+                new_data[c] = ser.filter_series(mask_inner).values
             else:
-                new_data[c] = list(ser.filter(mask_bool).values)
+                new_data[c] = ser.filter(mask_bool).values
         new_index = [i for i, m in zip(self._index, mask_bool) if m]
         return DataFrame(new_data, index=new_index)
 
@@ -1526,7 +1531,7 @@ class DataFrame:
         """
         if columns is None:
             columns = self._columns
-        return {c: list(self._inner.get_column(c).values) for c in columns}
+        return {c: self._inner.get_column(c).values for c in columns}
 
     def _filter_with_dataframe_mask(self, mask_df: "DataFrame") -> "DataFrame":
         """使用 DataFrame 作为布尔掩码过滤。True 保留值，False 置为 NaN。
@@ -1538,10 +1543,10 @@ class DataFrame:
         col_dtype_overrides: Dict[str, str] = {}
         for c in self._columns:
             ser = self._inner.get_column(c)
-            values = list(ser.values)
+            values = ser.values
             if c in mask_df._columns:
                 mask_ser = mask_df._inner.get_column(c)
-                mask_values = list(mask_ser.values)
+                mask_values = mask_ser.values
                 # True 保留原值，False 置为 NaN（而非 None）
                 import math
 
@@ -1613,7 +1618,7 @@ class DataFrame:
                     or self._inner.get_column(key).dtype == _series_dtype
                 )
             )
-            values = None if _zc else list(value.values)
+            values = None if _zc else value.values
             if not _zc and len(values) < self._nrows:
                 values = values + [None] * (self._nrows - len(values))
             if value.dtype == "category":
@@ -1649,7 +1654,7 @@ class DataFrame:
                     # 清除不再适用的 dtype 覆盖
                     del self._col_dtypes[key]
         elif isinstance(value, _PySeries):
-            values = list(value.values)
+            values = value.values
             if len(values) < self._nrows:
                 values = values + [None] * (self._nrows - len(values))
         elif _is_ndarray(value):
@@ -1680,7 +1685,7 @@ class DataFrame:
             and not isinstance(value, str)
         ):
             # 处理 DatetimeSeries 等有 values 属性的可迭代对象
-            values = list(value.values)
+            values = value.values
             if len(values) < self._nrows:
                 values = values + [None] * (self._nrows - len(values))
             # 检测 DatetimeSeries (duck-typing: dtype 属性返回 datetime64)
@@ -1726,7 +1731,7 @@ class DataFrame:
         if key in self._columns:
             # 更新现有列：重建 DataFrame，保持原列 dtype
             new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
+                c: self._inner.get_column(c).values for c in self._columns
             }
             # 获取原列 dtype，整数赋值给 float 列时保持 float 类型
             orig_dtype = self._inner.get_column(key).dtype
@@ -1748,7 +1753,7 @@ class DataFrame:
         else:
             # 新增列
             new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
+                c: self._inner.get_column(c).values for c in self._columns
             }
             new_data[key] = values
             self._reload(new_data)
@@ -1782,7 +1787,7 @@ class DataFrame:
                     col_values[k] = [None] * self._nrows
         elif isinstance(value, Series):
             # Series: 广播到所有 keys
-            vals = list(value.values)
+            vals = value.values
             if len(vals) < self._nrows:
                 vals = vals + [None] * (self._nrows - len(vals))
             for k in keys:
@@ -1811,7 +1816,7 @@ class DataFrame:
                 )
 
         # 重建 DataFrame：保留未修改列 + 更新指定列
-        new_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        new_data = {c: self._inner.get_column(c).values for c in self._columns}
         for k, vs in col_values.items():
             new_data[k] = vs
             # 新增列：追加到 _columns/_raw_columns
@@ -1828,13 +1833,13 @@ class DataFrame:
         new_data = {}
         for c in self._columns:
             ser = self._inner.get_column(c)
-            values = list(ser.values)
+            values = ser.values
             if c in mask_df._columns:
                 mask_ser = mask_df._inner.get_column(c)
-                mask_values = list(mask_ser.values)
+                mask_values = mask_ser.values
                 if isinstance(value, DataFrame) and c in value._columns:
                     val_ser = value._inner.get_column(c)
-                    val_values = list(val_ser.values)
+                    val_values = val_ser.values
                     values = [
                         v if not m else val_v
                         for v, m, val_v in zip(values, mask_values, val_values)
@@ -1870,7 +1875,7 @@ class DataFrame:
         )
         for c in self._columns:
             ser = self._inner.get_column(c)
-            values = list(ser.values)
+            values = ser.values
             new_values = []
             val_idx = 0
             for i, m in enumerate(mask):
@@ -1919,7 +1924,7 @@ class DataFrame:
         ser = self._inner.get_column(name)
         if name in self._col_dtypes:
             override = self._col_dtypes[name]
-            vals = list(ser.values)
+            vals = ser.values
             if override == "datetime64[us]":
                 # datetime 列在 Rust 层以字符串存储，这里还原为 datetime 对象
                 from datetime import datetime
@@ -1991,7 +1996,7 @@ class DataFrame:
         if n < 0:
             n = max(self._nrows + n, 0)
         cols = self._columns
-        new_data = {c: list(self._inner.get_column(c).head(n).values) for c in cols}
+        new_data = {c: self._inner.get_column(c).head(n).values for c in cols}
         new_df = DataFrame(new_data, index=self._index[:n])
         new_df._col_dtypes = dict(self._col_dtypes)
         new_df._col_categories = dict(self._col_categories)
@@ -2002,7 +2007,7 @@ class DataFrame:
         if n < 0:
             n = max(self._nrows + n, 0)
         cols = self._columns
-        new_data = {c: list(self._inner.get_column(c).tail(n).values) for c in cols}
+        new_data = {c: self._inner.get_column(c).tail(n).values for c in cols}
         new_df = DataFrame(new_data, index=self._index[-n:])
         new_df._col_dtypes = dict(self._col_dtypes)
         new_df._col_categories = dict(self._col_categories)
@@ -2067,7 +2072,7 @@ class DataFrame:
             """根据来源返回长度为 n 的值列表。"""
             kind, info = src
             if kind == "col":
-                return list(self._inner.get_column(info).values)
+                return self._inner.get_column(info).values
             # kind == 'lvl'：从 MultiIndex tuple 中取对应级别
             li: int = info
             vals: List[object] = [None] * n
@@ -2096,6 +2101,40 @@ class DataFrame:
             na_list = list(na_position)
         else:
             na_list = [na_position] * len(by)
+
+        # 8.84: 全列来源 + 无 key 函数 → Rust 多键排序内核（C 级比较 + rayon
+        # 行重排 + perm 返回；原 cmp_to_key 为 O(n log n) Python 级比较，
+        # 1M×4 多键 ≈476ms）。level 来源 / key 函数 → 下方原路径。
+        by_specs: Optional[List[Tuple[int, bool, bool]]] = None
+        if key is None:
+            specs: Optional[List[Tuple[int, bool, bool]]] = []
+            for j, (_, (kind, info)) in enumerate(src_by):
+                if kind != "col":
+                    specs = None
+                    break
+                ci = self._inner.column_index(info)
+                if ci is None:
+                    specs = None
+                    break
+                specs.append((ci, bool(asc_list[j]), na_list[j] == "first"))
+            by_specs = specs
+        if by_specs is not None:
+            sorted_inner, perm = self._inner.sort_values_multi(by_specs)
+            new_index = (
+                list(range(n)) if ignore_index else [self._index[i] for i in perm]
+            )
+            out = DataFrame._from_inner(sorted_inner, index=new_index)
+            if not ignore_index:
+                if self._index_names is not None:
+                    out._index_names = list(self._index_names)
+                if getattr(self, "_index_name_val", None) is not None:
+                    out._index_name_val = self._index_name_val
+            if inplace:
+                self.__dict__.update(out.__dict__)
+                if ignore_index:
+                    self._index_names = None
+                return self
+            return out
 
         # key 可为 callable 或 {列名: callable} 字典
         if key is None or callable(key):
@@ -2177,7 +2216,7 @@ class DataFrame:
         # 使用字典推导式替代显式 for 循环
         bool_mask = [bool(x) for x in mask]
         new_data = {
-            c: list(self._inner.get_column(c).filter(bool_mask).values)
+            c: self._inner.get_column(c).filter(bool_mask).values
             for c in self._columns
         }
         return DataFrame(new_data)
@@ -2555,7 +2594,7 @@ class DataFrame:
             )
 
         # 主流库 3.1.1: merge 结果索引恒重置为 RangeIndex
-        result_df._index = list(range(result_df._nrows))
+        result_df._index = shared_default_index(result_df._nrows)
         result_df._cached_index_ref = None
 
         return result_df
@@ -2636,28 +2675,33 @@ class DataFrame:
                     return any(v is not None for v in row_values)
                 raise ValueError(f"invalid how: {how}")
 
-            # 批量预取列值，消除 N×M 次 PyO3 跨边界
-            col_cache = self._cache_columns(cols_to_check)
-            keep_mask = [
-                _keep_row([col_cache[c][i] for c in cols_to_check]) for i in range(n)
-            ]
+            # 快路径：无 subset/thresh 的 how="any" → Rust 整帧内核（rayon 行并行，
+            # 与 Python 侧 "all(v is not None)" 语义一致：NaN 两侧均视为非缺失）
+            if subset is None and thresh is None and how == "any":
+                keep_mask = self._inner.notnull_rows()
+            else:
+                # 批量预取列值，消除 N×M 次 PyO3 跨边界
+                col_cache = self._cache_columns(cols_to_check)
+                keep_mask = [
+                    _keep_row([col_cache[c][i] for c in cols_to_check])
+                    for i in range(n)
+                ]
 
-            # 同样预取所有列用于重建
-            full_cache = self._cache_columns(self._columns)
-            new_data = {
-                c: [full_cache[c][i] for i in range(n) if keep_mask[i]]
-                for c in self._columns
-            }
-            new_index = [self._index[i] for i in range(n) if keep_mask[i]]
-            if ignore_index:
-                new_index = list(range(len(new_index)))
+            # 列重建走 Rust filter_rows（免 Python 逐列过滤 + DataFrame 重解析）
+            new_inner = self._inner.filter_rows(keep_mask)
+            if ignore_index or self._index is None:
+                new_index = shared_default_index(new_inner.nrows)
+            else:
+                new_index = list(compress(self._index, keep_mask))
 
             if inplace:
-                self._reload(new_data)
+                self._inner = new_inner
                 self._index = new_index
-                self._nrows = len(new_index)
+                self._nrows = new_inner.nrows
+                self._cached_index_ref = None
+                self._col_object_values = {}
                 return None
-            return DataFrame(new_data, index=new_index)
+            return DataFrame._from_inner(new_inner, index=new_index, src=self)
 
         elif axis == 1:
             # 按列删除
@@ -2676,19 +2720,19 @@ class DataFrame:
             keep_cols = [
                 c
                 for c in self._columns
-                if _keep_col(list(self._inner.get_column(c).values))
+                if _keep_col(self._inner.get_column(c).values)
             ]
 
-            new_data = {c: list(self._inner.get_column(c).values) for c in keep_cols}
+            new_data = {c: self._inner.get_column(c).values for c in keep_cols}
 
             if inplace:
                 self._reload(new_data)
                 self._columns = keep_cols
                 if ignore_index:
-                    self._index = list(range(self._nrows))
+                    self._index = shared_default_index(self._nrows)
                 return None
             if ignore_index:
-                return DataFrame(new_data, index=list(range(self._nrows)))
+                return DataFrame(new_data, index=shared_default_index(self._nrows))
             return DataFrame(new_data, index=self._index)
 
         else:
@@ -2981,7 +3025,7 @@ class DataFrame:
         # 获取列数据
         def _get_col_data(c):
             col = self._inner.get_column(c)
-            values = list(col.values)
+            values = col.values
             if raw:
                 # 转为 rsarray ndarray
                 try:
@@ -3107,7 +3151,7 @@ class DataFrame:
                 new_data = {}
                 for i, c in enumerate(self._columns):
                     s = results[i]
-                    new_data[c] = list(s.values)
+                    new_data[c] = s.values
                 # index 来自第一个 Series
                 first_series = results[0]
                 df_index = first_series._index if first_series._index else None
@@ -3191,18 +3235,17 @@ class DataFrame:
         :param deep: True=深拷贝, False=浅拷贝
         """
         if deep:
-            new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
-            }
-            new_index = list(self._index) if self._index is not None else None
-            new_df = DataFrame(new_data, index=new_index)
-            new_df._col_dtypes = dict(self._col_dtypes)
-            new_df._col_categories = dict(self._col_categories)
-            # 保留索引元数据
-            if self._index_names is not None:
-                new_df._index_names = list(self._index_names)
-            new_df._index_name_val = self._index_name_val
-            new_df._columns_name = self._columns_name
+            # 快路径: get_column 即 Rust 数据深拷贝 (owned ColumnData)，直接组装
+            # 新 _PyDataFrame 零穿越包装——免 Python 逐列物化 + 构造器重解析；
+            # 索引元数据经 src= 继承（索引列表另行拷贝避免别名）
+            new_df = DataFrame._from_inner(
+                _PyDataFrame(
+                    list(self._columns),
+                    [self._inner.get_column(c) for c in self._columns],
+                ),
+                index=list(self._index) if self._index is not None else None,
+                src=self,
+            )
             new_df._flags = dict(getattr(self, "_flags", {}))
             if hasattr(self, "_attrs"):
                 new_df._attrs = dict(self._attrs)
@@ -3402,7 +3445,7 @@ class DataFrame:
                     )
         n = len(numeric_cols)
         # 预取所有数值列的值，避免循环内重复取值
-        col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
+        col_values = {c: self._inner.get_column(c).values for c in numeric_cols}
 
         def _pearson(pairs):
             """计算 pearson 相关系数。"""
@@ -3534,7 +3577,7 @@ class DataFrame:
                     )
         n = len(numeric_cols)
         # 预取所有数值列的值，避免循环内重复取值
-        col_values = {c: list(self._inner.get_column(c).values) for c in numeric_cols}
+        col_values = {c: self._inner.get_column(c).values for c in numeric_cols}
 
         def _cov(a_vals, b_vals, ddof_eff, has_missing):
             """计算两列之间的协方差（主流库 3.1.1 双分支语义）。
@@ -3680,12 +3723,14 @@ class DataFrame:
                 results = {c: v for c, v in results.items() if v is not None}
             return Series(list(results.values()), index=list(results.keys()))
         elif isinstance(other, Series):
+            # 只物化一次，len 与 map 复用（原 .values 被调两次 = 两次全量物化）
+            other_vals = other.values
             other_index = (
                 list(other._index)
                 if other._index
-                else list(range(len(other.values)))
+                else list(range(len(other_vals)))
             )
-            other_map = dict(zip(other_index, other.values))
+            other_map = dict(zip(other_index, other_vals))
             results = {
                 c: _pearson(
                     [
@@ -3751,7 +3796,7 @@ class DataFrame:
                         self._inner = new_inner
                         self._nrows = new_nrows
                         self._index = (
-                            list(range(new_nrows))
+                            shared_default_index(new_nrows)
                             if ascending
                             else list(range(new_nrows - 1, -1, -1))
                         )
@@ -3805,10 +3850,8 @@ class DataFrame:
                 )
 
             order = [i for _, i in indexed]
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in order]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in order] for c in self._columns}
             new_index = [self._index[i] for i in order]
 
             if inplace:
@@ -3819,7 +3862,7 @@ class DataFrame:
         elif axis == 1:
             # 按列名排序
             new_cols = sorted(self._columns, reverse=not ascending)
-            new_data = {c: list(self._inner.get_column(c).values) for c in new_cols}
+            new_data = {c: self._inner.get_column(c).values for c in new_cols}
             if inplace:
                 self._reload(new_data)
                 self._columns = new_cols
@@ -3916,10 +3959,8 @@ class DataFrame:
             key=lambda i: _row_key(i, na_position == "first"),
             reverse=not ascending,
         )
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in order]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in order] for c in self._columns}
         new_index = [self._index[i] for i in order]
 
         if inplace:
@@ -4070,7 +4111,7 @@ class DataFrame:
 
         多个 kwargs 按声明顺序依次处理，后续列可引用先添加的列。
         """
-        new_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        new_data = {c: self._inner.get_column(c).values for c in self._columns}
 
         def _resolve(name, value, current_data):
             """解析列值为列表。"""
@@ -4083,7 +4124,7 @@ class DataFrame:
                 temp_df = DataFrame(current_data)
                 value = value.evaluate(temp_df)
             if isinstance(value, Series):
-                return list(value.values)
+                return value.values
             try:
                 iter(value)
                 return list(value)
@@ -4269,7 +4310,7 @@ class DataFrame:
                         result = f(ser, *args, **kwargs)
 
                     if isinstance(result, Series):
-                        new_data[c] = list(result.values)
+                        new_data[c] = result.values
                     else:
                         new_data[c] = [result] * self._nrows
             else:
@@ -4299,7 +4340,7 @@ class DataFrame:
 
                         col_key = (c, fname)
                         if isinstance(result, Series):
-                            new_data[col_key] = list(result.values)
+                            new_data[col_key] = result.values
                         elif isinstance(result, rnp.ndarray):
                             new_data[col_key] = list(result)
                         else:
@@ -4330,7 +4371,7 @@ class DataFrame:
 
                     col_key = (c, fname)
                     if isinstance(result, Series):
-                        new_data[col_key] = list(result.values)
+                        new_data[col_key] = result.values
                     elif isinstance(result, rnp.ndarray):
                         new_data[col_key] = list(result)
                     else:
@@ -4348,7 +4389,7 @@ class DataFrame:
                     result = func(ser, *args, **kwargs)
 
                 if isinstance(result, Series):
-                    new_data[c] = list(result.values)
+                    new_data[c] = result.values
                 elif isinstance(result, rnp.ndarray):
                     new_data[c] = list(result)
                 else:
@@ -4446,11 +4487,9 @@ class DataFrame:
             subset = self._columns
         elif isinstance(subset, str):
             subset = [subset]
-        # 取每行的 key tuple - 使用列表推导式替代显式 for 循环
+        # 每列只物化一次后用 C 速 zip 取行 key tuple（原实现逐行物化整列 → O(n²k)）
         n = self._nrows
-        row_keys = [
-            tuple(self._inner.get_column(c).values[i] for c in subset) for i in range(n)
-        ]
+        row_keys = list(zip(*(self._inner.get_column(c).values for c in subset)))
         seen: set = set()
         if keep == "first":
             # 使用 seen.add 副作用技巧替代显式 for 循环
@@ -4488,10 +4527,8 @@ class DataFrame:
             subset = self._columns
         elif isinstance(subset, str):
             subset = [subset]
-        n = self._nrows
-        row_keys = [
-            tuple(self._inner.get_column(c).values[i] for c in subset) for i in range(n)
-        ]
+        # n = self._nrows
+        row_keys = list(zip(*(self._inner.get_column(c).values for c in subset)))
         seen: set = set()
         if keep == "first":
             # 使用 seen.add 副作用技巧替代显式 for 循环
@@ -4512,10 +4549,10 @@ class DataFrame:
 
             counts = Counter(row_keys)
             keep_idx = [i for i, k in enumerate(row_keys) if counts[k] == 1]
-        # 使用字典推导式替代显式 for 循环
+        # 每列只物化一次后按位置收集（原实现 .values 在 comprehension 内 → O(n²k)）
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
         new_data: Dict[str, list] = {
-            c: [self._inner.get_column(c).values[i] for i in keep_idx]
-            for c in self._columns
+            c: [col_cache[c][i] for i in keep_idx] for c in self._columns
         }
         new_index = None
         if not ignore_index and self._index is not None:
@@ -4585,6 +4622,49 @@ class DataFrame:
         # 混合类型列: Rust 层存 str, 从缓存还原原始值 (主流库 object dtype 语义)
         obj_vals = getattr(self, "_col_object_values", {})
         has_object = any(c in obj_vals for c in cols)
+        # 8.85: 全 int64/float64/bool 列（非全 bool）且无 None 无 object →
+        # Rust 行主序打包 + num_core.from_buffer_typed 2D 直构（原嵌套列表
+        # + rnp.array ≈919ms/1M×4；≈35ms）。提升语义对齐主流库：含 float64
+        # 列 → float64，否则 int64（bool → 0/1）。str/dt 列（object 存储）/
+        # 含 None / dtype 参数 / na_value / 全 bool / 0 行 → 下方原路径。
+        if (
+            dtype is None
+            and na_value is None
+            and not has_object
+            and self._nrows > 0
+        ):
+            dts = [self._inner.get_column(c).dtype for c in cols]
+            if (
+                all(d in ("int64", "float64", "bool") for d in dts)
+                and not all(d == "bool" for d in dts)
+            ):
+                try:
+                    if all(
+                        self._inner.get_column(c).count() == self._nrows
+                        for c in cols
+                    ) and all(
+                        # Rust 内部列序须与 Python 列序一致（D.insert(loc) 只
+                        # 重排 Python 侧列名、Rust 数据为追加序——失同步时
+                        # 回退按名路径）
+                        self._inner.column_index(c) == i
+                        for i, c in enumerate(cols)
+                    ):
+                        buf = self._inner.to_flat_buffer_rowmajor()
+                        import rsarray.num_core as _rs_nc
+
+                        out_dtype = "float64" if "float64" in dts else "int64"
+                        raw = _rs_nc.from_buffer_typed(
+                            buf,
+                            "<f8" if out_dtype == "float64" else "<i8",
+                            (self._nrows, len(cols)),
+                        )
+                        return rnp.ndarray._wrap(raw, _dtype=out_dtype)
+                except ValueError:
+                    pass
+        # 8.82 注: 曾试逐列 rnp.array + column_stack 快路径，实测 932ms ≈ 嵌套
+        # 路径 934ms（column_stack 自身多一次 412ms 整拷，rsarray 无更优 2D
+        # 构造 API）→ 保留嵌套路径；真正改善需 Rust to_numpy 内核（见
+        # OPTIMIZATION_LIST 8.82/8.83）
         if has_object:
             data = [
                 [
@@ -4599,7 +4679,12 @@ class DataFrame:
             data = [[na_value if v is None else v for v in row] for row in data]
         if dtype is not None:
             return rnp.array(data, dtype=dtype)
-        if has_object or not all(
+        # 8.82: 纯数值存储 (int64/float64/bool) 的值必为数值或 None，免
+        # O(n×k) isinstance 重扫（1M×4 ≈0.5s；131 探针 + 电池等价性验证）
+        if has_object or any(
+            self._inner.get_column(c).dtype not in ("int64", "float64", "bool")
+            for c in cols
+        ) or not all(
             v is None or isinstance(v, (int, float, bool))
             for row in data
             for v in row
@@ -4920,10 +5005,8 @@ class DataFrame:
                 if missing:
                     raise KeyError(f"labels {missing} not found in axis")
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in keep_idx]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in keep_idx] for c in self._columns}
             new_index = [self._index[i] for i in keep_idx] if self._index else None
             result = DataFrame(new_data, index=new_index)
         else:
@@ -4933,7 +5016,7 @@ class DataFrame:
                 if missing:
                     raise KeyError(f"labels {missing} not found in axis")
             new_cols = [c for c in self._columns if c not in labels]
-            new_data = {c: list(self._inner.get_column(c).values) for c in new_cols}
+            new_data = {c: self._inner.get_column(c).values for c in new_cols}
             result = DataFrame(new_data, index=self._index)
 
         if inplace:
@@ -4982,7 +5065,7 @@ class DataFrame:
             # 默认行为：若 mapper 为 dict 且无 axis，尝试推断
             index = mapper
 
-        new_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        new_data = {c: self._inner.get_column(c).values for c in self._columns}
         new_index = list(self._index) if self._index else None
         new_cols = list(self._columns)
 
@@ -5070,13 +5153,13 @@ class DataFrame:
                 seen.add(v)
         if drop:
             new_data = {
-                c: list(self._inner.get_column(c).values)
+                c: self._inner.get_column(c).values
                 for c in self._columns
                 if c not in keys
             }
         else:
             new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
+                c: self._inner.get_column(c).values for c in self._columns
             }
         if inplace:
             if drop:
@@ -5113,9 +5196,9 @@ class DataFrame:
         :param allow_duplicates: 索引名已存在时是否静默跳过（False 时抛 ValueError）
         :param names: 索引级别重命名（占位）
         """
-        new_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
-        new_columns = list(self._columns)
-
+        # 8.82: 数据列走 get_column 深拷贝 + _from_inner 零穿越（原整列物化 +
+        # 构造器重解析）；索引列是 Python 对象列表，经 Series 构造器解析
+        extra_cols = []  # (列名, 值列表)，按插入顺序前置
         if not drop and self._index is not None:
             index_name = "index"
             if hasattr(self._index, "name") and self._index.name is not None:
@@ -5140,8 +5223,7 @@ class DataFrame:
                                 "use allow_duplicates=True to add it anyway"
                             )
                     else:
-                        new_data[lvl_name] = [idx[lvl] for idx in self._index]
-                        new_columns.insert(0, lvl_name)
+                        extra_cols.insert(0, (lvl_name, [idx[lvl] for idx in self._index]))
             else:
                 if index_name in self._columns:
                     if not allow_duplicates:
@@ -5150,18 +5232,17 @@ class DataFrame:
                             "use allow_duplicates=True to add it anyway"
                         )
                 else:
-                    new_data[index_name] = list(self._index)
-                    new_columns.insert(0, index_name)
+                    extra_cols.append((index_name, list(self._index)))
 
-        # 按最终列序重建（索引列在前，与 主流库 一致）
-        ordered_data = {c: new_data[c] for c in new_columns}
-        result = DataFrame(ordered_data)
-        result._index = list(range(self._nrows))
+        # 按最终列序组装（索引列在前，与 主流库 一致）
+        new_columns = [name for name, _ in extra_cols] + list(self._columns)
+        col_series = [
+            Series(vals, name=name)._inner for name, vals in extra_cols
+        ] + [self._inner.get_column(c) for c in self._columns]
+        result = DataFrame._from_inner(_PyDataFrame(new_columns, col_series), index=None)
 
         if inplace:
-            self._reload(ordered_data)
-            self._columns = new_columns
-            self._index = list(range(self._nrows))
+            self.__dict__.update(result.__dict__)
             return self
         return result
 
@@ -5321,7 +5402,7 @@ class DataFrame:
                     _w.writerow([str(h) for h in header])
                 else:
                     _w.writerow([str(c) for c in columns_to_write])
-            _cols_q = [list(ser.values) for ser in series_to_write]
+            _cols_q = [ser.values for ser in series_to_write]
             for i in range(self._nrows):
                 _w.writerow([_field(cv[i]) for cv in _cols_q])
             content = _buf.getvalue()
@@ -5375,7 +5456,7 @@ class DataFrame:
             return str(val)
 
         # 预取所有列的值列表，避免循环内重复访问
-        cols_values = [list(ser.values) for ser in series_to_write]
+        cols_values = [ser.values for ser in series_to_write]
         n_rows = self._nrows
         content_lines.extend(
             sep.join(_format_value(col_vals[i]) for col_vals in cols_values)
@@ -5459,9 +5540,16 @@ class DataFrame:
                 "'index=False' is only valid when 'orient' is 'split' or 'tight'"
             )
         # 预取所有列的值和索引，避免循环内重复访问
-        cols_values = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        cols_values = {c: self._inner.get_column(c).values for c in self._columns}
+        # 索引已是 list 时免拷贝（list() 复制 1M 元素 ~1.6ms）
         idx_list = (
-            list(self._index) if self._index is not None else list(range(self._nrows))
+            self._index
+            if isinstance(self._index, list)
+            else (
+                list(self._index)
+                if self._index is not None
+                else shared_default_index(self._nrows)
+            )
         )
 
         if orient == "dict":
@@ -5471,8 +5559,8 @@ class DataFrame:
                 for c, col_vals in cols_values.items()
             )
         elif orient == "list":
-            # 使用字典推导式替代显式 for 循环
-            return into((c, list(col_vals)) for c, col_vals in cols_values.items())
+            # 使用字典推导式替代显式 for 循环；col_vals 已是 list，免拷贝
+            return into((c, col_vals) for c, col_vals in cols_values.items())
         elif orient == "records":
             # 使用列表推导式替代显式 for 循环
             return [
@@ -5922,9 +6010,8 @@ class DataFrame:
             return DataFrame({})
         stop = min(stop, self._nrows)
         idx = list(range(start, stop, step))
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in idx] for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in idx] for c in self._columns}
         new_index = [self._index[i] for i in idx]
         return DataFrame(new_data, index=new_index)
 
@@ -5975,10 +6062,8 @@ class DataFrame:
                 if idx < 0 or idx >= n:
                     raise IndexError(f"index {idx} out of range")
                 norm.append(idx)
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in norm]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in norm] for c in self._columns}
         new_index = [self._index[i] for i in norm]
         return DataFrame(new_data, index=new_index)
 
@@ -6215,7 +6300,7 @@ class DataFrame:
 
         def _col_stats(c):
             """计算单列统计指标。"""
-            vals_all = list(self._inner.get_column(c).values)
+            vals_all = self._inner.get_column(c).values
             # 过滤 None 和 NaN
             non_null = [v for v in vals_all if not _is_missing(v)]
             stats: dict = {}
@@ -6351,7 +6436,7 @@ class DataFrame:
             v = col_to_val.get(c)
             if self._inner.get_column(c).dtype in ("str", "object"):
                 # 字符串列：拼接 (主流库 语义)
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 if skipna:
                     vals = [x for x in vals if isinstance(x, str)]
                 result_dict[c] = "".join(vals) if len(vals) >= min_count else None
@@ -6657,7 +6742,7 @@ class DataFrame:
             return Series(result, index=self._index)
         # 按列求方差
         return Series(
-            {c: _var_vals(list(self._inner.get_column(c).values)) for c in target_cols}
+            {c: _var_vals(self._inner.get_column(c).values) for c in target_cols}
         )
 
     def median(
@@ -6858,7 +6943,7 @@ class DataFrame:
             ser = self._inner.get_column(c)
             dtype = ser.dtype
             if dtype in ("float64", "float32", "float16", "float"):
-                raw_values = list(ser.values)
+                raw_values = ser.values
                 svec = _format_floats_col(raw_values)
             else:
                 svec = ser.to_string_vec()
@@ -7390,7 +7475,7 @@ class DataFrame:
         new_data[var_name] = []
         new_data[value_name] = []
         col_vals = {
-            c: list(self._inner.get_column(c).values)
+            c: self._inner.get_column(c).values
             for c in dict.fromkeys(list(id_vars) + list(value_vars))
         }
         for vc in value_vars:
@@ -7471,7 +7556,7 @@ class DataFrame:
             if c not in self._columns:
                 raise KeyError(f"column not found: {c}")
 
-        col_vals = list(self._inner.get_column(columns).values)
+        col_vals = self._inner.get_column(columns).values
 
         # 主流库 3.1.1: (index, columns) 组合必须唯一
         keys = list(zip(idx_tuples, col_vals))
@@ -8136,7 +8221,7 @@ class DataFrame:
         diff_data: Dict[str, list] = {}
         diff_rows = set()
         for c in cols:
-            self_vals = list(self._inner.get_column(c).values)
+            self_vals = self._inner.get_column(c).values
             other_vals = list(other._inner.get_column(c).values)
             for i in range(n):
                 sv = self_vals[i]
@@ -8175,7 +8260,7 @@ class DataFrame:
             return False
         # 使用 all() + 生成器表达式替代显式 for 循环（保持短路求值）
         return all(
-            list(self._inner.get_column(c).values)
+            self._inner.get_column(c).values
             == list(other._inner.get_column(c).values)
             for c in self._columns
         )
@@ -8194,7 +8279,7 @@ class DataFrame:
         # 找到 item 在 _columns 中的位置
         col_idx = self._columns.index(item)
         new_cols = [c for c in self._columns if c != item]
-        new_data = {c: list(self._inner.get_column(c).values) for c in new_cols}
+        new_data = {c: self._inner.get_column(c).values for c in new_cols}
         self._reload(new_data)
         self._columns = new_cols
         # 同步更新 _raw_columns（保持与 _columns 一一对应）
@@ -8221,9 +8306,9 @@ class DataFrame:
             raise ValueError(f"cannot insert {column}, already exists")
 
         if isinstance(value, Series):
-            vals = list(value.values)
+            vals = value.values
         elif isinstance(value, _PySeries):
-            vals = list(value.values)
+            vals = value.values
         else:
             try:
                 vals = list(value)
@@ -8238,7 +8323,7 @@ class DataFrame:
         new_cols = list(self._columns)
         if not exists:
             new_cols.insert(loc, column)
-        new_data = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        new_data = {c: self._inner.get_column(c).values for c in self._columns}
         new_data[column] = vals
         self._reload(new_data)
         self._columns = new_cols
@@ -8347,11 +8432,11 @@ class DataFrame:
             keep = [_b(v) for v in raw]
             if axis == 0:
                 indices = [i for i, k in enumerate(keep) if k]
-                col_vals = {c: list(self._inner.get_column(c).values) for c in self._columns}
+                col_vals = {c: self._inner.get_column(c).values for c in self._columns}
                 data = {c: [col_vals[c][i] for i in indices] for c in self._columns}
                 return DataFrame(data, index=[src_index[i] for i in indices])
             cols = [c for c, k in zip(self._columns, keep) if k]
-            data = {c: list(self._inner.get_column(c).values) for c in cols}
+            data = {c: self._inner.get_column(c).values for c in cols}
             return DataFrame(data, index=src_index)
 
         # ---------- 标签选择 (arg/items/like/regex) ----------
@@ -8381,7 +8466,7 @@ class DataFrame:
                 indices = [i for i, v in enumerate(src_index) if pat.search(str(v))]
             else:
                 return self.copy()
-            col_vals = {c: list(self._inner.get_column(c).values) for c in self._columns}
+            col_vals = {c: self._inner.get_column(c).values for c in self._columns}
             data = {c: [col_vals[c][i] for i in indices] for c in self._columns}
             return DataFrame(data, index=[src_index[i] for i in indices])
         if isinstance(target, (list, tuple)):
@@ -8393,7 +8478,7 @@ class DataFrame:
             cols = [c for c in self._columns if pat.search(str(c))]
         else:
             return self.copy()
-        data = {c: list(self._inner.get_column(c).values) for c in cols}
+        data = {c: self._inner.get_column(c).values for c in cols}
         return DataFrame(data, index=src_index)
 
     def select(self, /, *args, **kwargs) -> "DataFrame":
@@ -8597,7 +8682,7 @@ class DataFrame:
         cols = [c for c in self._columns if _col_matches(c)]
 
         # 构建结果 DataFrame，保留索引和 dtype 覆盖信息
-        new_data = {c: list(self._inner.get_column(c).values) for c in cols}
+        new_data = {c: self._inner.get_column(c).values for c in cols}
         new_df = DataFrame(new_data, index=self._index)
         new_df._col_dtypes = {k: v for k, v in self._col_dtypes.items() if k in cols}
         new_df._col_categories = {
@@ -8673,7 +8758,7 @@ class DataFrame:
             if isinstance(indices, int):
                 indices = [indices]
             cols = [self._columns[i] for i in indices]
-            new_data = {c: list(self._inner.get_column(c).values) for c in cols}
+            new_data = {c: self._inner.get_column(c).values for c in cols}
             result = DataFrame(new_data)
             # 主流库 3.1.1: 保留原列标签（原始类型）
             result._raw_columns = [self._raw_columns[i] for i in indices]
@@ -8792,11 +8877,9 @@ class DataFrame:
                         and self._index[i] > after
                     )
                 ]
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
-            return DataFrame(new_data)
+                col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+                new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
+                return DataFrame(new_data)
         else:
             # axis == 1: 截断列
             cols = list(self._columns)
@@ -8812,7 +8895,7 @@ class DataFrame:
                     cols = cols[: idx + 1]
                 except ValueError:
                     pass
-            new_data = {c: list(self._inner.get_column(c).values) for c in cols}
+            new_data = {c: self._inner.get_column(c).values for c in cols}
             return DataFrame(new_data)
 
     # ---------- v2.0.0: asfreq / tz_localize / tz_convert / between_time / at_time ----------
@@ -8889,7 +8972,7 @@ class DataFrame:
         pos = {v: i for i, v in enumerate(idx)} if is_dt_idx else {}
         new_data: Dict[str, list] = {}
         for c in self._columns:
-            col_vals = list(self._inner.get_column(c).values)
+            col_vals = self._inner.get_column(c).values
             new_data[c] = [col_vals[pos[g]] if g in pos else None for g in target_idx]
 
         df = DataFrame(new_data)
@@ -8941,7 +9024,7 @@ class DataFrame:
                     new_index.append(v)
 
             new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
+                c: self._inner.get_column(c).values for c in self._columns
             }
             df = DataFrame(new_data)
             df._index = new_index
@@ -8984,7 +9067,7 @@ class DataFrame:
             ]
 
             new_data = {
-                c: list(self._inner.get_column(c).values) for c in self._columns
+                c: self._inner.get_column(c).values for c in self._columns
             }
             df = DataFrame(new_data)
             df._index = new_index
@@ -9101,10 +9184,8 @@ class DataFrame:
                 if in_range:
                     indices.append(i)
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
             return DataFrame(new_data)
         else:
             # axis == 1: 不常用
@@ -9143,10 +9224,8 @@ class DataFrame:
                 if t == time:
                     indices.append(i)
 
-            new_data = {
-                c: [self._inner.get_column(c).values[i] for i in indices]
-                for c in self._columns
-            }
+            col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+            new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
             return DataFrame(new_data)
         else:
             return self.copy()
@@ -9353,7 +9432,7 @@ class DataFrame:
         if axis == 0:
             new_data = {}
             for c in self._columns:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 if periods >= 0:
                     shifted = ([fill_value] * periods) + vals[: len(vals) - periods]
                 else:
@@ -9457,7 +9536,7 @@ class DataFrame:
                 cols = list(self._columns)
             new_data = {}
             for c in cols:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 # 建立 (value, original_index) 对，排除 None
                 indexed = [(v, i) for i, v in enumerate(vals) if v is not None]
                 if not indexed:
@@ -9666,7 +9745,7 @@ class DataFrame:
                 cols = list(self._columns)
             new_data = {}
             for c in cols:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 if dropna:
                     vals = [v for v in vals if v is not None]
                 from collections import Counter
@@ -9714,7 +9793,7 @@ class DataFrame:
                         )
             result = {}
             for c in cols:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 if skipna:
                     vals = [v for v in vals if v is not None]
                 n = len(vals)
@@ -9769,7 +9848,7 @@ class DataFrame:
                     )
         result = {}
         for c in cols:
-            vals = list(self._inner.get_column(c).values)
+            vals = self._inner.get_column(c).values
             if skipna:
                 vals = [v for v in vals if v is not None]
             result[c] = Series(vals).kurt(skipna=skipna)
@@ -9797,7 +9876,7 @@ class DataFrame:
         if axis == 0:
             result = {}
             for c in self._columns:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 if skipna:
                     vals = [v for v in vals if v is not None]
                 if not vals:
@@ -9828,7 +9907,7 @@ class DataFrame:
                 cols = list(self._columns)
             result = {}
             for c in cols:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 best_idx = None
                 best_val = None
                 for i, v in enumerate(vals):
@@ -9884,7 +9963,7 @@ class DataFrame:
                 cols = list(self._columns)
             result = {}
             for c in cols:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 best_idx = None
                 best_val = None
                 for i, v in enumerate(vals):
@@ -9951,7 +10030,7 @@ class DataFrame:
             cols = list(subset)
 
         # 收集每行作为 tuple
-        col_values = {c: list(self._inner.get_column(c).values) for c in cols}
+        col_values = {c: self._inner.get_column(c).values for c in cols}
         rows: list = []
         for i in range(self._nrows):
             row_tuple = tuple(col_values[c][i] for c in cols)
@@ -10014,6 +10093,39 @@ class DataFrame:
             lower_list = list(lower) if isinstance(lower, (list, tuple)) else None
             upper_list = list(upper) if isinstance(upper, (list, tuple)) else None
 
+            # 快路径: 标量边界 → 逐列 Rust clip 内核（零穿越）。
+            # 某列内核不支持（bool/object 等返回 None）或 list 边界 → 走下方 Python 路径
+            if lower_list is None and upper_list is None and all(
+                b is None
+                or (isinstance(b, (int, float)) and not isinstance(b, bool))
+                for b in (lower, upper)
+            ):
+                lo_f = None if lower is None else float(lower)
+                hi_f = None if upper is None else float(upper)
+                lo_int = lower is not None and isinstance(lower, int) and not isinstance(lower, bool)
+                hi_int = upper is not None and isinstance(upper, int) and not isinstance(upper, bool)
+                inner_cols = []
+                for c in self._columns:
+                    col = self._inner.get_column(c)
+                    # int 列 + float 边界: 内核截断保留 int（主流库提升 float64）
+                    # → 放弃整帧快路径，走下方 Python 路径
+                    if col.dtype == "int64" and any(isinstance(b, float) for b in (lower, upper)):
+                        break
+                    r = col.clip(lo_f, hi_f, lo_int, hi_int)
+                    if r is None:
+                        break
+                    inner_cols.append(r)
+                if len(inner_cols) == len(self._columns):
+                    result = DataFrame._from_inner(
+                        _PyDataFrame(list(self._columns), inner_cols),
+                        index=list(self._index) if self._index is not None else None,
+                        src=self,
+                    )
+                    if inplace:
+                        self.__dict__.update(result.__dict__)
+                        return self
+                    return result
+
             def _clip_val(v, c_idx):
                 """单值裁剪：None 保持，否则按上下界裁剪（list 边界按列）。"""
                 if v is None:
@@ -10067,14 +10179,17 @@ class DataFrame:
             if axis == 1:
                 # 主流库 3.1.1: axis=1 → cond 按列标签对齐（index=列名），整列 bool
                 cidx = list(cond.index)
-                cvals = list(cond.values)
+                cvals = cond.values
                 cond_cols = {}
                 for c in self._columns:
                     flag = cvals[cidx.index(c)] if c in cidx else False
-                    cond_cols[c] = [flag] * len(self._inner.get_column(c).values)
+                    # 各列行数相同：用 O(1) _nrows，不为 len 物化整列
+                    cond_cols[c] = [flag] * self._nrows
             else:
                 # cond 是 Series -> 广播到所有列 (主流库 语义)
-                cond_cols = {c: list(cond.values) for c in self._columns}
+                # 只物化一次、各列共享只读 list（原为每列物化一遍，N 列 = N 次全量转换）
+                cond_vals = cond.values
+                cond_cols = {c: cond_vals for c in self._columns}
         elif hasattr(cond, "keys"):
             cond_cols = {c: cond[c] for c in cond if c in self._columns}
         else:
@@ -10083,12 +10198,57 @@ class DataFrame:
         # 处理 other 的 callable 情况
         other_val = other(self) if callable(other) else other
 
+        # 零穿越快路径：cond 为等长 bool Series + 标量 other → 逐列 Rust where_scalar（rayon），
+        # 免 8M 级 Python 逐元素循环（1M x 8 列实测 295ms → ~20ms）
+        if (
+            axis is None
+            and isinstance(other_val, (bool, int, float, str))
+            and isinstance(cond, Series)
+            and cond._dtype_str == "bool"
+            and len(cond) == self._nrows
+            # 内核仅处理基本类型列：object/dt/td/category 列是"存储-str + Python 缓存"双结构，
+            # 内核替换会使 _col_object_values 缓存与存储不一致（_from_inner 会清空缓存）→ 回退 Python 路径
+            and all(
+                self._col_dtypes.get(c) in (None, "int64", "float64", "bool", "str")
+                and c not in self._col_object_values
+                for c in self._columns
+            )
+        ):
+            # 整帧零穿越：单次 PyO3 穿越 + rayon 逐列并行（免逐列 get_column 深拷贝 + N 次穿越）
+            r = self._inner.where_scalar(cond._inner, other_val)
+            if r is None:
+                # 混合 dtype 且部分列与标量不匹配 → 逐列内核（匹配的列仍走内核）
+                series_list = []
+                ok = True
+                for c in self._columns:
+                    r2 = self._inner.get_column(c).where_scalar(cond._inner, other_val)
+                    if r2 is None:
+                        ok = False
+                        break
+                    series_list.append(r2)
+                if ok:
+                    r = _PyDataFrame(list(self._columns), series_list)
+            if r is not None:
+                result = DataFrame._from_inner(
+                    r,
+                    index=list(self._index),
+                    src=self,
+                )
+                if inplace:
+                    self.__dict__.update(result.__dict__)
+                    return None
+                return result
+
+        # object 列优先读原始 Python 对象缓存（Rust 侧存 str，直读会把未替换位的
+        # 原始非 str 对象降级为字符串）
+        obj_cache = self._col_object_values
+
         # 按列用列表推导式替代显式 for 循环
         if isinstance(other_val, DataFrame):
             # 逐列对齐替换
             new_data: Dict[str, list] = {}
             for c in self._columns:
-                self_vals = list(self._inner.get_column(c).values)
+                self_vals = obj_cache[c] if c in obj_cache else self._inner.get_column(c).values
                 if cond_cols is None:
                     # cond 是可广播的 True/False 标量 -> 保持 cond 默认 True
                     mask_col = [
@@ -10106,7 +10266,7 @@ class DataFrame:
                 else:
                     mask_col = cond_cols.get(c, [True] * len(self_vals))
                 other_vals = (
-                    list(other_val[c].values)
+                    other_val[c].values
                     if c in other_val._columns
                     else [None] * len(self_vals)
                 )
@@ -10117,7 +10277,7 @@ class DataFrame:
         elif isinstance(other_val, dict):
             new_data = {}
             for c in self._columns:
-                self_vals = list(self._inner.get_column(c).values)
+                self_vals = obj_cache[c] if c in obj_cache else self._inner.get_column(c).values
                 mask_col = (
                     cond_cols.get(c, [True] * len(self_vals))
                     if cond_cols
@@ -10132,13 +10292,13 @@ class DataFrame:
             # 标量替换
             new_data = {}
             for c in self._columns:
-                self_vals = list(self._inner.get_column(c).values)
+                self_vals = obj_cache[c] if c in obj_cache else self._inner.get_column(c).values
                 if cond_cols is None:
                     if isinstance(cond, (Series, DataFrame)):
                         mask_col = (
-                            list(cond.values)
+                            cond.values
                             if isinstance(cond, Series)
-                            else list(cond._inner.get_column(cond._columns[0]).values)
+                            else cond._inner.get_column(cond._columns[0]).values
                         )
                     else:
                         mask_col = [True] * len(self_vals)
@@ -10171,6 +10331,47 @@ class DataFrame:
             other = float("nan")
         from .series import Series
 
+        # 零穿越快路径：cond 为等长 bool Series + 标量 other → 逐列 Rust mask_scalar
+        # （negate=true），免 _invert 的 1M Python 取反循环 + 逐元素替换循环
+        if (
+            axis is None
+            and isinstance(other, (bool, int, float, str))
+            and isinstance(cond, Series)
+            and cond._dtype_str == "bool"
+            and len(cond) == self._nrows
+            # 内核仅处理基本类型列：object/dt/td/category 列是"存储-str + Python 缓存"双结构，
+            # 内核替换会使 _col_object_values 缓存与存储不一致（_from_inner 会清空缓存）→ 回退 Python 路径
+            and all(
+                self._col_dtypes.get(c) in (None, "int64", "float64", "bool", "str")
+                and c not in self._col_object_values
+                for c in self._columns
+            )
+        ):
+            # 整帧零穿越：单次 PyO3 穿越 + rayon 逐列并行（免 _invert 取反循环 + 逐列深拷贝）
+            r = self._inner.mask_scalar(cond._inner, other)
+            if r is None:
+                # 混合 dtype 且部分列与标量不匹配 → 逐列内核（匹配的列仍走内核）
+                series_list = []
+                ok = True
+                for c in self._columns:
+                    r2 = self._inner.get_column(c).mask_scalar(cond._inner, other)
+                    if r2 is None:
+                        ok = False
+                        break
+                    series_list.append(r2)
+                if ok:
+                    r = _PyDataFrame(list(self._columns), series_list)
+            if r is not None:
+                result = DataFrame._from_inner(
+                    r,
+                    index=list(self._index),
+                    src=self,
+                )
+                if inplace:
+                    self.__dict__.update(result.__dict__)
+                    return None
+                return result
+
         def _invert(c):
             """取反条件（支持 Series/DataFrame/list）。"""
             if isinstance(c, DataFrame):
@@ -10187,6 +10388,7 @@ class DataFrame:
             other,
             axis=axis,
             level=level,
+            inplace=inplace,
         )
 
     def astype(self, dtype, copy=no_default_true, errors: str = "raise") -> "DataFrame":
@@ -10207,7 +10409,7 @@ class DataFrame:
             for c in self._columns:
                 target = dtype.get(c)
                 if target is None:
-                    new_data[c] = list(self._inner.get_column(c).values)
+                    new_data[c] = self._inner.get_column(c).values
                 else:
                     ser = self._get_column_as_series(c)
                     converted = ser.astype(target, copy=copy, errors=errors)
@@ -10277,16 +10479,15 @@ class DataFrame:
             else:
                 # 默认 RangeIndex：主流库 RangeIndex 内存恒为 132
                 result["Index"] = 132
-        result.update(
-            {
-                c: sum(
-                    # 主流库 deep: str 内存 = 49 + len（主流库 固定基址，非 sys.getsizeof）
-                    (49 + len(v)) if deep and isinstance(v, str) else 8
-                    for v in self._inner.get_column(c).values
-                )
-                for c in self._columns
-            }
-        )
+        def _col_usage(col: str) -> int:
+            inner = self._inner.get_column(col)
+            # 8.82: 非 deep 或数值列 = 每元素 8 字节（O(1)，免物化）；仅 deep +
+            # str/object 列需逐元素（主流库: str 内存 = 49 + len，固定基址）
+            if not deep or inner.dtype not in ("str", "object"):
+                return 8 * inner.size
+            return sum((49 + len(v)) if isinstance(v, str) else 8 for v in inner.values)
+
+        result.update({c: _col_usage(c) for c in self._columns})
         return Series(result)
 
     # ---------- v2.0.0: 数据访问 ----------
@@ -10427,7 +10628,7 @@ class DataFrame:
 
         col_vals = {}
         for c in self._columns:
-            vals = list(self._inner.get_column(c).values)
+            vals = self._inner.get_column(c).values
             if c in column:
                 vals = [_to_list(v) for v in vals]
             col_vals[c] = vals
@@ -10722,7 +10923,7 @@ class DataFrame:
 
         TupleClass = namedtuple(name, fields, rename=True)
         # 一次性预取所有列的值
-        col_values = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        col_values = {c: self._inner.get_column(c).values for c in self._columns}
         idx = self._index if self._index else list(range(self._nrows))
         # 获取每列的 dtype 用于类型转换
         dtypes = self.dtypes
@@ -11352,7 +11553,7 @@ class DataFrame:
         if axis == 0:
             result = {}
             for c in self._columns:
-                vals = list(self._inner.get_column(c).values)
+                vals = self._inner.get_column(c).values
                 nums = [
                     v for v in vals if v is not None and isinstance(v, (int, float))
                 ]
@@ -11398,7 +11599,7 @@ class DataFrame:
 
         new_data = {}
         for c in self._columns:
-            vals = list(self._inner.get_column(c).values)
+            vals = self._inner.get_column(c).values
             new_data[c] = [None if v is None else _r(v) for v in vals]
         return DataFrame(new_data, index=self._index)
 
@@ -11446,7 +11647,7 @@ class DataFrame:
                 raise ValueError("matrices are not aligned")
             si = [str(x) for x in other_index]
             perm = [si.index(str(c)) for c in self._columns]
-            ov = list(other.values)
+            ov = other.values
             result = []
             for i in range(self._nrows):
                 row_vals = [self._inner.get_column(c).values[i] for c in self._columns]
@@ -11494,7 +11695,7 @@ class DataFrame:
         优化：批量预取所有列的值列表，避免逐行 N*M 次跨 FFI 访问。
         """
         # 一次性预取所有列的值列表（每列 1 次 FFI 调用，共 M 次）
-        col_values = {c: list(self._inner.get_column(c).values) for c in self._columns}
+        col_values = {c: self._inner.get_column(c).values for c in self._columns}
         index = self._index if self._index else list(range(self._nrows))
         for i in range(self._nrows):
             row_dict = {c: col_values[c][i] for c in self._columns}
@@ -11565,10 +11766,8 @@ class DataFrame:
             else:
                 indices = _random.sample(range(self._nrows), min(n, self._nrows))
 
-        new_data = {
-            c: [self._inner.get_column(c).values[i] for i in indices]
-            for c in self._columns
-        }
+        col_cache = {c: self._inner.get_column(c).values for c in self._columns}
+        new_data = {c: [col_cache[c][i] for i in indices] for c in self._columns}
         new_index = [self._index[i] if self._index else i for i in indices]
         if ignore_index:
             new_index = list(range(len(new_index)))
@@ -11760,7 +11959,7 @@ class DataFrame:
             in_other = c in other._columns
             if in_self and in_other:
                 # 两方都有此列：按索引对齐后调用 func
-                self_vals_raw = list(self._inner.get_column(c).values)
+                self_vals_raw = self._inner.get_column(c).values
                 other_vals_raw = list(other._inner.get_column(c).values)
                 self_map = dict(zip(self_index, self_vals_raw))
                 other_map = dict(zip(other_index, other_vals_raw))
@@ -11784,7 +11983,7 @@ class DataFrame:
                     ]
             elif in_self and not in_other:
                 # 仅 self 有此列
-                self_vals_raw = list(self._inner.get_column(c).values)
+                self_vals_raw = self._inner.get_column(c).values
                 self_map = dict(zip(self_index, self_vals_raw))
                 sv = [self_map.get(idx) for idx in union_index]
                 if overwrite:
@@ -11849,7 +12048,7 @@ class DataFrame:
             """合并单列：self 优先，缺失用 other 填充，按标签对齐。"""
             # 获取 self 和 other 在该列的值映射
             if c in self._columns:
-                self_vals = list(self._inner.get_column(c).values)
+                self_vals = self._inner.get_column(c).values
                 self_map = dict(zip(self_index, self_vals))
             else:
                 self_map = {}
@@ -11904,7 +12103,7 @@ class DataFrame:
 
         def _update_col(c):
             """合并单列：用 other 中对应位置的非空值更新 self。"""
-            vals = list(self._inner.get_column(c).values)
+            vals = self._inner.get_column(c).values
             if c not in other._columns:
                 return vals
             other_vals = list(other._inner.get_column(c).values)
@@ -11965,7 +12164,7 @@ class DataFrame:
         """
         # 使用字典推导式替代显式 for 循环
         new_data = {
-            f"{prefix}{c}": list(self._inner.get_column(c).values)
+            f"{prefix}{c}": self._inner.get_column(c).values
             for c in self._columns
         }
         return DataFrame(new_data, index=self._index)
@@ -11976,7 +12175,7 @@ class DataFrame:
         :param suffix: 后缀字符串
         """
         new_data = {
-            f"{c}{suffix}": list(self._inner.get_column(c).values)
+            f"{c}{suffix}": self._inner.get_column(c).values
             for c in self._columns
         }
         return DataFrame(new_data, index=self._index)
@@ -12027,7 +12226,7 @@ class DataFrame:
             data[col] = vals
         for c in cols:
             if c not in data:
-                data[c] = list(self._inner.get_column(c).values)
+                data[c] = self._inner.get_column(c).values
         self._reload_inplace(data)
 
     def append(
@@ -12381,7 +12580,7 @@ class DataFrame:
 
         def _detect_col(col: str) -> List[bool]:
             """检测单列的异常值。"""
-            values = list(self._inner.get_column(col).values)
+            values = self._inner.get_column(col).values
             non_null = [v for v in values if v is not None]
             if len(non_null) < 4:
                 return [False] * len(values)
@@ -12578,7 +12777,7 @@ class DataFrame:
 
         def _normalize_col(col: str) -> List[Optional[float]]:
             """归一化单列。"""
-            values = list(self._inner.get_column(col).values)
+            values = self._inner.get_column(col).values
             non_null = [v for v in values if v is not None]
             if not non_null:
                 return values
@@ -12715,8 +12914,8 @@ class DataFrame:
                 # 散点图：需要 x 和 y 指定列
                 if x is None or y is None:
                     raise ValueError("scatter plot requires x and y column names")
-                x_data = list(self._inner.get_column(x).values)
-                y_data = list(self._inner.get_column(y).values)
+                x_data = self._inner.get_column(x).values
+                y_data = self._inner.get_column(y).values
                 ax.scatter(x_data, y_data, **kwargs)
             elif kind == "bar":
                 labels = list(self._index) if self._index else list(range(self._nrows))
@@ -12727,7 +12926,7 @@ class DataFrame:
                 for c in cols:
                     ax.bar(
                         labels,
-                        list(self._inner.get_column(c).values),
+                        self._inner.get_column(c).values,
                         label=c,
                         **kwargs,
                     )
@@ -12741,7 +12940,7 @@ class DataFrame:
                 for c in cols:
                     ax.barh(
                         labels,
-                        list(self._inner.get_column(c).values),
+                        self._inner.get_column(c).values,
                         label=c,
                         **kwargs,
                     )
@@ -12752,21 +12951,21 @@ class DataFrame:
                 else:
                     cols = self._columns
                 for c in cols:
-                    ax.hist(list(self._inner.get_column(c).values), label=c, **kwargs)
+                    ax.hist(self._inner.get_column(c).values, label=c, **kwargs)
                 ax.legend(loc="best")
             elif kind == "box":
                 if y is not None:
                     cols = [y] if isinstance(y, str) else list(y)
                 else:
                     cols = self._columns
-                data = [list(self._inner.get_column(c).values) for c in cols]
+                data = [self._inner.get_column(c).values for c in cols]
                 ax.boxplot(data, labels=cols, **kwargs)
             else:
                 # 默认折线图
                 for c in self._columns:
                     ax.plot(
                         list(self._index) if self._index else list(range(self._nrows)),
-                        list(self._inner.get_column(c).values),
+                        self._inner.get_column(c).values,
                         label=c,
                         **kwargs,
                     )
@@ -13379,7 +13578,7 @@ class DataFrame:
             raise ImportError("xarray is required for to_xarray()")
         dim = self._index_name or "index"
         data_vars = {
-            str(c): (dim, list(self._inner.get_column(c).values)) for c in self._columns
+            str(c): (dim, self._inner.get_column(c).values) for c in self._columns
         }
         return xr.Dataset(data_vars)
 

@@ -1,11 +1,11 @@
-//! Series 分组与批量聚合：groupby_agg_series / batch_agg / compare_scalar。
+//! Series 分组与批量聚合：groupby_agg_series / batch_agg。
 //!
 //! - groupby_agg_series 按字符串键分组后单趟聚合（sum/mean/count/min/max/...）
 //! - batch_agg 一次遍历计算多个聚合值
-//! - compare_scalar 提供 query 简化版的列 op 标量过滤
 
 use std::collections::HashMap;
 
+use crate::core::dtype::ColumnData;
 use crate::core::series::Series;
 
 impl Series {
@@ -14,11 +14,17 @@ impl Series {
     /// 按 by 列（Vec<String>）分组聚合
     /// by: 每行对应的分组键（字符串表示）
     /// agg: "sum"/"mean"/"count"/"min"/"max"/"median"/"std"/"var"/"prod"/"first"/"last"
-    /// 返回 (group_keys, agg_values)
-    pub fn groupby_agg_series(&self, by: &[String], agg: &str) -> (Vec<String>, Vec<Option<f64>>) {
+    /// 返回 (group_keys, typed 聚合值 Series)
+    /// 8.92: int 值列 + int 保持聚合（sum/min/max/count/first/last）→ int64
+    /// （dtype 对齐 8.88 typed 内核①；sum i128 溢出 → 整列降 f64）；
+    /// 其余走 f64 路径。返回类型由 Vec<Option<f64>> 改为 Series（绑定侧零穿越）。
+    pub fn groupby_agg_series(&self, by: &[String], agg: &str) -> (Vec<String>, Series) {
         let n = self.len();
         if n == 0 {
-            return (Vec::new(), Vec::new());
+            return (
+                Vec::new(),
+                Series::new_float(self.name().map(|s| s.to_string()), Vec::new()),
+            );
         }
         let values = self.as_f64_vec();
         // 分组：键 -> 行索引列表
@@ -32,6 +38,64 @@ impl Series {
         }
         // 排序键（保持稳定）
         group_order.sort();
+        // 8.92: typed int 快路径（sum/min/max/count/first/last → int64；
+        // i128 溢出 → 整列降 f64 走下方路径）
+        if matches!(agg, "sum" | "min" | "max" | "count" | "first" | "last")
+            && let ColumnData::Int(vals) = &self.data
+        {
+            let ngroups = group_order.len();
+            let mut any = vec![false; ngroups];
+            let mut cnt = vec![0i64; ngroups];
+            let mut sum = vec![0i128; ngroups];
+            let mut minv = vec![i64::MAX; ngroups];
+            let mut maxv = vec![i64::MIN; ngroups];
+            let mut firstv = vec![0i64; ngroups];
+            let mut lastv = vec![0i64; ngroups];
+            for (g, k) in group_order.iter().enumerate() {
+                for &i in groups.get(k).unwrap() {
+                    if let Some(v) = vals[i] {
+                        if !any[g] {
+                            any[g] = true;
+                            firstv[g] = v;
+                        }
+                        cnt[g] += 1;
+                        sum[g] += v as i128;
+                        if v < minv[g] {
+                            minv[g] = v;
+                        }
+                        if v > maxv[g] {
+                            maxv[g] = v;
+                        }
+                        lastv[g] = v;
+                    }
+                }
+            }
+            let overflow = sum
+                .iter()
+                .zip(any.iter())
+                .any(|(s, a)| *a && (*s < i64::MIN as i128 || *s > i64::MAX as i128));
+            if !overflow {
+                let out: Vec<Option<i64>> = (0..ngroups)
+                    .map(|g| {
+                        if !any[g] {
+                            return None;
+                        }
+                        Some(match agg {
+                            "count" => cnt[g],
+                            "sum" => sum[g] as i64,
+                            "min" => minv[g],
+                            "max" => maxv[g],
+                            "first" => firstv[g],
+                            _ => lastv[g],
+                        })
+                    })
+                    .collect();
+                return (
+                    group_order,
+                    Series::new_int(self.name().map(|s| s.to_string()), out),
+                );
+            }
+        }
         let out_vals: Vec<Option<f64>> = group_order
             .iter()
             .map(|k| {
@@ -90,7 +154,10 @@ impl Series {
                 }
             })
             .collect();
-        (group_order, out_vals)
+        (
+            group_order,
+            Series::new_float(self.name().map(|s| s.to_string()), out_vals),
+        )
     }
 
     // ---------- 批量聚合（一次遍历多聚合） ----------
@@ -144,27 +211,6 @@ impl Series {
                 }
                 "prod" => Some(values.iter().product()),
                 _ => None,
-            })
-            .collect()
-    }
-
-    // ---------- 简单表达式过滤（query 简化版） ----------
-
-    /// 简单比较过滤：列 op 标量
-    /// op: ">" / "<" / ">=" / "<=" / "==" / "!="
-    /// 返回符合条件行的 mask
-    pub fn compare_scalar(&self, op: &str, value: f64) -> Vec<bool> {
-        let f64_vec = self.as_f64_vec();
-        f64_vec
-            .iter()
-            .map(|x| match (x, op) {
-                (Some(v), ">") => *v > value,
-                (Some(v), "<") => *v < value,
-                (Some(v), ">=") => *v >= value,
-                (Some(v), "<=") => *v <= value,
-                (Some(v), "==") => (*v - value).abs() < f64::EPSILON,
-                (Some(v), "!=") => (*v - value).abs() >= f64::EPSILON,
-                _ => false,
             })
             .collect()
     }

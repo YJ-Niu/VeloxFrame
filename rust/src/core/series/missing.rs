@@ -32,14 +32,72 @@ impl Series {
     /// 与 :meth:`dropna` 等价，但额外返回 ``Vec<usize>``，避免 Python 层
     /// 二次遍历 mask 来重建索引，消除 Python 循环开销。
     pub fn dropna_with_index(&self) -> (Series, Vec<usize>) {
-        let mask = self.data.notnull();
-        let indices: Vec<usize> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &keep)| if keep { Some(i) } else { None })
-            .collect();
-        let new_series = self.filter(&mask);
-        (new_series, indices)
+        // 单趟生成过滤列 + 保留位置（原三趟: notnull + indices + filter，
+        // 两次中间分配；小 n 时并行化/分配开销占比高）
+        let mut indices: Vec<usize> = Vec::new();
+        let data = match &self.data {
+            ColumnData::Int(v) => {
+                let mut result: Vec<Option<i64>> = Vec::with_capacity(v.len());
+                for (i, x) in v.iter().enumerate() {
+                    if x.is_some() {
+                        result.push(*x);
+                        indices.push(i);
+                    }
+                }
+                ColumnData::Int(result)
+            }
+            ColumnData::Float(v) => {
+                let mut result: Vec<Option<f64>> = Vec::with_capacity(v.len());
+                for (i, x) in v.iter().enumerate() {
+                    if x.is_some() {
+                        result.push(*x);
+                        indices.push(i);
+                    }
+                }
+                ColumnData::Float(result)
+            }
+            ColumnData::Bool(v) => {
+                let mut result: Vec<Option<bool>> = Vec::with_capacity(v.len());
+                for (i, x) in v.iter().enumerate() {
+                    if x.is_some() {
+                        result.push(*x);
+                        indices.push(i);
+                    }
+                }
+                ColumnData::Bool(result)
+            }
+            ColumnData::String(v) => {
+                let mut result: Vec<Option<String>> = Vec::with_capacity(v.len());
+                for (i, x) in v.iter().enumerate() {
+                    if x.is_some() {
+                        result.push(x.clone());
+                        indices.push(i);
+                    }
+                }
+                ColumnData::String(result)
+            }
+            ColumnData::Categorical(c) => {
+                let mut result: Vec<Option<i32>> = Vec::with_capacity(c.codes.len());
+                for (i, x) in c.codes.iter().enumerate() {
+                    if x.is_some() {
+                        result.push(*x);
+                        indices.push(i);
+                    }
+                }
+                ColumnData::Categorical(CategoricalData {
+                    categories: c.categories.clone(),
+                    codes: result,
+                    ordered: c.ordered,
+                })
+            }
+        };
+        (
+            Series {
+                name: self.name.clone(),
+                data,
+            },
+            indices,
+        )
     }
 
     pub fn fillna_i64(&self, v: i64) -> Series {
@@ -319,60 +377,6 @@ impl Series {
         Series {
             name: self.name.clone(),
             data: ColumnData::Float(result),
-        }
-    }
-
-    /// 随机采样
-    /// n: 采样数量（None 时使用 frac）
-    /// frac: 采样比例
-    /// replace: 是否有放回
-    /// seed: 随机种子
-    pub fn sample(
-        &self,
-        n: Option<usize>,
-        frac: Option<f64>,
-        replace: bool,
-        seed: Option<u64>,
-    ) -> Series {
-        let len = self.len();
-        if len == 0 {
-            return self.clone();
-        }
-        let sample_n = if let Some(f) = frac {
-            ((len as f64) * f).round() as usize
-        } else {
-            n.unwrap_or(1)
-        };
-        // 简单 LCG 伪随机数生成器（可重现）
-        let mut state = seed.unwrap_or(0xC0FFEE);
-        let next_rand = |state: &mut u64| {
-            *state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (*state >> 33) as usize
-        };
-        let indices: Vec<usize> = if replace {
-            (0..sample_n).map(|_| next_rand(&mut state) % len).collect()
-        } else {
-            let take_n = sample_n.min(len);
-            // Fisher-Yates 洗牌
-            let mut idx: Vec<usize> = (0..len).collect();
-            for k in 0..take_n {
-                let r = k + next_rand(&mut state) % (len - k);
-                idx.swap(k, r);
-            }
-            idx.truncate(take_n);
-            idx
-        };
-        // 按采样索引构造新 Series
-        let mut sampled: Vec<Option<f64>> = Vec::with_capacity(indices.len());
-        let f64_vec = self.as_f64_vec();
-        for idx in &indices {
-            sampled.push(f64_vec[*idx]);
-        }
-        Series {
-            name: self.name.clone(),
-            data: ColumnData::Float(sampled),
         }
     }
 

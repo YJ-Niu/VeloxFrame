@@ -526,12 +526,9 @@ class Resampler:
             result = Series(out_values, name=self._s.name, index=out_index)
             # 如果原始值全是整数，且聚合函数为 sum/count，转换为 int64
             if aggfunc in ("sum", "count") and self._s._inner is not None:
-                raw_vals = list(self._s._inner.values)
-                if all(
-                    isinstance(v, int) and not isinstance(v, bool)
-                    for v in raw_vals
-                    if v is not None
-                ):
+                # 8.82: int 列直接按 dtype 判定（原重新物化整列扫描；非 int 列
+                # all-int 恒 False，bool 列被原 isinstance 条件排除）
+                if self._s._dtype_str in ("int8", "int16", "int32", "int64", "int"):
                     int_vals = [int(v) if v is not None else None for v in out_values]
                     result = Series(
                         int_vals, name=self._s.name, index=out_index, dtype="int64"

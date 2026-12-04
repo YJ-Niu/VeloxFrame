@@ -6,15 +6,52 @@
 //!
 //! 所有计算密集型方法均通过 `py.detach` 释放 GIL 后再委托给 Rust 端 :struct:`DataFrame`。
 
-use pyo3::IntoPyObject;
 use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rayon::prelude::*;
 
 use crate::core::dataframe::{DataFrame, FillValue, PyDataFrame};
-use crate::core::dtype::ColumnData;
-use crate::core::series::PySeries;
+use crate::core::dtype::{ColumnData, DType};
+use crate::core::series::{PySeries, Series};
+
+/// 整帧 where/mask（标量 other）：持 GIL 按列 dtype 提取标量（纳秒级），
+/// 再释放 GIL 逐列 rayon 并行 where_scalar；任一列不匹配返回 None（Python 层回退）。
+fn frame_where(
+    df: &DataFrame,
+    cond: &Series,
+    other: &Bound<'_, PyAny>,
+    py: Python<'_>,
+    negate: bool,
+) -> Option<DataFrame> {
+    use crate::core::series::numeric_ops::WhereScalar;
+
+    if cond.dtype() != DType::Bool || cond.len() != df.nrows() {
+        return None;
+    }
+    let scalars: Option<Vec<WhereScalar>> = df
+        .data
+        .iter()
+        .map(|s| match s.dtype() {
+            DType::Int64 => other.extract::<i64>().ok().map(WhereScalar::I64),
+            DType::Float64 => other.extract::<f64>().ok().map(WhereScalar::F64),
+            DType::Bool => other.extract::<bool>().ok().map(WhereScalar::B),
+            _ => other.extract::<String>().ok().map(WhereScalar::S),
+        })
+        .collect();
+    let scalars = scalars?;
+    let data = py.detach(|| {
+        df.data
+            .par_iter()
+            .zip(scalars)
+            .map(|(s, sc)| s.where_scalar(cond, sc, negate))
+            .collect::<Option<Vec<_>>>()
+    });
+    data.map(|data| DataFrame {
+        columns: df.columns.clone(),
+        data,
+    })
+}
 
 #[pymethods]
 impl PyDataFrame {
@@ -31,10 +68,6 @@ impl PyDataFrame {
     #[getter]
     fn nrows(&self) -> usize {
         self.inner.nrows()
-    }
-    #[getter]
-    fn ncols(&self) -> usize {
-        self.inner.ncols()
     }
     #[getter]
     fn shape(&self) -> (usize, usize) {
@@ -76,17 +109,6 @@ impl PyDataFrame {
         }
     }
 
-    /// 按索引取列 -> _Series
-    fn get_column_at(&self, idx: usize) -> PyResult<PySeries> {
-        match self.inner.get_column_at(idx) {
-            Some(s) => Ok(PySeries { inner: s.clone() }),
-            None => Err(pyo3::exceptions::PyIndexError::new_err(format!(
-                "column index out of range: {}",
-                idx
-            ))),
-        }
-    }
-
     /// 列名 -> 索引
     fn column_index(&self, name: &str) -> Option<usize> {
         self.inner.get_column_index(name)
@@ -100,6 +122,40 @@ impl PyDataFrame {
         let inner = py.detach(|| self.inner.tail(n));
         PyDataFrame { inner }
     }
+
+    /// 8.83: concat 快路径（C 级逐列 extend，无物化）。所有帧须同 schema +
+    /// 同列类型（Python 侧门控；校验失败返回 ValueError 供回退原路径）。
+    #[staticmethod]
+    fn concat_frames(frames: Vec<PyDataFrame>) -> PyResult<Self> {
+        let dfs: Vec<DataFrame> = frames.into_iter().map(|f| f.inner).collect();
+        Ok(PyDataFrame {
+            inner: DataFrame::concat_frames(&dfs)?,
+        })
+    }
+
+    /// 8.85: 行主序打包为小端字节缓冲（全数值列无 None）；否则 Err 由 Python 回退。
+    fn to_flat_buffer_rowmajor<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py
+            .detach(|| self.inner.to_flat_buffer_rowmajor())
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// 8.86: 分组感知 transform 多列；门控不满足 Err 由 Python 回退。
+    fn group_transform(
+        &self,
+        key: &PySeries,
+        cols: Vec<String>,
+        op: &str,
+        dropna: bool,
+    ) -> PyResult<Self> {
+        let r = self
+            .inner
+            .group_transform(&key.inner, &cols, op, dropna)
+            .map_err(|e: String| pyo3::exceptions::PyValueError::new_err(e))?;
+        Ok(PyDataFrame { inner: r })
+    }
+
     fn filter_rows(&self, py: Python<'_>, mask: Vec<bool>) -> PyResult<Self> {
         let inner = py.detach(|| self.inner.filter_rows(&mask))?;
         Ok(PyDataFrame { inner })
@@ -172,6 +228,22 @@ impl PyDataFrame {
         PyDataFrame { inner }
     }
 
+    /// 8.84: 多键排序，返回 (排序帧, 置换 perm)。by 项 = (列索引, ascending, na_first)。
+    fn sort_values_multi<'py>(
+        &self,
+        py: Python<'py>,
+        by: Vec<(usize, bool, bool)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (df, perm) = py.detach(|| self.inner.sort_values_multi(&by));
+        let df_obj = Py::new(py, PyDataFrame { inner: df })?;
+        let perm_list = PyList::new(py, perm)?;
+        let tuple = PyTuple::new(
+            py,
+            [df_obj.bind(py).clone().into_any(), perm_list.into_any()],
+        )?;
+        Ok(tuple.into_any())
+    }
+
     /// 按索引排序 (ascending=true 保持原顺序，false 反转)
     fn sort_index(&self, py: Python<'_>, ascending: bool) -> Self {
         let inner = py.detach(|| self.inner.sort_index(ascending));
@@ -180,38 +252,37 @@ impl PyDataFrame {
 
     // ---------- 行级缺失值检测 ----------
 
-    /// 返回每行是否有缺失值
-    fn isnull_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mask = py.detach(|| self.inner.isnull_rows());
-        PyList::new(py, mask.iter().copied())
-    }
-
     /// 返回每行是否全部非缺失
     fn notnull_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let mask = py.detach(|| self.inner.notnull_rows());
         PyList::new(py, mask.iter().copied())
     }
 
+    // ---------- 零穿越 where/mask（整帧） ----------
+
+    /// 零穿越整帧 where（标量 other）：单次 PyO3 穿越 + rayon 逐列并行
+    /// （免逐列 get_column 深拷贝 + N 次边界穿越）。
+    /// cond 须为等长 Bool Series；任一列 dtype 与标量不匹配返回 None（Python 层回退）。
+    fn where_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        frame_where(&self.inner, &cond.inner, other, py, false).map(|inner| PyDataFrame { inner })
+    }
+
+    /// 零穿越整帧 mask（标量 other）：where 的取反（negate=true）。
+    fn mask_scalar(
+        &self,
+        py: Python<'_>,
+        cond: &PySeries,
+        other: &Bound<'_, PyAny>,
+    ) -> Option<Self> {
+        frame_where(&self.inner, &cond.inner, other, py, true).map(|inner| PyDataFrame { inner })
+    }
+
     // ---------- 全列填充 ----------
-
-    /// 填充所有列的缺失值 (f64，仅对 Float64 列生效)
-    fn fillna_all_f64(&self, py: Python<'_>, v: f64) -> Self {
-        let inner = py.detach(|| self.inner.fillna_all_f64(v));
-        PyDataFrame { inner }
-    }
-
-    /// 填充所有列的缺失值 (i64，仅对 Int64 列生效)
-    fn fillna_all_i64(&self, py: Python<'_>, v: i64) -> Self {
-        let inner = py.detach(|| self.inner.fillna_all_i64(v));
-        PyDataFrame { inner }
-    }
-
-    /// 填充所有列的缺失值 (string，仅对 Object 列生效)
-    fn fillna_all_string(&self, py: Python<'_>, v: &str) -> Self {
-        let v_owned = v.to_string();
-        let inner = py.detach(|| self.inner.fillna_all_string(&v_owned));
-        PyDataFrame { inner }
-    }
 
     /// 标量填充所有列：依据每列 dtype 自动选择 fillna_xxx，单次并行遍历。
     /// 标量值预先 extract 为 4 个候选类型，避免每列重复 extract Python 对象。
@@ -324,23 +395,6 @@ impl PyDataFrame {
         list
     }
 
-    /// 所有列并行批量聚合（返回每列的聚合结果二维列表，行=列，列=aggs顺序）
-    fn par_batch_agg<'py>(&self, py: Python<'py>, aggs: Vec<String>) -> Bound<'py, PyList> {
-        let result = py.detach(move || self.inner.par_batch_agg(&aggs));
-        let outer = PyList::empty(py);
-        for col_r in result {
-            let inner_list = PyList::empty(py);
-            for r in col_r {
-                match r {
-                    Some(v) => inner_list.append(v).unwrap(),
-                    None => inner_list.append(py.None()).unwrap(),
-                }
-            }
-            outer.append(inner_list).unwrap();
-        }
-        outer
-    }
-
     /// 所有列并行 any → list[bool|None]（按列顺序）
     fn par_any_all<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
         let result = py.detach(|| self.inner.par_any_all());
@@ -385,92 +439,6 @@ impl PyDataFrame {
         PyDataFrame { inner }
     }
 
-    // ---------- 显示辅助 ----------
-
-    /// 逐行构造 dict 列表 (用于 Python 端显示)
-    fn to_rows<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        let rows = PyList::empty(py);
-        let nrows = self.inner.nrows();
-        for i in 0..nrows {
-            let row = PyDict::new(py);
-            for (col_name, series) in self.inner.columns.iter().zip(self.inner.data.iter()) {
-                let val: pyo3::Py<pyo3::PyAny> = match &series.data {
-                    ColumnData::Int(v) => match v.get(i) {
-                        Some(Some(n)) => (*n).into_pyobject(py).unwrap().into_any().unbind(),
-                        _ => py.None(),
-                    },
-                    ColumnData::Float(v) => match v.get(i) {
-                        Some(Some(n)) => (*n).into_pyobject(py).unwrap().into_any().unbind(),
-                        _ => py.None(),
-                    },
-                    ColumnData::Bool(v) => match v.get(i) {
-                        Some(Some(n)) => (*n).into_pyobject(py).unwrap().as_any().clone().unbind(),
-                        _ => py.None(),
-                    },
-                    ColumnData::String(v) => match v.get(i) {
-                        Some(Some(s)) => s.clone().into_pyobject(py).unwrap().into_any().unbind(),
-                        _ => py.None(),
-                    },
-                    ColumnData::Categorical(c) => match c.codes.get(i) {
-                        Some(Some(code_idx)) => {
-                            let cat_str = c
-                                .categories
-                                .get(*code_idx as usize)
-                                .cloned()
-                                .unwrap_or_else(|| "NaN".to_string());
-                            cat_str.into_pyobject(py).unwrap().into_any().unbind()
-                        }
-                        _ => py.None(),
-                    },
-                };
-                row.set_item(col_name, val).unwrap();
-            }
-            rows.append(row).unwrap();
-        }
-        rows
-    }
-
-    /// 每列的 string 列表 (用于显示)
-    fn columns_to_string<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> {
-        let d = PyDict::new(py);
-        // 释放 GIL 进行并行字符串转换
-        let pairs: Vec<(String, Vec<String>)> = py.detach(|| {
-            self.inner
-                .columns
-                .par_iter()
-                .zip(self.inner.data.par_iter())
-                .map(|(col_name, series)| (col_name.clone(), series.to_string_vec()))
-                .collect()
-        });
-        for (col_name, svec) in pairs {
-            let pylist: Bound<'_, PyList> =
-                PyList::new(py, svec.iter().map(|s| s.as_str())).unwrap();
-            d.set_item(col_name, pylist).unwrap();
-        }
-        d
-    }
-
-    /// 各列 dtype 的 dict
-    fn dtypes_dict<'py>(&self, py: Python<'py>) -> Bound<'py, PyDict> {
-        self.dtypes(py)
-    }
-
-    // ---------- 合并 ----------
-
-    /// 基于键列的哈希连接
-    /// how: "inner"/"left"/"right"/"outer"
-    fn merge(
-        &self,
-        py: Python<'_>,
-        right: &PyDataFrame,
-        left_on: usize,
-        right_on: usize,
-        how: &str,
-    ) -> Self {
-        let inner = py.detach(|| self.inner.merge(&right.inner, left_on, right_on, how));
-        PyDataFrame { inner }
-    }
-
     /// 保类型合并：输出列直接 gather 源列数据，保留 Int/Float/Bool/
     /// String/Categorical 原始类型（区别于字符串中转的 merge）
     fn merge_typed(
@@ -495,51 +463,21 @@ impl PyDataFrame {
         (keys, PyDataFrame { inner: df })
     }
 
-    // ---------- 透视与逆透视 ----------
-
-    /// 透视表：按 index_col 分组，columns_col 的值作为新列名，values_col 聚合
-    /// agg_func: "sum"/"mean"/"count"/"min"/"max"
-    fn pivot(
+    /// 8.88: typed 单趟分组聚合（免键/值字符串化）。
+    /// agg: "sum"/"mean"/"count"/"min"/"max"；dropna/sort 镜像 Python 层语义。
+    /// 返回 (typed 键列表, 聚合帧)——键序即最终输出序；Err → Python 回退。
+    fn groupby_agg_typed<'py>(
         &self,
-        py: Python<'_>,
-        index_col: usize,
-        columns_col: usize,
-        values_col: usize,
-        agg_func: &str,
-    ) -> Self {
-        let inner = py.detach(|| {
-            self.inner
-                .pivot(index_col, columns_col, values_col, agg_func)
-        });
-        PyDataFrame { inner }
-    }
-
-    /// 宽转长：将指定的值列转为 (variable, value) 两列
-    fn melt(&self, py: Python<'_>, id_cols: Vec<usize>, value_cols: Vec<usize>) -> Self {
-        let inner = py.detach(|| self.inner.melt(&id_cols, &value_cols));
-        PyDataFrame { inner }
-    }
-
-    // ---------- stack / unstack ----------
-
-    /// 将列堆叠为行
-    fn stack(&self, py: Python<'_>, level: i64) -> Self {
-        let inner = py.detach(|| self.inner.stack(level));
-        PyDataFrame { inner }
-    }
-
-    /// unstack：将 variable/value 列透视为宽表
-    fn unstack(&self, py: Python<'_>, index_col: usize, var_col: usize, value_col: usize) -> Self {
-        let inner = py.detach(|| self.inner.unstack(index_col, var_col, value_col));
-        PyDataFrame { inner }
-    }
-
-    // ---------- 简单查询（query 简化版） ----------
-
-    /// 按列比较标量过滤行
-    fn query_filter(&self, py: Python<'_>, col_idx: usize, op: &str, value: f64) -> Self {
-        let op_owned = op.to_string();
-        let inner = py.detach(|| self.inner.query_filter(col_idx, &op_owned, value));
-        PyDataFrame { inner }
+        py: Python<'py>,
+        by: usize,
+        agg: &str,
+        dropna: bool,
+        sort: bool,
+    ) -> PyResult<(Bound<'py, PyList>, PyDataFrame)> {
+        let (keys, df) = py
+            .detach(|| self.inner.groupby_agg_typed(by, agg, dropna, sort))
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let list = keys.data.to_py_list(py);
+        Ok((list, PyDataFrame { inner: df }))
     }
 }

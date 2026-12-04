@@ -159,9 +159,9 @@ def _to_pylist_columns(data: Any, columns: Optional[List[str]]) -> Dict[str, lis
 
         for k, v in data.items():
             if isinstance(v, Series):
-                result[k] = list(v.values)
+                result[k] = v.values
             elif isinstance(v, _PySeries):
-                result[k] = list(v.values)
+                result[k] = v.values
             elif isinstance(v, dict):
                 # dict 值：转换为 list，按 dict_all_keys 对齐
                 result[k] = [v.get(key) for key in dict_all_keys]

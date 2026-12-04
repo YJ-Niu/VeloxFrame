@@ -451,57 +451,6 @@ impl Series {
         result
     }
 
-    /// 指数加权移动平均
-    /// alpha: 平滑因子 (0, 1]
-    pub fn ewm_mean(&self, alpha: f64, min_periods: Option<usize>) -> Vec<Option<f64>> {
-        let n = self.len();
-        let min_per = min_periods.unwrap_or(0);
-        let values = self.as_f64_vec();
-        let mut result: Vec<Option<f64>> = vec![None; n];
-
-        let mut prev_ema: Option<f64> = None;
-        let mut count = 0;
-
-        for i in 0..n {
-            if let Some(v) = values[i] {
-                count += 1;
-                match prev_ema {
-                    None => prev_ema = Some(v),
-                    Some(prev) => prev_ema = Some(alpha * v + (1.0 - alpha) * prev),
-                }
-            }
-            if count > min_per && prev_ema.is_some() {
-                result[i] = prev_ema;
-            }
-        }
-        result
-    }
-
-    /// 指数加权移动求和（递归形式 y_t = (1-alpha)*y_{t-1} + alpha*x_t，
-    /// 与 [Self::ewm_mean] 的递归形式一致，即 adjust=False 语义）
-    pub fn ewm_sum(&self, alpha: f64, min_periods: Option<usize>) -> Vec<Option<f64>> {
-        let n = self.len();
-        let min_per = min_periods.unwrap_or(0);
-        let values = self.as_f64_vec();
-        let mut result: Vec<Option<f64>> = vec![None; n];
-
-        let mut prev: Option<f64> = None;
-        let mut count = 0;
-        for i in 0..n {
-            if let Some(v) = values[i] {
-                count += 1;
-                prev = match prev {
-                    None => Some(v),
-                    Some(p) => Some((1.0 - alpha) * p + alpha * v),
-                };
-            }
-            if count > min_per && prev.is_some() {
-                result[i] = prev;
-            }
-        }
-        result
-    }
-
     /// 滑动窗口最小值（O(n) 单调双端队列）
     pub fn rolling_min(&self, window: usize, min_periods: Option<usize>) -> Vec<Option<f64>> {
         self._rolling_extreme(window, min_periods, true)
@@ -632,29 +581,6 @@ impl Series {
         out
     }
 
-    /// 滚动分位数 (线性插值)，与纯 Python 实现语义一致。
-    pub fn rolling_quantile(
-        &self,
-        window: usize,
-        min_periods: Option<usize>,
-        q: f64,
-    ) -> Vec<Option<f64>> {
-        let n = self.len();
-        let min_per = min_periods.unwrap_or(window);
-        let values = self.as_f64_vec();
-        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let start = (i + 1).saturating_sub(window);
-            let mut win: Vec<f64> = values[start..=i].iter().filter_map(|v| *v).collect();
-            if win.len() < min_per {
-                out.push(None);
-            } else {
-                out.push(Self::quantile_sorted(&mut win, q));
-            }
-        }
-        out
-    }
-
     /// 扩展窗口分位数 (线性插值)。
     pub fn expanding_quantile(&self, min_periods: Option<usize>, q: f64) -> Vec<Option<f64>> {
         let n = self.len();
@@ -667,27 +593,6 @@ impl Series {
                 out.push(None);
             } else {
                 out.push(Self::quantile_sorted(&mut win, q));
-            }
-        }
-        out
-    }
-
-    /// 滚动标准误差 (SEM): sqrt(样本方差 (n-1 修正) / n)。
-    pub fn rolling_sem(&self, window: usize, min_periods: Option<usize>) -> Vec<Option<f64>> {
-        let n = self.len();
-        let min_per = min_periods.unwrap_or(window).max(2);
-        let values = self.as_f64_vec();
-        let mut out: Vec<Option<f64>> = Vec::with_capacity(n);
-        for i in 0..n {
-            let start = (i + 1).saturating_sub(window);
-            let win: Vec<f64> = values[start..=i].iter().filter_map(|v| *v).collect();
-            if win.len() < min_per {
-                out.push(None);
-            } else {
-                let m = win.iter().sum::<f64>() / win.len() as f64;
-                let var =
-                    win.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (win.len() - 1) as f64;
-                out.push(Some((var / win.len() as f64).sqrt()));
             }
         }
         out

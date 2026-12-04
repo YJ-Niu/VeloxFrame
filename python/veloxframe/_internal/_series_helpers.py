@@ -372,9 +372,9 @@ def _to_python_list(data: Any) -> list:
         return v
 
     if isinstance(data, DatetimeSeries):
-        return list(data._inner.values)  # ISO 字符串
+        return data._inner.values  # ISO 字符串
     if isinstance(data, _PySeries):
-        return list(data.values)
+        return data.values
     if isinstance(data, (list, tuple)):
         return [_convert_value(v) for v in data]
     if isinstance(data, dict):
@@ -418,9 +418,9 @@ def _to_python_list_with_dt(data: Any):
         return v
 
     if isinstance(data, DatetimeSeries):
-        return list(data._inner.values), False, [], set(), None
+        return data._inner.values, False, [], set(), None
     if isinstance(data, _PySeries):
-        return list(data.values), False, [], set(), None
+        return data.values, False, [], set(), None
     if isinstance(data, dict):
         return list(data.values()), False, [], set(), None
     if hasattr(data, "tolist"):
@@ -472,6 +472,33 @@ def _to_python_list_with_dt(data: Any):
     return out, has_dt, td_items, tz_infos, raw_list
 
 
+# ---------- 默认索引共享缓存 ----------
+# 默认 0..n-1 索引列表按长度缓存共享：同长度重复构造（同一 workload 内多个
+# 1M Series/DF）零物化成本。安全前提：全代码库无 _index 原地修改点
+# （所有"修改"均为重新赋值新列表，已审计确认）。
+from collections import OrderedDict as _SharedIndexLRU
+
+_DEFAULT_INDEX_CACHE: "_SharedIndexLRU[int, list]" = _SharedIndexLRU()
+_DEFAULT_INDEX_CACHE_MAX = 8          # 最多缓存 8 个长度（1M 行时约 8 × 36MB 上限）
+_DEFAULT_INDEX_CACHE_MIN = 10_000     # 小列表物化本身廉价（<0.1ms），不缓存
+
+
+def shared_default_index(n: int) -> list:
+    """返回默认 0..n-1 索引列表；同长度重复调用返回同一共享列表。"""
+    if n < _DEFAULT_INDEX_CACHE_MIN:
+        return list(range(n))
+    cache = _DEFAULT_INDEX_CACHE
+    hit = cache.get(n)
+    if hit is not None:
+        cache.move_to_end(n)
+        return hit
+    lst = list(range(n))
+    cache[n] = lst
+    while len(cache) > _DEFAULT_INDEX_CACHE_MAX:
+        cache.popitem(last=False)
+    return lst
+
+
 def _to_python_list_and_index(data: Any, index=None):
     """将输入标准化为 (values, index)。
 
@@ -491,11 +518,11 @@ def _to_python_list_and_index(data: Any, index=None):
         ]
 
     if isinstance(data, DatetimeSeries):
-        values = list(data._inner.values)
+        values = data._inner.values
         idx = list(data._index) if data._index is not None else None
         return values, idx
     if isinstance(data, _PySeries):
-        return list(data.values), None
+        return data.values, None
     if isinstance(data, (list, tuple)):
         return _conv(list(data)), None
     if isinstance(data, dict):
