@@ -34,7 +34,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 opt-level = 3
 # thin LTO：与 fat LTO 性能差距极小（通常 <2%），但链接阶段耗时大幅下降，
 # 且增量构建时无需全量重做 LTO，显著缩短日常构建时间
-lto = "thin"
+lto = "fat"
 # 使用默认 codegen-units=16：允许并行代码生成，编译更快；对运行性能影响轻微
 strip = "symbols"
 panic = "abort"
