@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
----
+***
 
 **VeloxFrame** is a high-performance DataFrame-compatible data analysis library powered by Rust. Write the same DataFrame code you know—filtering, grouping, window functions, reshaping—but get near-native performance thanks to columnar storage, vectorized operations, and multi-threaded parallelism via [Rayon](https://github.com/rayon-rs/rayon).
 
@@ -30,15 +30,15 @@ print(df.groupby("a").sum())
 
 - **95%+ DataFrame API coverage** — Series, DataFrame, GroupBy, Rolling/Expanding/EWM, Resampler, reshaping, time series
 - **Rust 2024 core** — columnar storage, vectorized computation, Rayon parallel iterators, LTO optimized
-- **Multi-platform wheels** — pre-built binaries for Linux (x86_64 / arm64), macOS (Intel / Apple Silicon), Windows (x64 / x86)
+- **Multi-platform wheels** — pre-built binaries for Linux (x86\_64 / arm64), macOS (Intel / Apple Silicon), Windows (x64 / x86)
 - **Minimal dependencies** — requires only `rsarray` at runtime (no PyArrow required)
-- **Rich I/O** — CSV, Excel (native Rust via calamine + rust_xlsxwriter), JSON, Parquet, SQL, Pickle, Feather
+- **Rich I/O** — CSV, Excel (native Rust via calamine + rust\_xlsxwriter), JSON, Parquet, SQL, Pickle, Feather
 - **Full type system** — int64, float64, bool, string, category, datetime, timedelta, period
 - **Comprehensive testing** — 950+ tests validating DataFrame compatibility
 
 ## Installation
 
-Requires **Python >= 3.9**.
+Requires **Python >= 3.10**.
 
 ```bash
 pip install VeloxFrame

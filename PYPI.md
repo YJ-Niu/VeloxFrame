@@ -8,9 +8,9 @@ VeloxFrame 是一个高性能的 DataFrame 兼容数据分析库，使用 Rust �
 
 - **95%+ DataFrame API 覆盖** — Series、DataFrame、GroupBy、Rolling/Expanding/EWM、Resampler、时间序列
 - **Rust 2024 核心** — 列式存储、向量化计算、Rayon 并行迭代器、LTO 优化
-- **跨平台 wheel** — 预编译二进制支持 Linux (x86_64/arm64)、macOS (Intel/Apple Silicon)、Windows (x64/x86)
+- **跨平台 wheel** — 预编译二进制支持 Linux (x86\_64/arm64)、macOS (Intel/Apple Silicon)、Windows (x64/x86)
 - **最小依赖** — 运行时仅需 `rsarray`，无需 PyArrow
-- **丰富 I/O** — CSV、Excel（原生 Rust calamine + rust_xlsxwriter）、JSON、Parquet、SQL、Pickle、Feather
+- **丰富 I/O** — CSV、Excel（原生 Rust calamine + rust\_xlsxwriter）、JSON、Parquet、SQL、Pickle、Feather
 - **完整类型系统** — int64、float64、bool、string、category、datetime、timedelta、period
 
 ## 安装
@@ -19,7 +19,7 @@ VeloxFrame 是一个高性能的 DataFrame 兼容数据分析库，使用 Rust �
 pip install VeloxFrame
 ```
 
-要求 Python >= 3.9。
+要求 Python >= 3.10。
 
 ## 快速开始
 
