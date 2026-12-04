@@ -53,6 +53,11 @@ from .window.expanding import Expanding  # noqa: F401
 from .window.resampler import Resampler  # noqa: F401
 from .window.rolling import Rolling  # noqa: F401
 
+# 8.91: NaN 字典键单例——CPython dict 中 nan != nan，裸 NaN 会逐行独立
+# 成组（与主流库分歧）；同一 identity 对象 → 合并为一组
+# （value_counts dropna=False 路径）
+_NAN_KEY = float("nan")
+
 # ---------------------------------------------------------------------------
 # Series
 # ---------------------------------------------------------------------------
@@ -4661,12 +4666,33 @@ class Series:
 
         if bins is not None:
             raise NotImplementedError("bins parameter is not supported yet")
+        # 8.91: int/float/bool 列 → Rust typed 内核（单趟计数 + 按计数稳定
+        # 排序；dropna=True 排除 None/NaN 对齐主流库；其他 dtype → Err
+        # → 回退下方路径）
+        if self._dtype_str in ("int64", "float64", "bool"):
+            try:
+                rust_vals, rust_cnts = self._inner.value_counts_typed(
+                    sort, ascending, dropna
+                )
+                vals = list(rust_vals)
+                cnts = list(rust_cnts)
+                if normalize:
+                    total = sum(cnts)
+                    if total:
+                        cnts = [c / total for c in cnts]
+                return Series(cnts, index=vals, name=self.name)
+            except Exception:
+                pass
         if not dropna:
             # dropna=False 保留 None：回退到 Python 实现
+            # （8.91: NaN 经 _NAN_KEY identity 对象合并为一组，对齐主流库）
             values_list = self.values
             from collections import Counter
 
-            counter = Counter(values_list)
+            counter = Counter(
+                _NAN_KEY if (isinstance(v, float) and v != v) else v
+                for v in values_list
+            )
             items = list(counter.items())
             if sort:
                 items.sort(key=lambda x: x[1], reverse=not ascending)
@@ -4678,10 +4704,15 @@ class Series:
             return Series(counts, index=unique_values, name=self.name)
 
         # 默认路径 (dropna=True)：Python Counter 实现
-        # (Rust 层 value_counts 返回 str 化键，丢失索引原始类型，与 主流库 不符)
+        # (8.91: NaN 视为缺失与 None 一并排除，对齐主流库；int/float/bool
+        # 列已在上方走 typed 内核)
         from collections import Counter
 
-        counter = Counter(v for v in self.values if v is not None)
+        counter = Counter(
+            v
+            for v in self.values
+            if v is not None and not (isinstance(v, float) and v != v)
+        )
         items = list(counter.items())
         if sort:
             items.sort(key=lambda x: x[1], reverse=not ascending)

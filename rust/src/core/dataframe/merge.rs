@@ -942,3 +942,196 @@ pub fn groupby_agg_series_typed(
     };
     Ok((groupby_key_series(keys, &order), out))
 }
+
+// ---------- 8.91: std/var Welford 内核 + typed value_counts ----------
+
+/// 8.91: 单趟 Welford 单列分组 std/var（共享 8.90 键趟；数值稳定，
+/// 精度等级对齐 numpy/pandas）。
+/// kind: "std" | "var"；ddof: 自由度修正（>= 0）；skipna: False → 含缺失
+/// 值的组 → 缺失；dropna/sort: 同 groupby_agg_series_typed（NaN/None 键
+/// 原生处理，Null 组置末）。值列仅 int64/float64（其他 dtype → Err，
+/// Python 回退）。
+pub fn groupby_agg_series_std_var(
+    keys: &Series,
+    values: &Series,
+    kind: &str,
+    ddof: i64,
+    skipna: bool,
+    dropna: bool,
+    sort: bool,
+) -> Result<(Series, Series), String> {
+    if !matches!(kind, "std" | "var") {
+        return Err(format!("unsupported kind: {kind}"));
+    }
+    if ddof < 0 {
+        return Err(format!("ddof must be >= 0, got {ddof}"));
+    }
+    if keys.len() != values.len() {
+        return Err("key/value length mismatch".to_string());
+    }
+    let (gids, order, perm) = groupby_key_gids(keys, dropna, sort)?;
+    let ngroups = order.len();
+    let name: &str = values.name().unwrap_or_default();
+    let n = gids.len();
+    let mut cnt = vec![0i64; ngroups];
+    let mut mean = vec![0f64; ngroups];
+    let mut m2 = vec![0f64; ngroups];
+    let mut has_null = vec![false; ngroups];
+
+    let mut welford = |g: usize, x: f64| {
+        cnt[g] += 1;
+        let d = x - mean[g];
+        mean[g] += d / cnt[g] as f64;
+        m2[g] += d * (x - mean[g]);
+    };
+    match &values.data {
+        ColumnData::Int(vals) => {
+            for i in 0..n {
+                let g = gids[i];
+                if g < 0 {
+                    continue;
+                }
+                let g = g as usize;
+                match vals[i] {
+                    Some(v) => welford(g, v as f64),
+                    None => has_null[g] = true,
+                }
+            }
+        }
+        ColumnData::Float(vals) => {
+            for i in 0..n {
+                let g = gids[i];
+                if g < 0 {
+                    continue;
+                }
+                let g = g as usize;
+                match vals[i] {
+                    Some(v) => welford(g, v),
+                    None => has_null[g] = true,
+                }
+            }
+        }
+        _ => return Err("value dtype unsupported by groupby_agg_series_std_var".to_string()),
+    }
+
+    let out: Vec<Option<f64>> = (0..ngroups)
+        .map(|p| {
+            let g = perm[p];
+            if !skipna && has_null[g] {
+                return None;
+            }
+            let denom = cnt[g] - ddof;
+            if cnt[g] == 0 || denom <= 0 {
+                return None;
+            }
+            // Welford M2 舍入可致极小负值 → 夹到 0（对齐 numpy）
+            let v = (m2[g] / denom as f64).max(0.0);
+            Some(if kind == "std" { v.sqrt() } else { v })
+        })
+        .collect();
+    Ok((
+        groupby_key_series(keys, &order),
+        Series::new_float(Some(name.to_string()), out),
+    ))
+}
+
+/// 8.91: typed value_counts（单趟计数 + 按计数稳定排序）。
+/// dropna: True → 排除 None/NaN（对齐 pandas）；False → None/NaN 各成
+/// 一组（vf 键以 None 表示，主流库为 NaN——表示层差异）。sort: 按计数
+/// 排序（默认降序，ascending 升序）；并列保持首现顺序（稳定）。
+/// int 列且 dropna=True 且 range <= 1M → 数组计数快路径（免海量
+/// HashMap 插入）；否则走共享键趟。
+/// 返回 (typed 值 Series, count i64 Series)。
+pub fn value_counts_typed(
+    col: &Series,
+    sort: bool,
+    ascending: bool,
+    dropna: bool,
+) -> Result<(Series, Series), String> {
+    let (order, counts) = match &col.data {
+        ColumnData::Int(vals) => int_value_counts(vals, dropna, col)?,
+        ColumnData::Float(_) | ColumnData::Bool(_) => {
+            let (gids, order, _perm) = groupby_key_gids(col, dropna, false)?;
+            let ngroups = order.len();
+            let mut cnt = vec![0i64; ngroups];
+            for &g in gids.iter() {
+                if g >= 0 {
+                    cnt[g as usize] += 1;
+                }
+            }
+            (order, cnt)
+        }
+        _ => return Err("dtype unsupported by value_counts_typed".to_string()),
+    };
+    let ngroups = order.len();
+    let mut pairs: Vec<(usize, i64)> = (0..ngroups).map(|g| (g, counts[g])).collect();
+    let n_valid: i64 = pairs.iter().map(|&(_, c)| c).sum();
+    if sort && ngroups > 1 {
+        // 全计数相等 → 稳定排序为 no-op（如全异值）→ 跳过
+        let all_equal = n_valid % ngroups as i64 == 0
+            && pairs.iter().all(|&(_, c)| c == n_valid / ngroups as i64);
+        if !all_equal {
+            if ascending {
+                pairs.sort_by_key(|&(_, c)| c);
+            } else {
+                pairs.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
+            }
+        }
+    }
+    let sorted_order: Vec<GroupKeyValue> = pairs.iter().map(|&(g, _)| order[g].clone()).collect();
+    let out_counts: Vec<Option<i64>> = pairs.iter().map(|&(_, c)| Some(c)).collect();
+    Ok((
+        groupby_key_series(col, &sorted_order),
+        Series::new_int(Some("count".to_string()), out_counts),
+    ))
+}
+
+/// 8.91: int value_counts——dropna=True 且 range <= 1M → 数组计数
+/// （O(n + range)，全异值免海量插入）；否则共享键趟。
+/// 返回 (首现序键序列, 对应计数序列)。
+fn int_value_counts(
+    vals: &[Option<i64>],
+    dropna: bool,
+    col: &Series,
+) -> Result<(Vec<GroupKeyValue>, Vec<i64>), String> {
+    let mut min = i64::MAX;
+    let mut max = i64::MIN;
+    let mut has_valid = false;
+    for v in vals.iter().flatten() {
+        has_valid = true;
+        if *v < min {
+            min = *v;
+        }
+        if *v > max {
+            max = *v;
+        }
+    }
+    let range_ok = has_valid && dropna && (max as i128 - min as i128 + 1) <= 1_000_000;
+    if !range_ok {
+        let (gids, order, _perm) = groupby_key_gids(col, dropna, false)?;
+        let ngroups = order.len();
+        let mut cnt = vec![0i64; ngroups];
+        for &g in gids.iter() {
+            if g >= 0 {
+                cnt[g as usize] += 1;
+            }
+        }
+        return Ok((order, cnt));
+    }
+    let width = (max - min) as usize + 1;
+    let mut arr = vec![0u64; width];
+    let mut first_seen: Vec<i64> = Vec::with_capacity(width.min(vals.len()));
+    for v in vals.iter().flatten() {
+        let idx = (*v - min) as usize;
+        if arr[idx] == 0 {
+            first_seen.push(*v);
+        }
+        arr[idx] += 1;
+    }
+    let order: Vec<GroupKeyValue> = first_seen.iter().map(|&v| GroupKeyValue::Int(v)).collect();
+    let counts: Vec<i64> = first_seen
+        .iter()
+        .map(|v| arr[(*v - min) as usize] as i64)
+        .collect();
+    Ok((order, counts))
+}

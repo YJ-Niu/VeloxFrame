@@ -990,6 +990,42 @@ class SeriesGroupBy:
             except Exception:
                 pass
 
+        # 8.91: std/var → Rust typed Welford 内核（快路径① 同款门控；
+        # ddof/skipna 语义对齐主流库 3.1.1；非 int ddof / 负 ddof /
+        # 额外 kwargs → Python 回退）
+        if (
+            isinstance(func, str)
+            and func in ("std", "var")
+            and not args
+            and self._sort
+            and isinstance(self._by, Series)
+        ):
+            ddof = kwargs.get("ddof", 1)
+            skipna = kwargs.get("skipna", True)
+            if (
+                set(kwargs) <= {"ddof", "skipna"}
+                and isinstance(ddof, int)
+                and not isinstance(ddof, bool)
+                and ddof >= 0
+                and isinstance(skipna, bool)
+            ):
+                try:
+                    rust_keys, rust_vals = (
+                        self._s._inner.groupby_agg_series_std_var(
+                            self._by._inner,
+                            func,
+                            ddof,
+                            skipna,
+                            self._dropna,
+                            True,
+                        )
+                    )
+                    return Series(
+                        list(rust_vals), index=list(rust_keys), name=self._s.name
+                    )
+                except Exception:
+                    pass
+
         # 快路径②：其他 by 模式（callable/level/list/标量）→ 旧字符串内核
         # （仅支持内置聚合名，不支持 callable）。键构造走 _all_keys O(n)
         # （原逐行 _by_key 在 by=Series 模式下每行物化整列 = O(n²)）

@@ -5289,6 +5289,75 @@ perf_verify_write True；run_all_probes 13 已知 / **0 NEW**（exit 0）。
 - 8.89 记录的其余后续项（to_numpy str fallback、D.insert 按位插列、
   transform 带 args）不变。
 
+### 8.91 SGB std/var Welford 内核 + typed value_counts + NaN 语义对齐（重建轮）（2026-12-04）
+
+**背景**：8.90 后（SGB 五类聚合 11-13ms 内核下界）剩余两个性能差距：
+- std/var 68.7ms（pandas 4.3ms）= Python `_groups` 逐组两趟回退；
+- value_counts 103ms/1M 全异值（pandas ~18-20ms）、39.7ms/1M×1000 组
+  （pandas 3.3ms）= Python Counter + sort + 物化；
+- 另发现预存语义分歧：CPython dict 中两个不同 NaN 对象为不同键
+  （nan != nan）→ 裸 NaN 逐行独立成组（value_counts 与 transform 键均
+  如此），与 pandas（NaN 合并一组 / dropna 排除）分歧。
+
+**实施**：
+1. **std/var Welford 内核**（`merge.rs groupby_agg_series_std_var` +
+   绑定 + `_agg_single` 快路径）：共享 8.90 键趟，单趟 Welford
+   （数值稳定，精度等级对齐 numpy/pandas）；ddof ≥ 0、skipna=False →
+   含缺失值的组 → 缺失、M2 舍入负值夹 0；门控：ddof int ≥ 0、kwargs
+   ⊆ {ddof, skipna}、by=Series、sort=True，否则 Python 回退。
+2. **typed value_counts**（`merge.rs value_counts_typed` + 绑定 +
+   `Series.value_counts` 快路径）：单趟计数 + 按计数稳定排序（并列保持
+   首现序）；全计数相等 → 跳过排序（全异值 fast path）；int 列且
+   dropna=True 且 range ≤ 1M → 数组计数快路径（O(n+range)，免海量
+   HashMap 插入）；None/NaN 语义对齐 pandas（dropna=True 排除、
+   dropna=False 合并一组，键以 None 表示——表示层差异）。
+3. **Python 回退路径 NaN 语义修复**（str/object 列）：dropna=True 将
+   NaN 与 None 一并排除；dropna=False 经 `_NAN_KEY` identity 单例把
+   NaN 合并为一组（修 CPython nan != nan 逐行独立成组分歧）。
+
+**性能**（同机同刻，best-of-3，子进程隔离）：
+- SGB std 1M×1000 组：68.7ms → **27.9ms**（2.5x；pandas 4.4ms）
+- SGB var：**28.8ms**（pandas 4.4ms）
+- value_counts 1M×1000 组：39.7ms → **1.0ms**（40x，**快过 pandas
+  3.4ms = 3.4x**）
+- value_counts 1M 全异值：103ms → **27.2ms**（3.8x；pandas 20.5ms——
+  差距收敛到 1.33x = 2M PyLong 输出边界）
+- baseline workload：vf 0.317s vs pandas 0.696s = **2.20x**（回归线
+  vf < 0.6s ✓；workload 不含 std/value_counts，数值为热态波动）
+
+**A/B 等价性电池（44 用例全过）**：①-⑧ std/var（int/float 值、含
+None 值、ddof 0/1/2、skipna T/F、dropna T/F、NaN 键、单元素组、全
+缺失组、sort=False 回退、1M×1000 组、std=sqrt(var) 一致性）⑨-⑱
+value_counts（计数排序/并列首现序、1M 全异值、1M×1000 组、float NaN
+dropna T/F、int None、bool、str 回退、normalize、空/全 None、None+NaN
+混合合并）。值比较 None↔NaN 归一（vf 既有表示约定，已确认旧/新路径
+一致）。
+
+**回归（全绿）**：build 内置（smoke + verify×6 + 按文件 pytest×6
+**993 passed + 10 skipped**，"all post-build tests passed."）；
+round153 0 FAIL / 161 4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5；
+smoke_round21 0 FAILS；perf_verify_write True；run_all_probes 13
+已知 / **0 NEW**（exit 0）。
+
+**坑**：
+- CPython dict 对两个不同 NaN 对象视为不同键（nan != nan）——vf 原
+  value_counts/transform 键把 NaN 逐行独立成组；transform 886 探针锁
+  定该行为（本轮不动），value_counts 无探针锁定 → 本轮对齐 pandas。
+  groupby 键侧 8.90 已统一，现三入口（groupby/value_counts/transform）
+  NaN 约定不一致为预存不一致，记录在案。
+- `sort_by_key` 闭包不能按条件返回不同 key 类型（i64 vs
+  Reverse<i64>）→ E0308，拆两个独立 sort_by_key 调用（首次构建失败）。
+- Float 分支 `*v` 解引用非法（元素已是 Copy f64）→ E0614。
+
+**未改 / 后续项**：
+- std 27.9ms vs pandas 4.4ms：Welford 每行 f64 除法 + 键趟 + 输出
+  边界，与 8.90 五类同档（对象存储模型下高基数输出难反超 pandas）；
+- object 列 value_counts 回退路径 None/NaN 仍分两组（pandas 合并）——
+  罕见场景，记录；
+- 8.90 预存差距（SGB prod 大整数溢出、callable by 语义差）不变；
+- 8.89 其余后续项（to_numpy str fallback、D.insert 按位插列、transform
+  带 args）不变。
+
 ## 优先级排序
 
 ### P0 — 立即执行

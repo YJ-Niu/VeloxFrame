@@ -1680,6 +1680,65 @@ impl PySeries {
         Ok((keys_list, vals_list))
     }
 
+    /// 8.91: typed 单趟分组 std/var（Welford 单趟，共享 8.90 键趟；
+    /// 数值稳定，精度等级对齐 numpy/pandas）。
+    /// kind: "std"/"var"；ddof >= 0；skipna=False → 含缺失值的组 → 缺失。
+    /// self 为值列、keys 为键列。返回 (typed 键列表, typed 值列表)；Err
+    /// （键/值 dtype 不支持、长度不等）→ Python 回退。
+    #[allow(clippy::too_many_arguments)]
+    fn groupby_agg_series_std_var<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &PySeries,
+        kind: &str,
+        ddof: i64,
+        skipna: bool,
+        dropna: bool,
+        sort: bool,
+    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+        let (ks, vs) = py
+            .detach(|| {
+                crate::core::dataframe::merge::groupby_agg_series_std_var(
+                    &keys.inner, // 键列
+                    &self.inner, // 值列
+                    kind,
+                    ddof,
+                    skipna,
+                    dropna,
+                    sort,
+                )
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let keys_list = ks.data.to_py_list(py);
+        let vals_list = vs.data.to_py_list(py);
+        Ok((keys_list, vals_list))
+    }
+
+    /// 8.91: typed value_counts（单趟计数 + 按计数稳定排序；dropna=True
+    /// 排除 None/NaN 对齐 pandas；并列保持首现顺序）。
+    /// 返回 (typed 值列表, count i64 列表)；Err（dtype 不支持）→ Python 回退。
+    fn value_counts_typed<'py>(
+        &self,
+        py: Python<'py>,
+        sort: bool,
+        ascending: bool,
+        dropna: bool,
+    ) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
+        let (vs, cs) = py
+            .detach(|| {
+                crate::core::dataframe::merge::value_counts_typed(
+                    &self.inner,
+                    sort,
+                    ascending,
+                    dropna,
+                )
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let vals_list = vs.data.to_py_list(py);
+        let counts_list = cs.data.to_py_list(py);
+        Ok((vals_list, counts_list))
+    }
+
     // ---------- 批量聚合（一次遍历多聚合） ----------
 
     /// 一次遍历计算多个聚合值
