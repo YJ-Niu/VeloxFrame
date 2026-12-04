@@ -92,14 +92,14 @@ rolling win_type 与 spearman corr（scipy）等。
 | `verify_round163_check.py` | `PASS=29 FAIL=0 KNOWN=5`（KNOWN 全预存） |
 | `smoke_round21.py` | `TOTAL FAILS: 0` |
 | `perf_verify_write.py` | `是否一致: True` + Python/Rust 长度相等 |
-| `run_all_probes.py` | `TOTAL FAILS: 13`（= 已知基线 13 项全命中）+ `NEW FAILS: 0`，退出码 0 |
+| `run_all_probes.py` | `TOTAL FAILS: 12`（= 已知基线 12 项全命中）+ `NEW FAILS: 0`，退出码 0 |
 
 **判读**：`FAIL`/新增 `DIFF` = 回归，必须定位修复；`KNOWN` 为预存已知差异
 （清单见 `OPTIMIZATION_LIST.md`），允许存在但不得增加。`run_all_probes.py`
-的 13 项已知 FAIL 基线 = 去引用清理的有意消息/字段差异 11 项 + 预存显示
-差异 2 项（S.reset_index 列名 '0' vs 0、D.set_index multi 空 DF to_numpy
-形状），明细见脚本头部 `KNOWN_REFACTOR`/`KNOWN_PREEXIST` 集合——**出现
-NEW FAIL 即真实回归，退出码 1**。
+的 12 项已知 FAIL 基线 = 去引用清理的有意消息/字段差异 11 项 + 预存显示
+差异 1 项（D.set_index multi 空 DF to_numpy 形状；S.reset_index 列名
+8.93 已修复），明细见脚本头部 `KNOWN_REFACTOR`/`KNOWN_PREEXIST`
+集合——**出现 NEW FAIL 即真实回归，退出码 1**。
 
 ## 3. 性能验收（veloxframe 必须快过 pandas）
 
@@ -155,6 +155,7 @@ NEW FAIL 即真实回归，退出码 1**。
 → 0.317s（8.91 轮，std/var Welford + typed value_counts；workload
    不变，热态波动）
 → 0.317s（8.92 轮，零穿越边界 + 死绑定清理；workload 不变，热态波动）
+→ 0.333s（8.93 轮，release 最终修正；workload 不变，热态波动）
 ```
 
 累计 **-97.0%**（0.317s vs 10.535s）。后续轮次只做「持平或更快」的变更；
@@ -169,9 +170,9 @@ NEW FAIL 即真实回归，退出码 1**。
 | `testing/test_api_parity.py` | API 签名/行为对照（25） | pytest 新进程 | 全过 |
 | `testing/test_api_gaps{,2,3,4}.py` | API 缺口覆盖（48/19/17/20） | pytest 新进程 | 全过 |
 | `testing/verify/verify_*.py`（16） | Rust 内核正确性 + 提速打印 + 8.8x-8.9x 语义电池 | 脚本（build 内置） | 每个退出码 0 |
-| `testing/verify/verify_892_zero_crossing.py` | 8.92 语义电池（55 用例：value_counts str 分支 / 旧内核 typed 化 / 门控收窄 / 恢复绑定回归） | 脚本（build 内置） | `55 PASS / 0 FAIL` |
+| `testing/verify/verify_892_zero_crossing.py` | 8.92 语义电池（59 用例：value_counts str 分支 / 旧内核 typed 化 / 门控收窄 / 恢复绑定回归 / object vc 分组） | 脚本（build 内置） | `59 PASS / 0 FAIL` |
 | `testing/verify/behavior_probe_round153.py` | 最新行为探针（round153 起为现行探针） | 脚本 | `TOTAL FAILS: 0` |
-| `testing/verify/run_all_probes.py` | **深度回归**：批量运行全部历史探针（131 文件 / 2611 项，独立进程 4 路并行，~10s）+ 已知 FAIL 基线比对 | 脚本 | `TOTAL FAILS: 13`（已知基线全命中）+ `NEW FAILS: 0` |
+| `testing/verify/run_all_probes.py` | **深度回归**：批量运行全部历史探针（131 文件 / 2611 项，独立进程 4 路并行，~10s）+ 已知 FAIL 基线比对 | 脚本 | `TOTAL FAILS: 12`（已知基线全命中）+ `NEW FAILS: 0` |
 | `testing/verify/behavior_probe_round{23..152}.py`、`_gen_round*.py` | 历史探针 = 深度回归库（vf vs pandas 实时对照，非静态归档）/ 生成器 | 经 `run_all_probes.py` 批量 | 见上行 |
 | `testing/verify_round{161,162,163}_check.py` | 轮级对照（零穿越/isin 语义/filter dtype） | 脚本 | 见 2.2 基线 |
 | `testing/smoke_round21.py` | 历史功能冒烟（277 行，有断言） | 脚本 | `TOTAL FAILS: 0` |
@@ -198,7 +199,7 @@ NEW FAIL 即真实回归，退出码 1**。
 isin float 列 NaN 快路径回退、
 EWM span=3 NaN gap（cython 源码不可得）、GroupBy take（pandas 3.1.1 自身 bug）、
 缺库面（matplotlib/scipy/lxml/pyarrow 等）。`verify_round*_check.py` 的
-KNOWN 项与 `run_all_probes.py` 的 13 项已知 FAIL 基线均在此范围——
+KNOWN 项与 `run_all_probes.py` 的 12 项已知 FAIL 基线均在此范围——
 **允许存在，不得新增**（新增即回归）。
 
 ## 7. 归档审查结论（2026-12-01）

@@ -49,3 +49,5 @@ plots*.py
 .env.local
 file/
 .gitignore
+TESTING.md
+OPTIMIZATION_LIST.md

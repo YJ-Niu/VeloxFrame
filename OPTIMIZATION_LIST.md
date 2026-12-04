@@ -5455,6 +5455,53 @@ FAILS；perf_verify_write True；run_all_probes 13 已知 / **0 NEW**。
 - 8.89 其余后续项（to_numpy str fallback、D.insert 按位插列、transform
   带 args）不变。
 
+### 8.93 Release 最终修正：S.reset_index 列名 + object vc 前提实证纠偏（重建轮）（2026-12-04）
+
+**背景**：release 就绪性盘点（git/版本/依赖/残留物）+ 已知差距清单最终修正：
+- **S.reset_index 列名**（KNOWN_PREEXIST 项 1）：无名 Series reset_index
+  列名 "0"(str) → 0(int)（pandas 为 int 0），已修复并验证；
+- **object vc None/NaN 前提实证纠偏**：8.91 记录「object 列
+  value_counts None/NaN 分两组（pandas 合并）」——实测 pandas 3.1.1
+  object 列 dropna=False 时 None/NaN **确实分列两组**（nan 合并一组），
+  vf 8.91 行为本就对齐；本轮初改「合并」立即据实测回滚（将致回归）；
+- **D.set_index multi 空 DF to_numpy 形状**（KNOWN_PREEXIST 项 2）：
+  空 DF 边缘，保留已知；
+- 盘点结论：rsarray 为模块级真实硬依赖（pyproject 声明正确，无需改）；
+  nunique 跨类同名（DataFrame vs LazyFrame）非 bug；Rust astype 明确
+  不支持 category（测试锁定），cat 访问器缺口保留已知；dev .so 残留
+  已删（gitignore 可再生产物）。
+
+**改动**：
+1. `series.py` reset_index：col_name 回退 "0" → 0（int）；
+2. `testing/verify/run_all_probes.py`：KNOWN_PREEXIST 移除
+   S.reset_index（已知基线 13→12）；
+3. `testing/verify/verify_892_zero_crossing.py`：新增 A11 四例（object
+   vc dropna=False：组数/计数 ==pandas、NaN 合并一组、None 独立成组；
+   电池 55→59 用例）；
+4. 删 `python/veloxframe/veloxframe.cpython-314-darwin.so` dev 残留。
+
+**终验（release 门禁，全绿）**：build 内置（smoke + verify×16 + 按文件
+pytest×6 993 passed + 10 skipped，"all post-build tests passed."）；
+round23 探针 TOTAL FAILS: 1（D.set_index multi，已知）；round161
+4DIFF+1KNOWN / 162 41-0-7 / 163 29-0-5；smoke_round21 0 FAILS；
+perf_verify_write True；run_all_probes **12 已知 / 0 NEW**；workload
+vf 0.333s（基线 0.317s，热态波动；回归线 <0.6s ✓）。
+
+**坑**：
+- **已知差距记录动手前必须实证复核**：8.91「pandas 合并 None/NaN」
+  记录有误（pandas 3.1.1 实测分开），差一点引入回归；「记录不改」项
+  修复前一律先做 A/B 实测，勿凭旧记录。
+
+**未改 / 后续项**：
+- D.set_index multi 空 DF to_numpy 形状（已知）；
+- cat 访问器非 Rust-backed（astype/构造需走 new_categorical，新内核
+  表面，release 后做）；
+- round161 ctor dt/td/tz/date 4DIFF（构造器推断，深，release 后做）；
+- 8.92 已知差距（SGB prod 大整数溢出、callable by 语义差、三入口 NaN
+  约定不一致）不变；
+- release 发布操作（提交/dev→main/打 tag/wheel 分发）见
+  `RELEASE_NOTES.md` v1.0.2 节与 release 结论。
+
 ## 优先级排序
 
 ### P0 — 立即执行

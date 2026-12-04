@@ -4684,8 +4684,10 @@ class Series:
             except Exception:
                 pass
         if not dropna:
-            # dropna=False 保留 None：回退到 Python 实现
-            # （8.91: NaN 经 _NAN_KEY identity 对象合并为一组，对齐主流库）
+            # dropna=False 保留缺失值：回退到 Python 实现
+            # （8.91: NaN 经 _NAN_KEY identity 对象合并为一组；8.93 实测
+            # pandas 3.1.1 object 列 dropna=False 时 None 与 NaN 分列两组
+            # ——维持分开，勿合并）
             values_list = self.values
             from collections import Counter
 
@@ -6322,7 +6324,7 @@ class Series:
             col_name = (
                 name
                 if name is not None
-                else (self.name if self.name else "0")
+                else (self.name if self.name else 0)
             )
             new_data = {
                 index_name: (

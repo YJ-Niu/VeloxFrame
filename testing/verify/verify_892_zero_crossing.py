@@ -112,6 +112,16 @@ ps5 = pd.Series([3, 1, 3, 2, 3], name="n")
 check("A9 vc int ==pandas", vals(r5) == list(ps5.value_counts().values) and idx(r5) == list(ps5.value_counts().index))
 check("A10 vc int name 传播", r5.name == "n", f"got {r5.name}")
 
+# object 列 dropna=False：None 与 NaN 分列两组（8.93 实测 pandas 3.1.1
+# 行为），NaN 经 identity 键合并为一组
+sobj = Series([1, None, float("nan"), float("nan"), "a"], dtype="object", name="o")
+robj = sobj.value_counts(dropna=False)
+pobj = pd.Series([1, None, float("nan"), float("nan"), "a"], dtype=object, name="o").value_counts(dropna=False)
+check("A11 object vc 组数==pandas", len(idx(robj)) == len(pobj.index), f"vf={idx(robj)} pd={list(pobj.index)}")
+check("A11 object vc 计数==pandas", sorted(vals(robj)) == sorted(list(pobj.values)), f"vf={vals(robj)} pd={list(pobj.values)}")
+check("A11 object vc NaN 合并一组", sum(1 for k in idx(robj) if k is not None and isinstance(k, float) and k != k) == 1, f"got {idx(robj)}")
+check("A11 object vc None 独立成组", any(k is None for k in idx(robj)), f"got {idx(robj)}")
+
 # =====================================================================
 # B. SGB 旧字符串内核 typed 化（str 键 + int 值列）
 # =====================================================================

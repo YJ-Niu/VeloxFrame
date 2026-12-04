@@ -41,7 +41,6 @@ KNOWN_REFACTOR = {
 }
 # 预存显示差异（记录不改）
 KNOWN_PREEXIST = {
-    ("behavior_probe_round23.py", "S.reset_index"),
     ("behavior_probe_round23.py", "D.set_index multi"),
 }
 KNOWN = KNOWN_REFACTOR | KNOWN_PREEXIST
