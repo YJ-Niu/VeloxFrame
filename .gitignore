@@ -1,0 +1,53 @@
+# Rust
+target/
+Cargo.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.png
+*.xlsx
+*.parquet
+*.egg-info/
+dist/
+build/
+tests/
+test_*.py
+*.egg
+.venv/
+venv/
+uv.lock
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+.atomcode/
+.trae/
+# Data / plots
+test/
+test1/
+main*.py
+debug*.py
+debug/
+out/
+test_data/
+wheelhouse/
+N237S NB.csv
+testing_*.txt
+test*.csv
+plots*.py
+# Environment
+.venv
+.env
+.env.local
+file/
+TESTING.md
+OPTIMIZATION_LIST.md
