@@ -437,11 +437,51 @@ class Series:
         """
         import rsarray.num_core as _core
 
-        vals = self._inner.values
+        # 使用 self.values（已转换为 Python 对象）而非 _inner.values（可能是字符串表示）
+        vals = self.values
+        
+        # 检测 object dtype 中可能存在的字符串复数（veloxframe 将 complex 存储为字符串）
+        if self._dtype_str == "object" or self.dtype == "object":
+            # 尝试解析字符串复数并转换
+            has_str_complex = False
+            converted_vals = []
+            for v in vals:
+                if isinstance(v, str) and v:
+                    # 尝试解析复数字符串格式：(real+imagj) 或 (real-imagj)
+                    try:
+                        # 去除外层括号，尝试 eval 或手动解析
+                        if v.startswith('(') and v.endswith(')'):
+                            inner = v[1:-1]
+                            # 使用 complex() 构造函数解析
+                            complex_val = complex(inner)
+                            converted_vals.append(complex_val)
+                            has_str_complex = True
+                        else:
+                            converted_vals.append(v)
+                    except (ValueError, SyntaxError):
+                        # 不是复数字符串，保留原值
+                        converted_vals.append(v)
+                else:
+                    converted_vals.append(v)
+            
+            # 如果成功转换了复数，使用转换后的值
+            if has_str_complex:
+                vals = converted_vals
+        
         # 将 None 替换为 NaN，避免 _core.ndarray 因 None 值报错
         if any(v is None for v in vals):
             vals = [float("nan") if v is None else v for v in vals]
-        return _core.ndarray(vals)
+        
+        # 尝试直接创建，如果失败（如复数类型推断问题）则回退到显式 dtype
+        try:
+            return _core.ndarray(vals)
+        except TypeError:
+            # 复数类型回退：显式指定 dtype
+            if any(isinstance(v, complex) for v in vals):
+                import rsarray as np
+                return np.array(vals, dtype=np.complex128)._array
+            # 其他类型错误：重新抛出
+            raise
 
     @property
     def size(self) -> int:
@@ -1009,6 +1049,18 @@ class Series:
             # 按并集索引对齐
             self_vals = [self_map.get(idx) for idx in union_index]
             other_vals = [other_map.get(idx) for idx in union_index]
+        elif hasattr(other, "tolist"):
+            # ndarray 等有 tolist 方法的对象（如 rsarray.ndarray）
+            # 按位置对齐，类似比较操作中的处理
+            self_vals = self.values
+            other_vals = list(other.tolist())
+            if len(other_vals) != len(self_vals):
+                raise ValueError(
+                    f"Length mismatch: {len(self_vals)} vs {len(other_vals)}"
+                )
+            union_index = (
+                list(self._index) if self._index is not None else list(range(len(self)))
+            )
         else:
             # 标量广播
             # Series + 标量: 优先尝试 Rust 加速路径（self 数值 dtype + 标量 int/float）

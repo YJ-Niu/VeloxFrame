@@ -4942,6 +4942,7 @@ class DataFrame:
         df._raw_columns: List[Any] = list(columns)
         df._nrows = series_list[0].size if series_list else 0
         df._index = list(range(df._nrows))
+        df._index_explicit = False  # 默认索引，未显式指定
         df._col_dtypes = dict(col_dtypes or {})
         df._col_object_values: Dict[str, list] = dict(object_values or {})
         df._col_categories: Dict[str, list] = {}
@@ -5490,7 +5491,8 @@ class DataFrame:
 
         # 写入文件（支持追加模式）
         actual_header = header
-        if isinstance(path, str):
+        # 支持 str 和 PathLike (包括 pathlib.Path)
+        if isinstance(path, (str, os.PathLike)):
             if mode == "a" and os.path.exists(path) and os.path.getsize(path) > 0:
                 # 追加模式：去掉表头
                 lines = content.split("\n")
@@ -5521,7 +5523,9 @@ class DataFrame:
             else:
                 from .veloxframe import write_string_to_file as _write_string_to_file
 
-                _write_string_to_file(path, content)
+                # 确保 path 是字符串（Rust 绑定期望 str）
+                path_str = str(path) if isinstance(path, os.PathLike) else path
+                _write_string_to_file(path_str, content)
         else:
             # path_or_buf 是文件对象
             path.write(content)
