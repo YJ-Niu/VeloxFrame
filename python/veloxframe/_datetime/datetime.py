@@ -280,46 +280,55 @@ class DatetimeAccessor:
                 converted.append(v)
         return Series(converted, name=name or self._s.name, index=self._s._index)
 
+    def _wrap_int_series(self, values: list, name: Optional[str] = None) -> Series:
+        """整型 dt 属性包装：对齐 主流库 的 int32 dtype（year/month/day 等）。"""
+        return Series(
+            list(values),
+            name=name or self._s.name,
+            index=self._s._index,
+            dtype="int32",
+        )
+
     @property
     def year(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.year if v is not None else None for v in self._s.values]
         )
 
     @property
     def month(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.month if v is not None else None for v in self._s.values]
         )
 
     @property
     def day(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.day if v is not None else None for v in self._s.values]
         )
 
     @property
     def hour(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.hour if v is not None else None for v in self._s.values]
         )
 
     @property
     def minute(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.minute if v is not None else None for v in self._s.values]
         )
 
     @property
     def second(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.second if v is not None else None for v in self._s.values]
         )
 
     @property
     def weekday(self) -> Series:
         """返回星期几 (0=周一, 6=周日)，与 主流库 一致。"""
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.weekday() if v is not None else None for v in self._s.values]
         )
 
@@ -379,19 +388,19 @@ class DatetimeAccessor:
 
     @property
     def microsecond(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.microsecond if v is not None else None for v in self._s.values]
         )
 
     @property
     def dayofyear(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [v.timetuple().tm_yday if v is not None else None for v in self._s.values]
         )
 
     @property
     def quarter(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [(v.month - 1) // 3 + 1 if v is not None else None for v in self._s.values]
         )
 
@@ -440,7 +449,7 @@ class DatetimeAccessor:
 
     @property
     def days_in_month(self) -> Series:
-        return self._wrap_series(
+        return self._wrap_int_series(
             [
                 calendar.monthrange(v.year, v.month)[1] if v is not None else None
                 for v in self._s.values

@@ -366,7 +366,9 @@ impl Series {
         if var_a <= 0.0 || var_b <= 0.0 {
             return None;
         }
-        Some(cov / (var_a.sqrt() * var_b.sqrt()))
+        // 单次 sqrt：与 主流库 一致，避免 sqrt(a)*sqrt(b) 的精度损失
+        // （如 [1,2,3] vs [1,3,2] 应精确得 0.5）
+        Some(cov / (var_a * var_b).sqrt())
     }
 
     // ---------- 自相关 ----------

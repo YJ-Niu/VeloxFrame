@@ -9756,7 +9756,8 @@ class DataFrame:
 
                 cnt = Counter(vals)
                 max_count = max(cnt.values()) if cnt else 0
-                modes = [k for k, v in cnt.items() if v == max_count]
+                # 对齐 主流库：多众数按升序排列
+                modes = sorted(k for k, v in cnt.items() if v == max_count)
                 new_data[c] = modes if modes else [None]
             # 对齐长度
             max_len = max(len(v) for v in new_data.values()) if new_data else 0
@@ -9765,7 +9766,31 @@ class DataFrame:
                     new_data[c].extend([None] * (max_len - len(new_data[c])))
             return DataFrame(new_data)
         else:
-            return self.T.mode(axis=0, numeric_only=numeric_only, dropna=dropna)
+            # 对齐 主流库：axis=1 按行求众数，每行输出该行众数列表（升序，
+            # 不足宽度补 NaN），行索引保留
+            from collections import Counter
+
+            col_vals = [self._inner.get_column(c).values for c in self._columns]
+            rows_modes = []
+            for i in range(len(self)):
+                vals = [cv[i] for cv in col_vals]
+                if dropna:
+                    vals = [v for v in vals if v is not None]
+                cnt = Counter(vals)
+                max_count = max(cnt.values()) if cnt else 0
+                modes = sorted(
+                    k
+                    for k, v in cnt.items()
+                    if v == max_count and k is not None
+                )
+                rows_modes.append(modes)
+            max_len = max((len(m) for m in rows_modes), default=0)
+            data = {}
+            for j in range(max_len):
+                data[j] = [
+                    m[j] if j < len(m) else float("nan") for m in rows_modes
+                ]
+            return DataFrame(data, index=list(self._index) if self._index else None)
 
     def skew(
         self,
