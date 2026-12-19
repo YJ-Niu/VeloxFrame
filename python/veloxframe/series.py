@@ -214,6 +214,9 @@ class Series:
 
         # object dtype：缓存原始值，转换为字符串供 Rust 层存储
         self._object_values: Optional[list] = None
+        # _array 复数数组缓存：(值来源身份, 解析后数组)。值来源随时间变化，
+        # 用身份比对判定缓存有效性（_inner/_object_values 被原地替换时自动失效）
+        self._array_cache: Optional[tuple] = None
         if dtype_str is not None and dtype_str.lower() == "object":
             self._object_values = list(values)
             values = [str(v) if v is not None else None for v in values]
@@ -388,6 +391,7 @@ class Series:
         s._period_freq = None
         s._td_values = None
         s._object_values = None
+        s._array_cache = None
         if index is not None:
             s._index = list(index)
         else:
@@ -434,54 +438,84 @@ class Series:
         通过暴露 _array 属性，rsarray 的 _ensure_raw() 可直接获取
         原始 Rust ndarray 而无需通过 _core.ndarray() 构造，
         避免 TypeError: Unsupported data type。
+
+        object dtype 列的复数以字符串形式存储（构造时 str(v) 所致），
+        此处解析回 complex 后构造数组，并缓存解析结果。缓存以值来源
+        （_object_values / _inner）的身份为键：任何原地替换值来源的
+        操作（fillna / sort_values / where 等）都会使缓存自动失效，
+        不会返回陈旧数据。
         """
         import rsarray.num_core as _core
 
-        # 使用 self.values（已转换为 Python 对象）而非 _inner.values（可能是字符串表示）
+        # 缓存命中：值来源身份未变（_object_values / _inner 均未被替换）
+        cache = getattr(self, "_array_cache", None)
+        if cache is not None:
+            src_obj, src_inner, arr = cache
+            if src_obj is self._object_values and src_inner is self._inner:
+                return arr
+
         vals = self.values
-        
-        # 检测 object dtype 中可能存在的字符串复数（veloxframe 将 complex 存储为字符串）
-        if self._dtype_str == "object" or self.dtype == "object":
-            # 尝试解析字符串复数并转换
-            has_str_complex = False
-            converted_vals = []
+
+        # 字符串类 dtype（object / str）：将字符串复数解析回 complex
+        # （veloxframe 构造 object 列时把 complex 存为字符串表示；纯字符串
+        # 列表被推断为 "str" dtype，同样可能承载复数字符串）。仅识别带 'j'
+        # 后缀的复数字面量（complex('1') == (1+0j) 会把普通数字字符串也
+        # 变成复数，破坏 HEAD 上字符串列直接报错的既有语义），且仅当全部
+        # 非 None 值都是复数字面量时才采纳解析结果，避免部分解析造成语义
+        # 不一致。
+        if self._dtype_str in ("object", "str"):
+            converted = []
+            all_complex = True
+            saw_complex = False
             for v in vals:
                 if isinstance(v, str) and v:
-                    # 尝试解析复数字符串格式：(real+imagj) 或 (real-imagj)
+                    if "j" not in v and "J" not in v:
+                        all_complex = False
+                        break
                     try:
-                        # 去除外层括号，尝试 eval 或手动解析
-                        if v.startswith('(') and v.endswith(')'):
-                            inner = v[1:-1]
-                            # 使用 complex() 构造函数解析
-                            complex_val = complex(inner)
-                            converted_vals.append(complex_val)
-                            has_str_complex = True
-                        else:
-                            converted_vals.append(v)
-                    except (ValueError, SyntaxError):
-                        # 不是复数字符串，保留原值
-                        converted_vals.append(v)
+                        cv = complex(v)
+                    except (ValueError, TypeError, OverflowError, ArithmeticError):
+                        all_complex = False
+                        break
+                    converted.append(cv)
+                    saw_complex = True
+                elif v is None:
+                    converted.append(None)
                 else:
-                    converted_vals.append(v)
-            
-            # 如果成功转换了复数，使用转换后的值
-            if has_str_complex:
-                vals = converted_vals
-        
-        # 将 None 替换为 NaN，避免 _core.ndarray 因 None 值报错
-        if any(v is None for v in vals):
+                    all_complex = False
+                    break
+            # 仅当确实解析出复数时才采纳（普通字符串列保持原样，
+            # 不做无谓的 complex 往返）
+            if all_complex and saw_complex and converted:
+                vals = converted
+
+        # None → NaN 会破坏复数数组构造；复数值中混有 None 时保留 None，
+        # 交给下方 complex128 显式 dtype 路径（缺失值语义由调用方决定）
+        has_none = any(v is None for v in vals)
+        if has_none and not any(isinstance(v, complex) for v in vals):
             vals = [float("nan") if v is None else v for v in vals]
-        
-        # 尝试直接创建，如果失败（如复数类型推断问题）则回退到显式 dtype
+
         try:
-            return _core.ndarray(vals)
+            result = _core.ndarray(vals)
         except TypeError:
-            # 复数类型回退：显式指定 dtype
+            result = None
+            # 复数（含复数+NaN 混合）回退：显式 complex128 dtype
             if any(isinstance(v, complex) for v in vals):
                 import rsarray as np
-                return np.array(vals, dtype=np.complex128)._array
-            # 其他类型错误：重新抛出
-            raise
+
+                clean = [float("nan") if v is None else v for v in vals]
+                try:
+                    result = np.array(clean, dtype=np.complex128)._array
+                except (TypeError, ValueError):
+                    pass
+
+        if result is None:
+            raise TypeError("Unsupported data type")
+
+        # 仅缓存 complex128 结果（字符串解析是主要开销来源；数值列构造本身很快）
+        if getattr(result, "dtype", None) == "complex128":
+            self._array_cache = (self._object_values, self._inner, result)
+        return result
 
     @property
     def size(self) -> int:
@@ -1017,6 +1051,7 @@ class Series:
                         )
                         if s.name != self.name:
                             s._inner.set_name(self.name)
+                            s._array_cache = None
                         return s
                 except Exception:
                     # Rust 路径失败，回退到 Python 实现
@@ -1084,6 +1119,7 @@ class Series:
                         )
                         if s.name != self.name:
                             s._inner.set_name(self.name)
+                            s._array_cache = None
                         return s
                 except Exception:
                     # Rust 路径失败，回退到 Python 实现
@@ -1965,6 +2001,28 @@ class Series:
                 for v in non_none
             ):
                 vals = [float("nan") if v is None else float(v) for v in vals]
+        # 复数列：rnp.array 不接受 complex 混合列表，None→NaN 后显式
+        # complex128 构造（对齐 pandas 复数 dtype 推断）
+        if any(isinstance(v, complex) for v in vals):
+            if dtype is None:
+                clean = [float("nan") if v is None else v for v in vals]
+                return rnp.array(clean, dtype=rnp.complex128)
+            return rnp.array(vals, dtype=dtype)
+        # object/str 列以字符串形式承载的复数（__setitem__ 赋值路径在 Rust
+        # 层存字符串表示）：全部非 None 值都是复数字面量（带 j 后缀）时
+        # 解析回 complex128（与 _array 的解析门控一致，普通字符串列不受影响）
+        if self._dtype_str in ("object", "str") and vals and all(
+            v is None or (isinstance(v, str) and ("j" in v or "J" in v))
+            for v in vals
+        ) and any(isinstance(v, str) for v in vals):
+            try:
+                clean = [
+                    float("nan") if v is None else complex(v)
+                    for v in vals
+                ]
+                return rnp.array(clean, dtype=rnp.complex128)
+            except (ValueError, TypeError):
+                pass
         if dtype:
             return rnp.array(vals, dtype=dtype)
         return rnp.array(vals)
@@ -2300,7 +2358,14 @@ class Series:
         try:
             non_none.sort(key=lambda i: sort_vals[i], reverse=not ascending)
         except TypeError:
-            raise TypeError("cannot sort mixed types")
+            # complex 值无法直接比较：按 (real, imag) 字典序排序（对齐 pandas）
+            if any(isinstance(sort_vals[i], complex) for i in non_none):
+                non_none.sort(
+                    key=lambda i: (sort_vals[i].real, sort_vals[i].imag),
+                    reverse=not ascending,
+                )
+            else:
+                raise TypeError("cannot sort mixed types")
 
         # 根据 na_position 决定 None 的位置
         if na_position == "first":
@@ -2806,6 +2871,20 @@ class Series:
                 # 转换为 Categorical（Rust 层不支持 category dtype，强制设置 _dtype_str）
                 s = Series(self.values, name=self.name, dtype="object")
                 s._dtype_str = "category"
+                return s
+            elif target in ("complex", "complex64", "complex128"):
+                # 复数族：None → NaN（对齐 pandas astype complex 缺失值语义）。
+                # 复数在构造层仍以 object 列承载（Python 层保留 complex 对象），
+                # _dtype_str 记录精确子类型，to_numpy/_array 走 complex128 路径
+                try:
+                    vals = [
+                        None if v is None else complex(v)
+                        for v in self.values
+                    ]
+                except (ValueError, TypeError) as conv_err:
+                    raise ValueError(str(conv_err)) from conv_err
+                s = Series(vals, name=self.name, dtype="object", index=self._index)
+                s._dtype_str = "complex128"
                 return s
             else:
                 raise TypeError(f"unsupported dtype: {dtype}")
@@ -4913,7 +4992,10 @@ class Series:
             inner = self._inner.mode()
             if inner is None:
                 return Series([])
-            return Series._from_inner(inner, None, dtype_str=self._dtype_str)
+            s = Series._from_inner(inner, None, dtype_str=self._dtype_str)
+            # 对齐 主流库：多众数按升序排列（Rust 内核按首现序返回）
+            s = Series(sorted(s.values), name=self.name)
+            return s
         from collections import Counter
 
         values = self.values
@@ -4924,7 +5006,20 @@ class Series:
         counter = Counter(values)
         max_count = max(counter.values())
         modes = [v for v, cnt in counter.items() if cnt == max_count]
-        return Series(sorted(modes), name=self.name)
+        try:
+            modes = sorted(modes)
+        except TypeError:
+            # dropna=False 时 None 会成为众数之一：None 排最后（对齐 主流库）
+            modes = sorted(v for v in modes if v is not None) + [
+                v for v in modes if v is None
+            ]
+        # 数值列含 None 众数 → NaN + float64 upcast（对齐 主流库）
+        if any(v is None for v in modes) and all(
+            v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+            for v in modes
+        ):
+            modes = [float("nan") if v is None else float(v) for v in modes]
+        return Series(modes, name=self.name)
 
     def skew(
         self,
@@ -7832,11 +7927,12 @@ class Series:
         mx = sum(xs) / n
         my = sum(ys) / n
         cov = sum((a - mx) * (b - my) for a, b in zip(xs, ys))
-        vx = sum((a - mx) ** 2 for a in xs) ** 0.5
-        vy = sum((b - my) ** 2 for b in ys) ** 0.5
+        vx = sum((a - mx) ** 2 for a in xs)
+        vy = sum((b - my) ** 2 for b in ys)
         if vx == 0 or vy == 0:
             return float("nan")
-        return cov / (vx * vy)
+        # 单次 sqrt：与 主流库 一致，避免 sqrt(a)*sqrt(b) 的精度损失
+        return cov / (vx * vy) ** 0.5
 
     def cov(
         self,
